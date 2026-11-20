@@ -5,7 +5,7 @@ const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast' as any
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const MT_MODEL = '@cf/meta/m2m100-1.2b' as any
 
-const SYSTEM_PROMPT = `You are a literary translator. Translate the target Chinese text into fluent English.
+export const TRANSLATION_SYSTEM_PROMPT = `You are a literary translator. Translate the target Chinese text into fluent English.
 Preserve names, titles, and proper nouns in their Chinese form (pinyin or romanisation).
 Do not add commentary. Output only the translated text.`
 
@@ -89,7 +89,7 @@ async function fetchSimilarChunksWithTranslations(
   return rows.results.map((r) => ({ content: r.chunk_content, translation: r.translation }))
 }
 
-function buildInitialDraftMessages(
+export function buildInitialDraftMessages(
   content: string,
   preceding: Array<{ content: string }>,
   following: Array<{ content: string }>,
@@ -118,7 +118,7 @@ function buildInitialDraftMessages(
   parts.push('\nTranslate only the "Text to translate" section.')
 
   return [
-    { role: 'system' as const, content: SYSTEM_PROMPT },
+    { role: 'system' as const, content: TRANSLATION_SYSTEM_PROMPT },
     { role: 'user' as const, content: parts.join('\n\n') },
   ]
 }
@@ -170,7 +170,7 @@ function buildRevisionMessages(
   )
 
   return [
-    { role: 'system' as const, content: SYSTEM_PROMPT },
+    { role: 'system' as const, content: TRANSLATION_SYSTEM_PROMPT },
     { role: 'user' as const, content: parts.join('\n\n') },
   ]
 }
@@ -258,7 +258,7 @@ function buildLLMWithMTMessages(
   )
 
   return [
-    { role: 'system' as const, content: SYSTEM_PROMPT },
+    { role: 'system' as const, content: TRANSLATION_SYSTEM_PROMPT },
     { role: 'user' as const, content: parts.join('\n\n') },
   ]
 }
@@ -407,7 +407,7 @@ function buildTermPreferenceMessages(
   )
 
   return [
-    { role: 'system' as const, content: SYSTEM_PROMPT },
+    { role: 'system' as const, content: TRANSLATION_SYSTEM_PROMPT },
     { role: 'user' as const, content: parts.join('\n\n') },
   ]
 }
