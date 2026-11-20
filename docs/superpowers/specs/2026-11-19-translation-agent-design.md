@@ -230,7 +230,9 @@ AGENT_MODELS = { root, chat, branch, recombine, translate, summarize }
   glm-5.3-flash, kimi and deepseek-v4.1-flash tie at the top, gemma-4-26b is
   0.003 COMET behind at 2–10× lower cost and 1–3 s per call, llama-3.3-70b is
   mid-pack at ~6× gemma's cost, and context (same-document sentences) gives no
-  measurable gain. See its README for the recommendation.
+  measurable gain. See its README for the recommendation. Production drafts
+  (`TRANSLATION_MODEL` in `server/lib/translation.ts`) switched to gemma-4-26b
+  on 2026-11-20; `translate` inherits it.
 - `translate` reuses the existing translation pipeline (same prompt and
   context assembly as `server/lib/translation.ts`), so an agent suggestion and
   an initial draft differ only in trigger and in the memory notes injected.

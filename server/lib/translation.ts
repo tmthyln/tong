@@ -1,7 +1,15 @@
 import { embedText } from './embedding'
+import { workersAiClient } from './extraction/llm'
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast' as any
+/**
+ * Model for LLM translation drafts (drafts 0, 1 and term-preference revisions).
+ * Chosen by eval/translation (2026-11-19): tied with the best Workers AI models
+ * on COMET-22 for zh→en (WMT23, FLORES), ~6× cheaper and 2–5× faster than the
+ * previous llama-3.3-70b. Thinking is disabled via the shared client.
+ */
+export const TRANSLATION_MODEL = '@cf/google/gemma-4-26b-a4b-it'
+/** `translator` column label for drafts written by TRANSLATION_MODEL. */
+export const TRANSLATOR_LLM = 'ai:gemma4'
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const MT_MODEL = '@cf/meta/m2m100-1.2b' as any
 
@@ -179,11 +187,17 @@ async function runTranslation(
   messages: Array<{ role: 'system' | 'user'; content: string }>,
   env: Env
 ): Promise<string> {
-  const result = await env.AI.run(MODEL, { messages, temperature: 0.3 })
+  const result = await workersAiClient(env.AI).chat({
+    model: TRANSLATION_MODEL,
+    messages,
+    temperature: 0.3,
+    maxCompletionTokens: 1024,
+    json: false,
+  })
 
-  const text = 'response' in result && typeof result.response === 'string' ? result.response : undefined
+  const text = result.content?.trim()
   if (!text) throw new Error('Translation failed: no response from LLM')
-  return text.trim()
+  return text
 }
 
 async function storeTranslation(
@@ -191,7 +205,7 @@ async function storeTranslation(
   content: string,
   draftNumber: number,
   env: Env,
-  translator = 'ai:llama3'
+  translator = TRANSLATOR_LLM
 ): Promise<void> {
   const now = new Date().toISOString()
   await env.DB.prepare(
@@ -365,7 +379,7 @@ export async function translateChunkLLMWithMTContext(
 
   const messages = buildLLMWithMTMessages(content, preceding, following, similar, mtRow?.content ?? null)
   const translation = await runTranslation(messages, env)
-  await storeTranslation(chunkId, translation, 0, env, 'ai:llama3-mt')
+  await storeTranslation(chunkId, translation, 0, env, `${TRANSLATOR_LLM}-mt`)
 }
 
 function buildTermPreferenceMessages(
@@ -436,5 +450,5 @@ export async function retranslateChunkWithTermPreferences(
 
   const messages = buildTermPreferenceMessages(content, preceding, following, similar, preferredTerms, existingTranslation)
   const translation = await runTranslation(messages, env)
-  await storeTranslation(chunkId, translation, nextDraft, env, 'ai:llama3')
+  await storeTranslation(chunkId, translation, nextDraft, env, TRANSLATOR_LLM)
 }

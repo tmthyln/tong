@@ -104,7 +104,7 @@ Paired comparisons with 3 replicates on FLORES: glm-5.3-flash, kimi and
 deepseek beat gemma by +0.002–0.003 COMET and +2 chrF++ (intervals clear of
 0) and tie each other (glm-5.3-flash edges deepseek by 0.001); on WMT23
 (single run) they all tie gemma. gpt-oss and mistral trail by 0.003–0.01
-COMET. Production's llama-3.3-70b is mid-pack (0.8135 / 0.853): −0.004
+COMET. The previous production model, llama-3.3-70b, is mid-pack (0.8135 / 0.853): −0.004
 COMET to gemma on WMT23 (borderline) and −0.001 on FLORES (3 reps, clear
 of 0), though +1.3 chrF++ there.
 
@@ -117,7 +117,7 @@ of 0), though +1.3 chrF++ there.
 | nemotron-3-120b | 0.817 / 49.2 | 0.856 / 60.7 | 1.5–2.2 | 1–4 |
 | glm-4.7-flash | 0.816 / 49.6 | 0.852 / 59.3 | 0.3–0.4 | 3–4 |
 | qwen3.8-27b | 0.815 / 50.1 | 0.854 / 59.0 | 2.4–3.4 | 3–5 |
-| llama-3.3-70b (production) | 0.8135 / 51.0 | 0.853 / 61.4 | 1.75–2.5 | 1–2 |
+| llama-3.3-70b (production until 2026-11-20) | 0.8135 / 51.0 | 0.853 / 61.4 | 1.75–2.5 | 1–2 |
 | qwen3-30b-a3b | 0.810 / 49.4 | 0.853 / 59.3 | 0.26–0.35 | 0.4–0.8 |
 | gpt-oss-120b | 0.817 / 48.9 | 0.849 / 58.6 | 1.0–2.0 | 2–4 |
 | mistral-small-3.1 | 0.806 / 49.5 | 0.854 / 59.7 | 0.75–1.1 | 1.3–2.6 |
@@ -154,7 +154,8 @@ top-group model, on the free-tier rate limit, and 1–3 s per call. If quality
 per call matters more than throughput (e.g. a user-requested retranslation),
 glm-5.3-flash is the best of the 20-rpm models at a similar price;
 deepseek-v4.1-flash matches it at 3× the cost and 14–24 s per call, kimi
-at 8× the cost. Replacing llama-3.3-70b with gemma-4-26b cuts cost ~6×
+at 8× the cost. Switching production drafts from llama-3.3-70b to gemma-4-26b
+(done 2026-11-20, `TRANSLATION_MODEL` in `server/lib/translation.ts`) cuts cost ~6×
 with no measurable loss (WMT23 Δ COMET +0.004, FLORES +0.002 in gemma's
 favour).
 
