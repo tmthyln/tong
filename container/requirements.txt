@@ -6,3 +6,5 @@ numpy==1.26.4
 toponymy==0.5.2
 jieba==0.42.1
 httpx==0.28.1
+# toponymy dependency; 0.2.3 uses np.bool, which only exists on numpy >= 2
+vectorizers==0.2.2
