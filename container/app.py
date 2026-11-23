@@ -5,7 +5,30 @@ import threading
 import numpy as np
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from pydantic import BaseModel, ValidationError
-from umap import UMAP
+
+# Make every numba-jitted function in umap/pynndescent cacheable on disk, so the
+# JIT work done by the Dockerfile's warm-up (warmup.py) is reused instead of
+# redone on every cold start. umap's own @numba.njit functions omit cache=True;
+# functions numba cannot cache (closures over dynamic state) just warn and
+# compile as before. Must run before umap is imported.
+import numba as _numba  # noqa: E402
+
+_orig_njit, _orig_jit = _numba.njit, _numba.jit
+
+
+def _cached_njit(*args, **kwargs):
+    kwargs.setdefault("cache", True)
+    return _orig_njit(*args, **kwargs)
+
+
+def _cached_jit(*args, **kwargs):
+    kwargs.setdefault("cache", True)
+    return _orig_jit(*args, **kwargs)
+
+
+_numba.njit, _numba.jit = _cached_njit, _cached_jit
+
+from umap import UMAP  # noqa: E402
 
 app = FastAPI()
 

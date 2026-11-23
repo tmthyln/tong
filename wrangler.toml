@@ -49,6 +49,7 @@ new_sqlite_classes = ["TranslationAgent"]
 class_name = "UmapContainer"
 image = "./container/Dockerfile"
 max_instances = 3
+instance_type = "basic"
 
 [[d1_databases]]
 binding = "DB"
