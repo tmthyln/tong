@@ -73,6 +73,39 @@ describe('handleWorkersAiRequest /embed', () => {
     })
   })
 
+  it('runs at most 8 batches concurrently and retries a batch on capacity errors', async () => {
+    let inFlight = 0
+    let maxInFlight = 0
+    let failedOnce = false
+    const run = vi.fn().mockImplementation(async (_model: string, args: { input: string[] }) => {
+      inFlight++
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise((r) => setTimeout(r, 0))
+      inFlight--
+      if (!failedOnce && args.input[0].endsWith('t900')) {
+        failedOnce = true
+        throw new Error('3040: Capacity temporarily exceeded, please try again.')
+      }
+      return { data: args.input.map((_, index) => ({ index, embedding: [index] })) }
+    })
+    const texts = Array.from({ length: 1800 }, (_, i) => `t${i}`)
+    const res = await handleWorkersAiRequest(post('/embed', { texts }), makeEnv(run))
+    const body = (await res.json()) as { vectors: number[][] }
+    expect(res.status).toBe(200)
+    expect(body.vectors).toHaveLength(1800)
+    expect(body.vectors[900]).toEqual([0])
+    expect(maxInFlight).toBe(8)
+    expect(run).toHaveBeenCalledTimes(21) // 20 batches + 1 retry
+    expect(failedOnce).toBe(true)
+  })
+
+  it('500s when a batch keeps failing', async () => {
+    const run = vi.fn().mockRejectedValue(new Error('3040: Capacity temporarily exceeded'))
+    const res = await handleWorkersAiRequest(post('/embed', { texts: ['a'] }), makeEnv(run))
+    expect(res.status).toBe(500)
+    expect(run).toHaveBeenCalledTimes(3)
+  })
+
   it('rejects missing texts', async () => {
     const res = await handleWorkersAiRequest(post('/embed', {}), makeEnv(vi.fn()))
     expect(res.status).toBe(400)

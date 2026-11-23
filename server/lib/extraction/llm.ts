@@ -118,7 +118,8 @@ export function normalizeCompletion(model: string, raw: RawCompletion, latencyMs
   }
 }
 
-async function withRetry<T>(fn: () => Promise<T>, attempts: number): Promise<T> {
+/** Retry `fn` up to `attempts` times with exponential backoff (1 s, 2 s, …). */
+export async function withRetry<T>(fn: () => Promise<T>, attempts: number): Promise<T> {
   let lastErr: unknown
   for (let i = 0; i < attempts; i++) {
     try {

@@ -2,7 +2,7 @@
 // from inside the Workers runtime, via UmapContainer's outbound interception.
 
 import { embedTexts } from './embedding'
-import { workersAiClient } from './extraction/llm'
+import { withRetry, workersAiClient } from './extraction/llm'
 
 /**
  * Names the document map's topic clusters. Chosen by the label-quality eval
@@ -16,6 +16,13 @@ export const TOPIC_NAMING_MODEL = '@cf/zai-org/glm-5.3-flash'
 export const WORKERS_AI_VIRTUAL_HOST = 'workers-ai.tong'
 
 const EMBED_BATCH_SIZE = 90
+// Workers AI answers 3040 "Capacity temporarily exceeded" when too many
+// embedding calls are in flight at once: the topic job's ~5,000-keyphrase
+// vocabulary is 56 batches, and firing them all together lost about half
+// (probed 2026-11-23; 8 at a time never failed). So batches run in bounded
+// rounds, each batch retried with backoff.
+const EMBED_CONCURRENCY = 8
+const EMBED_ATTEMPTS = 3
 
 interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -43,6 +50,7 @@ export async function handleWorkersAiRequest(request: Request, env: Env): Promis
     return Response.json({ error: 'not found' }, { status: 404 })
   } catch (err) {
     const message = err instanceof Error ? err.message : 'workers-ai bridge failure'
+    console.error(`[workers-ai bridge] ${path} failed: ${message}`)
     // Paid-plan models allow 20 requests/min per account; say so with a 429 so
     // the container waits out the window instead of burning quick retries.
     return Response.json({ error: message }, { status: isRateLimit(message) ? 429 : 500 })
@@ -77,10 +85,18 @@ async function handleEmbed(request: Request, env: Env): Promise<Response> {
   if (!Array.isArray(body.texts) || body.texts.length === 0) {
     return Response.json({ error: 'texts required' }, { status: 400 })
   }
-  const batches: Promise<number[][]>[] = []
+  const batches: string[][] = []
   for (let i = 0; i < body.texts.length; i += EMBED_BATCH_SIZE) {
-    batches.push(embedTexts(env, body.texts.slice(i, i + EMBED_BATCH_SIZE), 'clustering'))
+    batches.push(body.texts.slice(i, i + EMBED_BATCH_SIZE))
   }
-  const results = await Promise.all(batches)
-  return Response.json({ vectors: results.flat() })
+  const vectors: number[][] = []
+  for (let i = 0; i < batches.length; i += EMBED_CONCURRENCY) {
+    const round = await Promise.all(
+      batches
+        .slice(i, i + EMBED_CONCURRENCY)
+        .map((texts) => withRetry(() => embedTexts(env, texts, 'clustering'), EMBED_ATTEMPTS))
+    )
+    for (const r of round) vectors.push(...r)
+  }
+  return Response.json({ vectors })
 }
