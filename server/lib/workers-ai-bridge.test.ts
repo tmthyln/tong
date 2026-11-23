@@ -30,7 +30,7 @@ describe('handleWorkersAiRequest /chat', () => {
     )
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ content: '{"topic_name": "唐诗"}' })
-    expect(TOPIC_NAMING_MODEL).toBe('@cf/zai-org/glm-5.3-flash')
+    expect(TOPIC_NAMING_MODEL).toBe('@cf/deepseek-ai/deepseek-v4.1-flash-1017')
     // Same arguments the eval scored: thinking off, no JSON mode.
     expect(run).toHaveBeenCalledWith(
       TOPIC_NAMING_MODEL,

@@ -5,11 +5,14 @@ import { embedTexts } from './embedding'
 import { withRetry, workersAiClient } from './extraction/llm'
 
 /**
- * Names the document map's topic clusters. Chosen by the label-quality eval
- * (eval/topics): best on descriptive (4.47 vs kimi-k2.6's 4.33) and fully
- * faithful labels (0.87 vs 0.79), as discriminative, at ~1/6 the cost per run.
+ * Names the document map's topic clusters. The label-quality eval (eval/topics)
+ * chose glm-5.3-flash (descriptive 4.47, fully faithful 0.87, match 0.97);
+ * Workers AI retired it on 2026-11-20. Of the models still in the catalog,
+ * deepseek-v4.1-flash is best or tied on every label metric (4.33 / 0.83 /
+ * 0.97) at ~$0.10 per run; glm-4.7-flash is the cheap alternative (4.28 /
+ * 0.82 / 0.955 at ~$0.025).
  */
-export const TOPIC_NAMING_MODEL = '@cf/zai-org/glm-5.3-flash'
+export const TOPIC_NAMING_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1017'
 
 // Single owner of the virtual hostname: umap.ts uses it as the interception
 // key and injects it into the container as WORKERS_AI_BASE_URL.

@@ -9,12 +9,15 @@
  * implementation sent every mention of every exact/edit-distance component —
  * hundreds of lines for a main character, often truncated — and could not join
  * aliases that share no characters. Model and options chosen from the local eval
- * (eval/resolution): glm-5.3-flash without contexts was on or near the frontier on both corpora.
+ * (eval/resolution): glm-5.3-flash without contexts was on or near the frontier
+ * on both corpora (F1 0.80 douluo / 0.84 sanguo); Workers AI retired it on
+ * 2026-11-20. qwen3.8-27b is the best model still in the catalog for the same
+ * strategy (0.84 / 0.73; next deepseek-v4.1-flash 0.77 / 0.69).
  */
 import { resolveCoreference, type CorefForm } from './extraction/resolve'
 import { workersAiClient, type LlmClient } from './extraction/llm'
 
-export const COREFERENCE_MODEL = '@cf/zai-org/glm-5.3-flash' as keyof AiModels
+export const COREFERENCE_MODEL = '@cf/qwen/qwen3.8-27b' as keyof AiModels
 
 export interface CoreferenceOptions {
   model?: string
