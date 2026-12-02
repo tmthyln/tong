@@ -316,6 +316,9 @@ const {
   startEdit,
   stopEdit,
   registerAlignmentSource,
+  alignmentHoverNote,
+  chunkAlignmentIssues,
+  refreshStoredAlignments,
 } = useAlignmentView(document, translations, translationMode)
 
 const similarDocs = ref<SimilarDoc[] | null>(null)
@@ -625,13 +628,23 @@ onUnmounted(() => {
               </template>
 
               <!-- Below-box meta row -->
-              <div v-if="chunk.availableTranslationDrafts.length > 0 || chunk.translationTranslator || saveStatus[chunk.id]" class="translation-meta-row">
+              <div v-if="chunk.availableTranslationDrafts.length > 0 || chunk.translationTranslator || saveStatus[chunk.id] || (alignmentOn && chunkAlignmentIssues(chunk.id).length)" class="translation-meta-row">
                 <span v-if="chunk.translationTranslator" class="translation-draft-label">
                   {{ chunk.translationTranslator }}<template v-if="chunk.translationDateLastModified"> · {{ new Date(chunk.translationDateLastModified).toLocaleDateString() }}</template>
                 </span>
                 <span v-if="saveStatus[chunk.id] === 'saving'" class="translation-save-status">Saving…</span>
                 <span v-else-if="saveStatus[chunk.id] === 'saved'" class="translation-save-status text-success">Saved</span>
                 <span v-else-if="saveStatus[chunk.id] === 'error'" class="translation-save-status text-error">Error</span>
+                <v-menu v-if="alignmentOn && chunkAlignmentIssues(chunk.id).length" open-on-hover location="top">
+                  <template #activator="{ props }">
+                    <v-chip v-bind="props" size="x-small" color="error" variant="tonal" prepend-icon="mdi-alert-outline" class="alignment-issue-chip">
+                      {{ chunkAlignmentIssues(chunk.id).length }} issue{{ chunkAlignmentIssues(chunk.id).length === 1 ? '' : 's' }}
+                    </v-chip>
+                  </template>
+                  <v-card max-width="420" class="pa-2">
+                    <div v-for="(issue, k) in chunkAlignmentIssues(chunk.id)" :key="k" class="alignment-issue-line">{{ issue.message }}</div>
+                  </v-card>
+                </v-menu>
                 <div v-if="chunk.availableTranslationDrafts.length > 0" class="translation-draft-label">
                   Draft
                   <v-menu v-model="draftMenuOpen[chunk.id]">
@@ -717,6 +730,13 @@ onUnmounted(() => {
 
   <!-- ── Selection toolbar (teleported to body) ───────────────────────────── -->
   <Teleport to="body">
+    <div
+      v-if="alignmentHoverNote"
+      class="alignment-note"
+      :class="{ 'alignment-note--issue': alignmentHoverNote.issue }"
+      :style="{ left: `${alignmentHoverNote.x + 14}px`, top: `${alignmentHoverNote.y + 18}px` }"
+    >{{ alignmentHoverNote.text }}</div>
+
     <div v-if="toolbar.show" ref="toolbarRef" class="selection-toolbar" :style="toolbarStyle">
 
       <!-- Actions mode: just the button row -->
@@ -1196,6 +1216,33 @@ onUnmounted(() => {
   border-style: dashed;
 }
 
+.alignment-note {
+  position: fixed;
+  z-index: 1100;
+  max-width: 360px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 0.8rem;
+  line-height: 1.35;
+  pointer-events: none;
+  background: rgb(var(--v-theme-surface-variant));
+  color: rgb(var(--v-theme-on-surface-variant));
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+
+.alignment-note--issue {
+  border-left: 3px solid rgb(var(--v-theme-error));
+}
+
+.alignment-issue-chip {
+  cursor: default;
+}
+
+.alignment-issue-line {
+  font-size: 0.85rem;
+  padding: 2px 4px;
+}
+
 /* Selection toolbar */
 .selection-toolbar {
   position: fixed;
@@ -1353,9 +1400,21 @@ onUnmounted(() => {
 ::highlight(align-focus) {
   background-color: rgba(var(--v-theme-primary), 0.14);
 }
-::highlight(align-unaligned) {
+::highlight(align-omission),
+::highlight(align-addition) {
   text-decoration: underline dotted rgba(var(--v-theme-warning), 0.9);
   text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+::highlight(align-partial) {
+  text-decoration: underline dashed rgba(var(--v-theme-info), 0.8);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+::highlight(align-issue) {
+  background-color: rgba(var(--v-theme-error), 0.12);
+  text-decoration: underline wavy rgba(var(--v-theme-error), 0.95);
+  text-decoration-thickness: 1px;
   text-underline-offset: 3px;
 }
 </style>

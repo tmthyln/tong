@@ -12,16 +12,24 @@ import { counterpartRuns, wordsInRange } from '../aligner/selection'
 import { wordAtOffset } from '../aligner/words'
 import { useAligner } from './useAligner'
 import { MODEL_ID } from '../aligner/config'
+import { classifyAlignment } from '../../shared/alignment/classify'
+import type { AlignmentClassification, AlignmentIssue, GroupType } from '../../shared/alignment/types'
 
 const STORAGE_KEY = 'tong.alignmentView'
-const PUNCT = /^[\p{P}\p{S}]+$/u
-// Chinese function words (research repo `xla.decode._FUNC['zh']`): often legitimately untranslated, so not flagged.
-const ZH_FUNCTION = new Set('的 了 着 过 把 被 在 是 和 与 及 或 也 都 就 才 又 还 很 而 之 其 这 那 此 该 于 对 为 以 将 会 能 可 要 并 则 吗 呢 吧 啊 呀 所 地 得 个 些 等 各 每 一 两 第'.split(' '))
 
 interface ChunkAlignment {
   src: string
   tgt: string
   alignment: TextAlignment
+  classification: AlignmentClassification
+}
+
+const TYPE_NOTE: Partial<Record<GroupType, string>> = {
+  omission: 'No counterpart in the translation (possible omission)',
+  addition: 'No counterpart in the source (possible addition)',
+  partial: 'Partial equivalent: more general, more specific, or a nuance lost or added',
+  paraphrase: 'Paraphrase: same meaning in different wording',
+  shifted: 'Possible mistranslation',
 }
 
 interface StoredRow {
@@ -30,6 +38,7 @@ interface StoredRow {
   sourceHash: string
   targetHash: string
   alignment: Pick<TextAlignment, 'srcWords' | 'tgtWords' | 'links'>
+  classification?: AlignmentClassification | null
 }
 
 export function useAlignmentView(document: Ref<Document | null>, translations: Ref<Record<number, string>>, active: Ref<boolean>) {
@@ -41,6 +50,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   let stored = new Map<number, StoredRow>()
   let storedLoad: { docId: number; done: Promise<void> } | null = null
   const visible = new Set<number>()
+  /** Note for the word under the pointer (issue message or group type), positioned in viewport coordinates. */
+  const hoverNote = ref<{ text: string; x: number; y: number; issue: boolean } | null>(null)
 
   const on = computed(() => enabled.value && active.value)
 
@@ -81,6 +92,48 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     return storedLoad.done
   }
 
+  /** The chunk's entity mentions with a preferred translation (own, else the document-scope parent's). */
+  function chunkEntities(chunkId: number): Array<{ text: string; preferred: string }> {
+    const doc = document.value
+    const chunk = doc?.chunks.find((c) => c.id === chunkId)
+    if (!doc || !chunk) return []
+    const parents = new Map(doc.entities.map((e) => [e.id, e]))
+    return chunk.entities.flatMap((e) => {
+      const preferred = e.preferredTranslation ?? (e.parentId != null ? parents.get(e.parentId)?.preferredTranslation : null)
+      return e.extractedText && preferred ? [{ text: e.extractedText, preferred }] : []
+    })
+  }
+
+  function classifyLocally(chunkId: number, src: string, tgt: string, a: TextAlignment): AlignmentClassification {
+    return classifyAlignment({ srcText: src, tgtText: tgt, srcLang: 'zh', tgtLang: 'en',
+      srcWords: a.srcWords, tgtWords: a.tgtWords, links: a.links, entities: chunkEntities(chunkId) })
+  }
+
+  /** Install (or replace) a chunk's classification if its texts are still the ones on screen. */
+  async function setEntry(id: number, entry: ChunkAlignment) {
+    if ((sourceEl(id)?.textContent ?? '') !== entry.src || (translations.value[id] ?? '') !== entry.tgt) return
+    byChunk.value.set(id, entry)
+    triggerRef(byChunk)
+    await nextTick()
+    paintClassification()
+    paintSelection()
+  }
+
+  /** Re-read stored alignments (after the clef judge ran) and apply their classifications to the chunks shown. */
+  async function refreshStored() {
+    const doc = document.value
+    if (!doc) return
+    storedLoad = null
+    await loadStored(doc.id)
+    for (const [id, e] of byChunk.value) {
+      const row = stored.get(id)
+      if (row?.classification && row.model === e.alignment.model) {
+        const [sh, th] = await Promise.all([sha256Hex(e.src), sha256Hex(e.tgt)])
+        if (row.sourceHash === sh && row.targetHash === th) await setEntry(id, { ...e, classification: row.classification })
+      }
+    }
+  }
+
   /** Make sure chunk `id` has an alignment for its current source text and draft. */
   async function ensure(id: number) {
     const doc = document.value
@@ -96,25 +149,27 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       await loadStored(doc.id)
       const [sh, th] = await Promise.all([sha256Hex(src), sha256Hex(tgt)])
       const row = stored.get(id)
-      let alignment: TextAlignment
       if (row && row.model === MODEL_ID && row.sourceHash === sh && row.targetHash === th) {
-        alignment = { model: row.model, ...row.alignment }
+        const alignment: TextAlignment = { model: row.model, ...row.alignment }
         aligner.prime(src, tgt, alignment)
+        // the server's classification includes the clef judgement, when there is one
+        await setEntry(id, { src, tgt, alignment, classification: row.classification ?? classifyLocally(id, src, tgt, alignment) })
       } else {
-        alignment = await aligner.align(src, tgt)
-        const body = { model: alignment.model, sourceHash: sh, targetHash: th,
+        const alignment = await aligner.align(src, tgt)
+        // deterministic classification right away; the server's (authoritative, same library) replaces it once stored
+        await setEntry(id, { src, tgt, alignment, classification: classifyLocally(id, src, tgt, alignment) })
+        const body = { model: alignment.model, sourceHash: sh, targetHash: th, sourceText: src, targetText: tgt,
           alignment: { srcWords: alignment.srcWords, tgtWords: alignment.tgtWords, links: alignment.links } }
-        stored.set(id, { chunkId: id, ...body })
+        stored.set(id, { chunkId: id, model: body.model, sourceHash: sh, targetHash: th, alignment: body.alignment })
         fetch(`/api/aligner/chunk/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+          .then(async (res) => {
+            if (!res.ok) return
+            const { classification } = (await res.json()) as { classification: AlignmentClassification | null }
+            if (!classification) return
+            stored.get(id)!.classification = classification
+            await setEntry(id, { src, tgt, alignment, classification })
+          })
           .catch(() => {})
-      }
-      // The texts may have changed while computing; only keep a result that still matches.
-      if ((sourceEl(id)?.textContent ?? '') === src && (translations.value[id] ?? '') === tgt) {
-        byChunk.value.set(id, { src, tgt, alignment })
-        triggerRef(byChunk)
-        await nextTick()
-        paintUnaligned()
-        paintSelection()
       }
     } catch (e) {
       if (String(e) !== 'Error: cancelled') console.warn('[aligner]', e)
@@ -125,28 +180,53 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     }
   }
 
-  /** Underline source words without a counterpart (punctuation excluded), for every aligned chunk on screen. */
-  function paintUnaligned() {
-    const ranges: Range[] = []
+  /**
+   * Typed highlights from each shown chunk's classification: omissions (source) and additions (translation) underlined,
+   * issues and judged mistranslations marked on both sides, partial / paraphrase (clef) marked lightly.
+   */
+  function paintClassification() {
+    const sets: Record<string, Range[]> = { 'align-omission': [], 'align-addition': [], 'align-issue': [], 'align-partial': [] }
     if (on.value) {
-      for (const [id, { src, alignment: a }] of byChunk.value) {
-        const el = sourceEl(id)
-        if (!el || el.textContent !== src || translations.value[id] !== byChunk.value.get(id)!.tgt) continue
-        const linked = new Set(a.links.map(([i]) => i))
-        a.srcWords.forEach(([s, e], i) => {
-          const w = src.slice(s, e)
-          if (linked.has(i) || PUNCT.test(w) || ZH_FUNCTION.has(w)) return
-          const r = rangeFor(el, s, e)
-          if (r) ranges.push(r)
-        })
+      for (const [id, e] of byChunk.value) {
+        const sEl = sourceEl(id), tEl = draftEl(id)
+        if (!sEl || sEl.textContent !== e.src || translations.value[id] !== e.tgt) continue
+        const a = e.alignment
+        const add = (name: string, idx: readonly number[], side: 'src' | 'tgt') => {
+          const el = side === 'src' ? sEl : tEl
+          if (!el) return
+          for (const k of idx) {
+            const w = (side === 'src' ? a.srcWords : a.tgtWords)[k]
+            const r = w && rangeFor(el, w[0], w[1])
+            if (r) sets[name]!.push(r)
+          }
+        }
+        for (const g of e.classification.groups) {
+          if (g.type === 'omission') add('align-omission', g.src, 'src')
+          else if (g.type === 'addition') add('align-addition', g.tgt, 'tgt')
+          else if (g.type === 'shifted') { add('align-issue', g.src, 'src'); add('align-issue', g.tgt, 'tgt') }
+          else if (g.type === 'partial' || g.type === 'paraphrase') { add('align-partial', g.src, 'src'); add('align-partial', g.tgt, 'tgt') }
+        }
+        for (const i of e.classification.issues) { add('align-issue', i.src, 'src'); add('align-issue', i.tgt, 'tgt') }
       }
     }
-    setHighlight('align-unaligned', ranges)
+    for (const [name, ranges] of Object.entries(sets)) setHighlight(name, ranges)
+    setHighlight('align-unaligned', []) // superseded by the typed highlights
   }
 
   function clearHover() {
     setHighlight('align-hover', [])
     setHighlight('align-focus', [])
+    hoverNote.value = null
+  }
+
+  /** The issue or notable group type covering word `k` on one side of a chunk, as a short note. */
+  function noteFor(e: ChunkAlignment, side: 'src' | 'tgt', k: number): { text: string; issue: boolean } | null {
+    const issue = e.classification.issues.find((i) => (side === 'src' ? i.src : i.tgt).includes(k))
+    if (issue) return { text: issue.message, issue: true }
+    const g = e.classification.groups.find((x) => (side === 'src' ? x.src : x.tgt).includes(k))
+    const base = g && TYPE_NOTE[g.type]
+    if (!g || !base) return null
+    return { text: g.by === 'clef' && g.p != null ? `${base} (${Math.round(g.p * 100)}%)` : base, issue: g.type === 'shifted' }
   }
 
   /** Pointer over a source chunk or an aligned draft: highlight the word under it and its counterparts. */
@@ -173,6 +253,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     const words = srcBox ? a.srcWords : a.tgtWords
     setHighlight('align-focus', [...group].flatMap((k) => rangeFor(box, ...words[k]!) ?? []))
     setHighlight('align-hover', other ? [...hits].flatMap((k) => rangeFor(other, ...otherWords[k]!) ?? []) : [])
+    const note = noteFor(entry, srcBox ? 'src' : 'tgt', word)
+    hoverNote.value = note ? { ...note, x: e.clientX, y: e.clientY } : null
   }
 
   /**
@@ -251,7 +333,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       clearHover()
       aligner.cancelPending()
     }
-    paintUnaligned()
+    paintClassification()
     paintSelection()
   }, { immediate: true })
 
@@ -264,7 +346,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   watch(() => document.value?.chunks.map((c) => c.id).join(','), async () => {
     byChunk.value = new Map()
     await nextTick()
-    paintUnaligned()
+    paintClassification()
   })
 
   onUnmounted(() => {
@@ -272,7 +354,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     window.document.removeEventListener('selectionchange', paintSelection)
     setHighlight('align-selection', [])
     clearHover()
-    setHighlight('align-unaligned', [])
+    for (const n of ['align-unaligned', 'align-omission', 'align-addition', 'align-issue', 'align-partial']) setHighlight(n, [])
     aligner.cancelPending()
   })
 
@@ -281,8 +363,17 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     return !!e && e.tgt === (translations.value[chunkId] ?? '')
   }
 
+  /** Issues of a chunk's current alignment (for the chunk's issue chip). */
+  const chunkIssues = (chunkId: number): AlignmentIssue[] => {
+    const e = byChunk.value.get(chunkId)
+    return e && e.tgt === (translations.value[chunkId] ?? '') ? e.classification.issues : []
+  }
+
   return {
     alignmentEnabled: enabled,
+    alignmentHoverNote: hoverNote,
+    chunkAlignmentIssues: chunkIssues,
+    refreshStoredAlignments: refreshStored,
     alignmentOn: on,
     toggleAlignment: toggle,
     editingChunkId,

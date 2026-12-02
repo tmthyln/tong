@@ -53,5 +53,8 @@ export interface ClassifyInput {
   entities?: ReadonlyArray<{ text: string; preferred: string }>
 }
 
-/** Stable identity of an issue (for "already followed up" bookkeeping). */
-export const issueKey = (i: AlignmentIssue) => `${i.kind}:${i.src.join(',')}>${i.tgt.join(',')}`
+/**
+ * Identity of an issue for "already handed to the agent" bookkeeping: kind + message (which quotes the words involved),
+ * so the same problem keeps its key when the chunk is re-aligned and word indices shift.
+ */
+export const issueKey = (i: AlignmentIssue) => `${i.kind}:${i.message}`

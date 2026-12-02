@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import { getUserId, userType } from '../lib/auth'
+import { classifyRow, parseClassification, sha256Hex, type AlignmentRow } from '../lib/alignment-store'
 
 /**
  * Word-aligner assets for the in-browser runtime (`src/aligner/`): the ONNX model bundle and onnxruntime-web's WASM
@@ -77,37 +78,62 @@ export function parseAlignment(body: unknown): StoredAlignment | null {
   }
 }
 
-// GET /api/aligner/document/:id — stored alignments of the document's chunks: [{ chunkId, model, sourceHash, targetHash, alignment }]
+// GET /api/aligner/document/:id — stored alignments of the document's chunks:
+// [{ chunkId, model, sourceHash, targetHash, alignment, classification }]
 alignerRoutes.get('/document/:id', async (c) => {
   const id = parseInt(c.req.param('id'), 10)
   if (isNaN(id)) return c.json({ error: 'Invalid document ID' }, 400)
   const { results } = await c.env.DB.prepare(
-    `SELECT a.text_chunk_id, a.model, a.source_hash, a.target_hash, a.alignment
+    `SELECT a.text_chunk_id, a.model, a.source_hash, a.target_hash, a.alignment, a.classification
      FROM chunk_alignment a JOIN text_chunk t ON t.id = a.text_chunk_id
      WHERE t.source_document_id = ?`,
-  ).bind(id).all<{ text_chunk_id: number; model: string; source_hash: string; target_hash: string; alignment: string }>()
+  ).bind(id).all<{ text_chunk_id: number; model: string; source_hash: string; target_hash: string; alignment: string; classification: string | null }>()
   return c.json(results.map((r) => ({
     chunkId: r.text_chunk_id, model: r.model, sourceHash: r.source_hash, targetHash: r.target_hash,
     alignment: JSON.parse(r.alignment) as StoredAlignment['alignment'],
+    classification: parseClassification(r.classification),
   })))
 })
 
-// PUT /api/aligner/chunk/:chunkId — store (replace) the chunk's alignment for a model.
+const MAX_TEXT = 50_000
+
+// PUT /api/aligner/chunk/:chunkId — store (replace) the chunk's alignment for a model, with the texts it was computed on
+// ({ ...StoredAlignment, sourceText, targetText }). Classifies it (shared/alignment; a clef judgement of the same texts is
+// kept), hands new issues to the user's translation agent, and returns { ok, classification }.
 alignerRoutes.put('/chunk/:chunkId', async (c) => {
-  if (userType(getUserId(c)) === 'public') return c.json({ error: 'Unauthorized' }, 401)
+  const userId = getUserId(c)
+  if (userType(userId) === 'public') return c.json({ error: 'Unauthorized' }, 401)
   const chunkId = parseInt(c.req.param('chunkId'), 10)
   if (isNaN(chunkId)) return c.json({ error: 'Invalid chunk ID' }, 400)
-  const parsed = parseAlignment(await c.req.json().catch(() => null))
-  if (!parsed) return c.json({ error: 'Invalid alignment' }, 400)
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+  const parsed = parseAlignment(body)
+  const sourceText = body?.sourceText, targetText = body?.targetText
+  if (!parsed || typeof sourceText !== 'string' || typeof targetText !== 'string' ||
+      sourceText.length > MAX_TEXT || targetText.length > MAX_TEXT) return c.json({ error: 'Invalid alignment' }, 400)
+  const [sh, th] = await Promise.all([sha256Hex(sourceText), sha256Hex(targetText)])
+  if (sh !== parsed.sourceHash || th !== parsed.targetHash) return c.json({ error: 'Hashes do not match the texts' }, 400)
+
+  const prev = await c.env.DB.prepare(
+    'SELECT * FROM chunk_alignment WHERE text_chunk_id = ? AND model = ?',
+  ).bind(chunkId, parsed.model).first<AlignmentRow>()
+  const same = prev && prev.source_hash === sh && prev.target_hash === th
+  const row: AlignmentRow = {
+    text_chunk_id: chunkId, model: parsed.model, source_hash: sh, target_hash: th,
+    alignment: JSON.stringify(parsed.alignment), source_text: sourceText, target_text: targetText,
+    classification: same ? prev.classification : null, followed_up: prev?.followed_up ?? null,
+  }
+  const classification = await classifyRow(c.env.DB, row)
   const { meta } = await c.env.DB.prepare(
-    `INSERT INTO chunk_alignment (text_chunk_id, model, source_hash, target_hash, alignment, date_created)
-     SELECT id, ?, ?, ?, ?, ? FROM text_chunk WHERE id = ?
+    `INSERT INTO chunk_alignment (text_chunk_id, model, source_hash, target_hash, alignment, date_created, source_text, target_text, classification, followed_up)
+     SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM text_chunk WHERE id = ?
      ON CONFLICT (text_chunk_id, model) DO UPDATE SET
-       source_hash = excluded.source_hash, target_hash = excluded.target_hash,
-       alignment = excluded.alignment, date_created = excluded.date_created`,
-  ).bind(parsed.model, parsed.sourceHash, parsed.targetHash, JSON.stringify(parsed.alignment), new Date().toISOString(), chunkId).run()
+       source_hash = excluded.source_hash, target_hash = excluded.target_hash, alignment = excluded.alignment,
+       date_created = excluded.date_created, source_text = excluded.source_text, target_text = excluded.target_text,
+       classification = excluded.classification`,
+  ).bind(parsed.model, sh, th, row.alignment, new Date().toISOString(), sourceText, targetText,
+    classification ? JSON.stringify(classification) : null, row.followed_up, chunkId).run()
   if (!meta.changes) return c.json({ error: 'Not found' }, 404)
-  return c.json({ ok: true })
+  return c.json({ ok: true, classification })
 })
 
 export default alignerRoutes

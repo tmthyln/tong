@@ -149,5 +149,5 @@ export function describeFact(f: NumFact): string {
   const [k, v] = [f[0], Number(f.slice(2))]
   if (k === 'm') return EN_MONTH[v - 1]![0]!.toUpperCase() + EN_MONTH[v - 1]!.slice(1)
   if (k === 'w') return EN_WEEKDAY[v - 1]![0]!.toUpperCase() + EN_WEEKDAY[v - 1]!.slice(1)
-  return v.toLocaleString('en-US')
+  return Number.isInteger(v) && v < 10000 ? String(v) : v.toLocaleString('en-US') // years read as 2005, not 2,005
 }
