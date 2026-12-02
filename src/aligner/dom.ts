@@ -57,19 +57,6 @@ export function offsetAtPoint(root: Node, x: number, y: number): number | null {
   return null
 }
 
-/**
- * Index of the word under textContent offset `off`. The caret sits *between* characters, so the character after it
- * (or, at a word's end, the one before) decides; null between words.
- */
-export function wordAtOffset(words: ReadonlyArray<readonly [number, number]>, off: number): number | null {
-  let hit: number | null = null
-  words.forEach(([s, e], i) => {
-    if (s <= off && off < e) hit = i
-    else if (hit == null && off === e) hit = i
-  })
-  return hit
-}
-
 export async function sha256Hex(text: string): Promise<string> {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('')

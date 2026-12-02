@@ -917,6 +917,55 @@ libraryRoutes.post('/document/:id/reembed', async (c) => {
   }
 })
 
+// POST /api/library/document/:id/reingest
+// Re-runs the ingestion workflow (extract, chunk, embed, entities, relationships,
+// initial translation) for a document that has no chunks — e.g. after a table
+// rebuild cascade-deleted them. Refuses when chunks exist, since ingestion would
+// add a second set rather than replace the first.
+libraryRoutes.post('/document/:id/reingest', async (c) => {
+  if (userType(getUserId(c)) === 'public') {
+    return c.json({ error: 'Unauthorized' }, 401)
+  }
+  const id = parseInt(c.req.param('id'), 10)
+  if (isNaN(id)) return c.json({ error: 'Invalid document ID' }, 400)
+
+  const doc = await c.env.DB.prepare(
+    `SELECT original_doc_location, original_doc_filename, original_doc_mimetype, original_doc_content_hash,
+            date_uploaded, parent_id, knowledge_scope_id,
+            (SELECT COUNT(*) FROM text_chunk WHERE source_document_id = document.id) AS chunk_count
+     FROM document WHERE id = ?`
+  )
+    .bind(id)
+    .first<{
+      original_doc_location: string
+      original_doc_filename: string
+      original_doc_mimetype: string
+      original_doc_content_hash: string
+      date_uploaded: string
+      parent_id: number | null
+      knowledge_scope_id: number | null
+      chunk_count: number
+    }>()
+  if (!doc) return c.json({ error: 'Document not found' }, 404)
+  if (doc.chunk_count > 0) {
+    return c.json({ error: `Document already has ${doc.chunk_count} chunks` }, 409)
+  }
+
+  const instance = await c.env.INGEST_DOCUMENT_WORKFLOW.create({
+    params: {
+      documentId: id,
+      location: doc.original_doc_location,
+      filename: doc.original_doc_filename,
+      mimetype: doc.original_doc_mimetype,
+      contentHash: doc.original_doc_content_hash,
+      dateUploaded: doc.date_uploaded,
+      parentId: doc.parent_id,
+      knowledgeScopeId: doc.knowledge_scope_id,
+    },
+  })
+  return c.json({ documentId: id, workflowId: instance.id }, 202)
+})
+
 // POST /api/library/reembed
 // Re-embeds every document's chunks. Documents run sequentially; one failing
 // doesn't stop the rest. The response lists per-document outcomes.

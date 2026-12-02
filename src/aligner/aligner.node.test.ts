@@ -10,12 +10,11 @@ import { join } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { AlignerConfig } from './config'
 import { decodeLinks, resolveNested } from './decode'
-import { wordAtOffset } from './dom'
 import { makeLabels } from './labels'
 import { alignWords, planDirection, type AlignerBackend } from './pipeline'
 import type { TokenizeFn } from './prompt'
 import { sentenceEnds, windowFor } from './windows'
-import { glinerSplit, segmentWords } from './words'
+import { glinerSplit, segmentWords, wordAtOffset } from './words'
 
 interface FixturePrompt {
   query_start: number; query_end: number; labels: string[]; doc_start: number; doc_end: number

@@ -7,7 +7,8 @@
 import { computed, nextTick, onUnmounted, ref, shallowRef, triggerRef, watch, type Ref } from 'vue'
 import type { Document } from '../types/document'
 import type { TextAlignment } from '../aligner/protocol'
-import { offsetAtPoint, rangeFor, setHighlight, sha256Hex, wordAtOffset } from '../aligner/dom'
+import { offsetAtPoint, rangeFor, setHighlight, sha256Hex } from '../aligner/dom'
+import { wordAtOffset } from '../aligner/words'
 import { useAligner } from './useAligner'
 import { MODEL_ID } from '../aligner/config'
 

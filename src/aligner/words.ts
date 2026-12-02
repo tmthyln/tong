@@ -56,3 +56,16 @@ export function joinWords(words: readonly string[]): { text: string; offsets: Ar
   }
   return { text: words.join(' '), offsets }
 }
+
+/**
+ * Index of the word under textContent offset `off`. The caret sits *between* characters, so the character after it
+ * (or, at a word's end, the one before) decides; null between words.
+ */
+export function wordAtOffset(words: ReadonlyArray<readonly [number, number]>, off: number): number | null {
+  let hit: number | null = null
+  words.forEach(([s, e], i) => {
+    if (s <= off && off < e) hit = i
+    else if (hit == null && off === e) hit = i
+  })
+  return hit
+}
