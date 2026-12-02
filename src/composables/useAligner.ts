@@ -26,14 +26,58 @@ let running: Pending | null = null
 const queue: Pending[] = []
 const memo = new Map<string, Promise<TextAlignment>>()
 
-function ensureWorker(): Worker {
+// Multi-threaded WASM inside a worker never starts in some embedded browsers (ORT session creation hangs with no
+// error). If the sessions are not up this long after the files are loaded, restart single-threaded and remember it.
+const SESSION_TIMEOUT_MS = 20_000
+const SINGLE_THREAD_KEY = 'tong.aligner.singleThread'
+let watchdog: ReturnType<typeof setTimeout> | null = null
+
+function singleThreadPreferred(): boolean {
+  try {
+    return localStorage.getItem(SINGLE_THREAD_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function fail(message: string) {
+  status.value = 'error'
+  error.value = message
+  const pending = [...queue.splice(0), ...(running ? [running] : [])]
+  running = null
+  for (const p of pending) {
+    memo.delete(p.key)
+    p.reject(new Error(message))
+  }
+}
+
+function ensureWorker(threads?: number): Worker {
   if (worker) return worker
   status.value = 'loading'
-  worker = new Worker(new URL('../aligner/worker.ts', import.meta.url), { type: 'module' })
-  worker.onmessage = (e: MessageEvent<WorkerReply>) => {
+  const w = new Worker(new URL('../aligner/worker.ts', import.meta.url), { type: 'module' })
+  worker = w
+  w.onerror = (e) => fail(`aligner worker failed to load${e.message ? `: ${e.message}` : ''}`)
+  w.onmessage = (e: MessageEvent<WorkerReply>) => {
     const m = e.data
     if (m.type === 'progress') progress.value = Math.min(1, m.loaded / m.total)
-    else if (m.type === 'ready') {
+    else if (m.type === 'loaded') {
+      if (m.threads > 1) {
+        watchdog = setTimeout(() => {
+          if (worker !== w || status.value !== 'loading') return
+          console.warn('[aligner] multi-threaded WASM did not start; restarting single-threaded')
+          try {
+            localStorage.setItem(SINGLE_THREAD_KEY, '1')
+          } catch { /* private mode */ }
+          w.terminate()
+          worker = null
+          if (running) queue.push(running) // resend after the restart
+          running = null
+          ensureWorker(1)
+          pump()
+        }, SESSION_TIMEOUT_MS)
+      }
+    } else if (m.type === 'ready') {
+      if (watchdog) clearTimeout(watchdog)
       status.value = 'ready'
       device.value = m.device
       progress.value = 1
@@ -49,16 +93,12 @@ function ensureWorker(): Worker {
       }
       pump()
     } else if (m.type === 'error') {
-      status.value = 'error'
-      error.value = m.message
-      for (const p of queue.splice(0)) {
-        memo.delete(p.key)
-        p.reject(new Error(m.message))
-      }
+      if (watchdog) clearTimeout(watchdog)
+      fail(m.message)
     }
   }
-  worker.postMessage({ type: 'init' })
-  return worker
+  w.postMessage({ type: 'init', threads: threads ?? (singleThreadPreferred() ? 1 : undefined) })
+  return w
 }
 
 function pump() {

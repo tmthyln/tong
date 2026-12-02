@@ -49,7 +49,13 @@ async function hasWebGpu(): Promise<boolean> {
   }
 }
 
-function init() {
+/**
+ * Threads need SharedArrayBuffer, i.e. a cross-origin-isolated page (public/_headers, vite.config.ts). Some embedded
+ * browsers never start WASM threads inside a worker (session creation hangs); the page then restarts this worker with
+ * `threads: 1` (useAligner's watchdog).
+ */
+function init(requestedThreads?: number) {
+  const threads = requestedThreads ?? (self.crossOriginIsolated ? Math.min(8, navigator.hardwareConcurrency || 4) : 1)
   ready ??= (async () => {
     // Sizes are only known per response; the encoder dominates, so report against a fixed estimate refined as we go.
     let loaded = 0
@@ -65,12 +71,12 @@ function init() {
       fetchCached(`${FILES}/vocab_map.bin`, progress), fetchCached(`${FILES}/head.onnx`, progress),
       fetchCached(`${FILES}/encoder.onnx`, progress),
     ])
+    ctx.postMessage({ type: 'loaded', threads })
     const device = (await hasWebGpu()) ? 'webgpu' : 'wasm'
     // The WebGPU build's CPU kernels lack GatherBlockQuantized (the q4e embedding); the plain WASM build has it.
     const ort = device === 'webgpu' ? await import('onnxruntime-web/webgpu') : await import('onnxruntime-web/wasm')
     ort.env.wasm.wasmPaths = `${self.location.origin}/api/aligner/files/${ORT_PATH}/`
-    // Threads need SharedArrayBuffer, i.e. a cross-origin-isolated page (public/_headers, vite.config.ts).
-    ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(8, navigator.hardwareConcurrency || 4) : 1
+    ort.env.wasm.numThreads = threads
     const tokenize = loadTokenizer(tokJson, tokCfg)
     const backend = await createOrtBackend(ort, {
       encoder: new Uint8Array(encoder), head: new Uint8Array(head), vocabMap: new Int32Array(vocab),
@@ -104,7 +110,7 @@ async function align(req: AlignRequest) {
 ctx.onmessage = (e) => {
   const m = e.data
   if (m.type === 'init') {
-    init().then(
+    init(m.threads).then(
       ({ device }) => ctx.postMessage({ type: 'ready', device }),
       (err: unknown) => ctx.postMessage({ type: 'error', message: String(err) }),
     )
