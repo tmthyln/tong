@@ -1,10 +1,9 @@
 import { Hono } from 'hono'
 import { getUserId, userType } from '../lib/auth'
 import { classifyRow, followUpIssues, parseClassification, sha256Hex, type AlignmentRow } from '../lib/alignment-store'
-import { estimateUsd, judgeTargets } from '../lib/alignment-judge'
+import { estimateUsd, JUDGE_CAP_USD, judgeTargets } from '../lib/alignment-judge'
 import { startEnrichmentRun } from '../lib/enrichment-run'
 import { CLEF_MODEL } from '../../shared/alignment/clef'
-import { JUDGE_CAP_USD } from '../workflows/judge-alignment'
 
 /**
  * Word-aligner assets for the in-browser runtime (`src/aligner/`): the ONNX model bundle and onnxruntime-web's WASM

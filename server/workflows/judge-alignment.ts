@@ -9,11 +9,11 @@
 import { WorkflowEntrypoint, WorkflowStep, WorkflowEvent } from 'cloudflare:workers'
 import { CLEF_MODEL, CLEF_PRICE_PER_M, CLEF_TOKENS_PER_GROUP } from '../../shared/alignment/clef'
 import { applyVerdicts, judgeGroup, judgeTargets, mapLimitUntil, type Verdict } from '../lib/alignment-judge'
+export { JUDGE_CAP_USD } from '../lib/alignment-judge'
 import { followUpIssues, parseClassification, type AlignmentRow } from '../lib/alignment-store'
 import { completeEnrichmentRun, failEnrichmentRun } from '../lib/enrichment-run'
 import type { Span, Link } from '../../shared/alignment/types'
 
-export const JUDGE_CAP_USD = 1
 const CONCURRENCY = 8
 
 export interface JudgeAlignmentParams {

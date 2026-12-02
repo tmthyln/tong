@@ -16,6 +16,9 @@ export function judgeTargets(c: AlignmentClassification): number[] {
   return c.groups.flatMap((g, k) => (g.by === 'rule' && isContentGroup(g, g.type) ? [k] : []))
 }
 
+/** Spend cap per document judgement run (USD). */
+export const JUDGE_CAP_USD = 1
+
 export const estimateUsd = (groups: number) => (groups * CLEF_TOKENS_PER_GROUP * CLEF_PRICE_PER_M) / 1e6
 
 export interface Verdict {
