@@ -43,7 +43,7 @@
 		"zod": "^4.4.3"
 	},
 	"devDependencies": {
-		"@cloudflare/vite-plugin": "^1.43.1",
+		"@cloudflare/vite-plugin": "^1.70.2",
 		"@playwright/test": "^1.61.1",
 		"@tsconfig/node24": "^24.0.4",
 		"@types/d3": "^7.4.3",
@@ -57,7 +57,7 @@
 		"vite-plugin-vue-devtools": "^8.1.5",
 		"vitest": "^4.1.10",
 		"vue-tsc": "^3.2.2",
-		"wrangler": "^4.107.1"
+		"wrangler": "^4.170.0"
 	},
 	"engines": {
 		"node": "^20.19.0 || >=22.12.0"
