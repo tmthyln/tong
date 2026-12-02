@@ -1,6 +1,6 @@
 import { fileURLToPath, URL } from 'node:url'
 
-import { defineConfig } from 'vite'
+import { defaultClientConditions, defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import vueDevTools from 'vite-plugin-vue-devtools'
 
@@ -31,6 +31,10 @@ export default defineConfig({
 		alias: {
 			'@': fileURLToPath(new URL('./src', import.meta.url))
 		},
+		// onnxruntime-web (word aligner): pick the builds that fetch their .wasm and JS glue from `ort.env.wasm.wasmPaths`
+		// (R2, /api/aligner/files) instead of the default ones, which make Vite emit the WASM binaries as static assets —
+		// the WebGPU one is 28.7 MB, over Workers' 25 MiB asset limit, and failed the deploy.
+		conditions: ['onnxruntime-web-use-extern-wasm', ...defaultClientConditions],
 	},
 	server: {
 		// Cross-origin isolation (as public/_headers in production): SharedArrayBuffer for the word aligner's
