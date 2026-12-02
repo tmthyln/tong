@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { AlignerConfig } from './config'
 import { decodeLinks, resolveNested } from './decode'
+import { wordAtOffset } from './dom'
 import { makeLabels } from './labels'
 import { alignWords, planDirection, type AlignerBackend } from './pipeline'
 import type { TokenizeFn } from './prompt'
@@ -68,6 +69,17 @@ describe('aligner: labels, windows, words', () => {
     expect(ws.map((w) => zh.slice(w.start, w.end))).toEqual(ws.map((w) => w.text))
     expect(ws.map((w) => w.text).join('')).toBe(zh)
     expect(ws.at(-1)!.text).toBe('。')
+  })
+})
+
+describe('aligner: caret -> word', () => {
+  it('takes the character after the caret, or the word just ended', () => {
+    const words: Array<[number, number]> = [[0, 2], [3, 5], [5, 6]]
+    expect(wordAtOffset(words, 0)).toBe(0)
+    expect(wordAtOffset(words, 2)).toBe(0)   // end of word 0, before the space
+    expect(wordAtOffset(words, 5)).toBe(2)   // between adjacent words: the following one
+    expect(wordAtOffset(words, 6)).toBe(2)
+    expect(wordAtOffset(words, 9)).toBeNull()
   })
 })
 

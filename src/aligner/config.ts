@@ -26,4 +26,6 @@ export interface AlignerConfig {
 
 /** Bundle served from R2 through /api/aligner/files/<MODEL_PATH>/... (versioned path: immutable). */
 export const MODEL_PATH = 'e52b/q4e/v1'
+/** `${model}-${variant}` of that bundle, as stored with each alignment. */
+export const MODEL_ID = 'e52b-q4e'
 export const ORT_PATH = 'ort/1.31.1'

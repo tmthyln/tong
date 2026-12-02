@@ -9,6 +9,7 @@ import { useUser } from '../composables/useUser'
 import { useTranslation } from '../composables/useTranslation'
 import { useSelectionToolbar } from '../composables/useSelectionToolbar'
 import { useTranslationAgent } from '../composables/useTranslationAgent'
+import { useAlignmentView } from '../composables/useAlignmentView'
 import InlineSuggestions from '../components/agent/InlineSuggestions.vue'
 import type { Entity, Chunk, Document, SimilarDoc } from '../types/document'
 import { isTranslationNotReady, type EnrichmentRunStatus } from '../composables/translationReadiness'
@@ -299,6 +300,24 @@ const {
   markFailed,
 } = useSelectionToolbar(document, entityById, fetchDocument)
 
+const {
+  alignmentEnabled,
+  alignmentOn,
+  toggleAlignment,
+  editingChunkId,
+  alignmentComputing,
+  isAligned,
+  alignerStatus,
+  alignerProgress,
+  alignerDevice,
+  alignerError,
+  onAlignmentMouseMove,
+  onAlignmentMouseLeave,
+  startEdit,
+  stopEdit,
+  registerAlignmentSource,
+} = useAlignmentView(document, translations, translationMode)
+
 const similarDocs = ref<SimilarDoc[] | null>(null)
 const similarLoading = ref(false)
 
@@ -484,6 +503,27 @@ onUnmounted(() => {
         <v-btn icon="mdi-arrow-left" variant="text" to="/library" />
         <h1 class="text-h4 ml-2">{{ documentTitle }}</h1>
         <v-spacer />
+        <template v-if="documentMode === 'translation'">
+          <span v-if="alignmentOn && alignerStatus === 'loading'" class="aligner-status mr-2">
+            Loading aligner {{ Math.round(alignerProgress * 100) }}%
+          </span>
+          <span v-else-if="alignmentOn && alignerStatus === 'error'" class="aligner-status text-error mr-2" :title="alignerError ?? ''">
+            Aligner unavailable
+          </span>
+          <span v-else-if="alignmentOn && alignmentComputing.size > 0" class="aligner-status mr-2">
+            Aligning {{ alignmentComputing.size }} chunk{{ alignmentComputing.size === 1 ? '' : 's' }}…
+          </span>
+          <v-btn
+            icon="mdi-vector-link"
+            :variant="alignmentEnabled ? 'tonal' : 'text'"
+            :color="alignmentEnabled ? 'primary' : undefined"
+            class="mr-2"
+            :title="alignmentEnabled
+              ? `Hide word alignment${alignerDevice ? ` (aligner on ${alignerDevice === 'webgpu' ? 'GPU' : 'CPU'})` : ''}`
+              : 'Show word alignment (downloads a 190 MB model once)'"
+            @click="toggleAlignment"
+          />
+        </template>
         <v-btn-toggle v-model="documentMode" mandatory variant="outlined" rounded="lg">
           <v-btn value="reading"     icon="mdi-book-open-variant"  title="Read" />
           <v-btn value="translation" icon="mdi-translate"          title="Translate" />
@@ -518,6 +558,8 @@ onUnmounted(() => {
         @mouseup="onContentMouseUp"
         @dblclick="onContentDblClick"
         @click="onContentClick"
+        @mousemove="onAlignmentMouseMove"
+        @mouseleave="onAlignmentMouseLeave"
       >
         <v-card class="translation-text-card" />
         <div class="translation-grid">
@@ -531,9 +573,10 @@ onUnmounted(() => {
                 'translation-chunk-text--other': translationMode && translatorStatus(chunk) === 'other',
               }"
               :data-chunk-id="chunk.id"
+              :ref="(el) => registerAlignmentSource(chunk.id, el as Element | null)"
               v-html="renderChunk(chunk)"
             />
-            <div v-if="documentMode === 'translation'" class="translation-chunk-input">
+            <div v-if="documentMode === 'translation'" class="translation-chunk-input" :data-chunk-id="chunk.id">
               <!-- Compare mode: side-by-side diff -->
               <template v-if="compareState[chunk.id]">
                 <div class="diff-view">
@@ -556,6 +599,16 @@ onUnmounted(() => {
                 </div>
               </template>
 
+              <!-- Alignment view: the draft as text, word-aligned to the source; click to edit -->
+              <div
+                v-else-if="alignmentOn && editingChunkId !== chunk.id && translations[chunk.id]"
+                class="aligned-draft"
+                :class="{ 'aligned-draft--pending': !isAligned(chunk.id) }"
+                :data-chunk-id="chunk.id"
+                title="Click to edit"
+                @click="startEdit(chunk.id)"
+              >{{ translations[chunk.id] }}</div>
+
               <!-- Normal mode: textarea -->
               <template v-else>
                 <v-textarea
@@ -566,7 +619,7 @@ onUnmounted(() => {
                   rows="3"
                   placeholder="Translation…"
                   @focus="focusedChunkId = chunk.id"
-                  @blur="focusedChunkId = null; flushSave(chunk.id)"
+                  @blur="focusedChunkId = null; flushSave(chunk.id); stopEdit(chunk.id)"
                   @input="scheduleSave(chunk.id)"
                 />
               </template>
@@ -1117,6 +1170,32 @@ onUnmounted(() => {
   line-height: 1.6;
 }
 
+/* Word alignment view */
+.aligner-status {
+  font-size: 0.8rem;
+  opacity: 0.7;
+}
+
+.aligned-draft {
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 4px;
+  padding: 16px;
+  min-height: 92px;
+  font-size: 1rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: text;
+}
+
+.aligned-draft:hover {
+  border-color: rgba(var(--v-theme-on-surface), 0.6);
+}
+
+.aligned-draft--pending {
+  border-style: dashed;
+}
+
 /* Selection toolbar */
 .selection-toolbar {
   position: fixed;
@@ -1258,4 +1337,19 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
+</style>
+
+<style>
+/* CSS Custom Highlight API (src/aligner/dom.ts) — must stay unscoped: ::highlight() takes no attribute selector. */
+::highlight(align-hover) {
+  background-color: rgba(var(--v-theme-primary), 0.28);
+}
+::highlight(align-focus) {
+  background-color: rgba(var(--v-theme-primary), 0.14);
+}
+::highlight(align-unaligned) {
+  text-decoration: underline dotted rgba(var(--v-theme-warning), 0.9);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
 </style>
