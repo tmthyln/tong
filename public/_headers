@@ -1,0 +1,5 @@
+# Cross-origin isolation: SharedArrayBuffer for the word aligner's multi-threaded WASM inference
+# (src/aligner/worker.ts). `credentialless` still loads cross-origin images (without cookies).
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless

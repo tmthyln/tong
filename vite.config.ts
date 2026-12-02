@@ -24,12 +24,21 @@ export default defineConfig({
 		// turndown for HTML → Markdown; the default stub returns "".
 		agents({ stubTurndown: false }),
 	],
+	worker: {
+		format: 'es',
+	},
 	resolve: {
 		alias: {
 			'@': fileURLToPath(new URL('./src', import.meta.url))
 		},
 	},
 	server: {
+		// Cross-origin isolation (as public/_headers in production): SharedArrayBuffer for the word aligner's
+		// multi-threaded WASM inference (src/aligner/worker.ts).
+		headers: {
+			'Cross-Origin-Opener-Policy': 'same-origin',
+			'Cross-Origin-Embedder-Policy': 'credentialless',
+		},
 		watch: {
 			// Ignore generated files that might trigger HMR before WS is ready
 			ignored: ['**/node_modules/**', '**/dist/**', '**/.wrangler/**'],

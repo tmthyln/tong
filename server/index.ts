@@ -10,6 +10,7 @@ import knowledgeScopeRoutes from './routes/knowledge-scope'
 import authRoutes from './routes/auth'
 import preferencesRoutes from './routes/preferences'
 import devEvalRoutes from './routes/dev-eval'
+import alignerRoutes from './routes/aligner'
 import { reembedStaleChunks } from './lib/reembed'
 
 export { IngestDocumentWorkflow } from './workflows/ingest-document'
@@ -33,6 +34,7 @@ app.route('/api/knowledge', knowledgeRoutes)
 app.route('/api/knowledge-scope', knowledgeScopeRoutes)
 app.route('/api/preferences', preferencesRoutes)
 app.route('/api/dev/eval', devEvalRoutes)
+app.route('/api/aligner', alignerRoutes)
 
 // Agents SDK owns `/agents/*` (WebSocket + RPC for the TranslationAgent);
 // everything else falls through to the Hono app.
