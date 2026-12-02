@@ -57,6 +57,14 @@ export function offsetAtPoint(root: Node, x: number, y: number): number | null {
   return null
 }
 
+/** textContent offset of a DOM boundary point (e.g. a selection end) inside `root`. */
+export function textOffset(root: Node, node: Node, offset: number): number {
+  const r = document.createRange()
+  r.setStart(root, 0)
+  r.setEnd(node, offset)
+  return r.toString().length
+}
+
 export async function sha256Hex(text: string): Promise<string> {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('')

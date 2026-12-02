@@ -7,7 +7,8 @@
 import { computed, nextTick, onUnmounted, ref, shallowRef, triggerRef, watch, type Ref } from 'vue'
 import type { Document } from '../types/document'
 import type { TextAlignment } from '../aligner/protocol'
-import { offsetAtPoint, rangeFor, setHighlight, sha256Hex } from '../aligner/dom'
+import { offsetAtPoint, rangeFor, setHighlight, sha256Hex, textOffset } from '../aligner/dom'
+import { counterpartRuns, wordsInRange } from '../aligner/selection'
 import { wordAtOffset } from '../aligner/words'
 import { useAligner } from './useAligner'
 import { MODEL_ID } from '../aligner/config'
@@ -113,6 +114,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         triggerRef(byChunk)
         await nextTick()
         paintUnaligned()
+        paintSelection()
       }
     } catch (e) {
       if (String(e) !== 'Error: cancelled') console.warn('[aligner]', e)
@@ -173,6 +175,32 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     setHighlight('align-hover', other ? [...hits].flatMap((k) => rangeFor(other, ...otherWords[k]!) ?? []) : [])
   }
 
+  /**
+   * Text selected inside one source chunk or one aligned draft: highlight every counterpart on the other side, adjacent
+   * words merged into stretches (selection-based counterpart of the hover highlight).
+   */
+  function paintSelection() {
+    const sel = window.getSelection()
+    if (!on.value || !sel || sel.isCollapsed || !sel.rangeCount) return setHighlight('align-selection', [])
+    const r = sel.getRangeAt(0)
+    const anc = r.commonAncestorContainer
+    const el = anc.nodeType === Node.ELEMENT_NODE ? (anc as Element) : anc.parentElement
+    const srcBox = el?.closest<HTMLElement>('.translation-chunk-text[data-chunk-id]')
+    const box = srcBox ?? el?.closest<HTMLElement>('.aligned-draft[data-chunk-id]')
+    const id = box ? Number(box.dataset.chunkId) : NaN
+    const entry = byChunk.value.get(id)
+    if (!box || !entry || box.textContent !== (srcBox ? entry.src : entry.tgt)) return setHighlight('align-selection', [])
+    const a = entry.alignment
+    const start = textOffset(box, r.startContainer, r.startOffset)
+    const end = textOffset(box, r.endContainer, r.endOffset)
+    const selected = wordsInRange(srcBox ? a.srcWords : a.tgtWords, start, end)
+    const other = srcBox ? draftEl(id) : sourceEl(id)
+    const otherWords = srcBox ? a.tgtWords : a.srcWords
+    const runs = counterpartRuns(a.links, srcBox ? 'src' : 'tgt', selected)
+    setHighlight('align-selection', other ? runs.flatMap(([f, l]) => rangeFor(other, otherWords[f]![0], otherWords[l]![1]) ?? []) : [])
+  }
+  window.document.addEventListener('selectionchange', paintSelection)
+
   // Chunk source elements register themselves (template ref callback), so visibility is tracked from the moment they
   // mount, whatever order the document, drafts and DOM arrive in.
   const sources = new Map<number, Element>()
@@ -201,6 +229,9 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   }
 
   function startEdit(chunkId: number) {
+    // A drag-selection inside the draft also ends in a click: keep the selection (and its highlight) instead of editing.
+    const sel = window.getSelection()
+    if (sel && !sel.isCollapsed && draftEl(chunkId)?.contains(sel.anchorNode)) return
     editingChunkId.value = chunkId
     clearHover()
     nextTick(() => {
@@ -221,6 +252,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       aligner.cancelPending()
     }
     paintUnaligned()
+    paintSelection()
   }, { immediate: true })
 
   // Drafts arrive after the chunks render (and change on draft switches / edits): re-check the chunks on screen.
@@ -237,6 +269,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
 
   onUnmounted(() => {
     observer?.disconnect()
+    window.document.removeEventListener('selectionchange', paintSelection)
+    setHighlight('align-selection', [])
     clearHover()
     setHighlight('align-unaligned', [])
     aligner.cancelPending()

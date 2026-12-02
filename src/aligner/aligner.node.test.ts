@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { AlignerConfig } from './config'
 import { decodeLinks, resolveNested } from './decode'
+import { counterpartRuns, wordsInRange } from './selection'
 import { makeLabels } from './labels'
 import { alignWords, planDirection, type AlignerBackend } from './pipeline'
 import type { TokenizeFn } from './prompt'
@@ -79,6 +80,21 @@ describe('aligner: caret -> word', () => {
     expect(wordAtOffset(words, 5)).toBe(2)   // between adjacent words: the following one
     expect(wordAtOffset(words, 6)).toBe(2)
     expect(wordAtOffset(words, 9)).toBeNull()
+  })
+})
+
+describe('aligner: selection -> counterparts', () => {
+  const words: Array<[number, number]> = [[0, 2], [2, 4], [5, 9], [10, 12]]
+  it('finds the words a selection touches', () => {
+    expect(wordsInRange(words, 1, 3)).toEqual([0, 1])
+    expect(wordsInRange(words, 4, 5)).toEqual([])
+    expect(wordsInRange(words, 6, 11)).toEqual([2, 3])
+  })
+  it('merges linked words into consecutive runs, either direction', () => {
+    const links: Array<[number, number, number]> = [[0, 3, 1], [0, 4, 1], [1, 5, 1], [2, 9, 1], [3, 0, 1]]
+    expect(counterpartRuns(links, 'src', [0, 1, 2])).toEqual([[3, 5], [9, 9]])
+    expect(counterpartRuns(links, 'tgt', [4, 5, 0])).toEqual([[0, 1], [3, 3]])
+    expect(counterpartRuns(links, 'src', [7])).toEqual([])
   })
 })
 

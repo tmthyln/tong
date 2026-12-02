@@ -1344,6 +1344,12 @@ onUnmounted(() => {
 ::highlight(align-hover) {
   background-color: rgba(var(--v-theme-primary), 0.28);
 }
+::highlight(align-selection) {
+  background-color: rgba(var(--v-theme-secondary), 0.35);
+  text-decoration: underline solid rgba(var(--v-theme-secondary), 0.9);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
 ::highlight(align-focus) {
   background-color: rgba(var(--v-theme-primary), 0.14);
 }
