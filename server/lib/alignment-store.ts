@@ -2,7 +2,6 @@
  * Server side of alignment classification: entities for the checks, (re)classification of a stored alignment, and
  * persistence in `chunk_alignment` (migration 0023). The classification logic itself is shared/alignment.
  */
-import { getAgentByName } from 'agents'
 import type { TranslationAgent } from '../agent/translation-agent'
 import { newIssues } from './agent/alignment-followup'
 import { reclassify } from '../../shared/alignment/classify'
@@ -76,6 +75,8 @@ export async function followUpIssues(
   if (!fresh.length) return null
   const doc = await env.DB.prepare('SELECT source_document_id AS id FROM text_chunk WHERE id = ?').bind(chunkId).first<{ id: number }>()
   if (!doc) return null
+  // lazy: `agents` pulls in cloudflare:* modules, which would stop this module (and its routes) loading in Node tests
+  const { getAgentByName } = await import('agents')
   const agent = await getAgentByName<Env, TranslationAgent>(env.TRANSLATION_AGENT, userId)
   await agent.followUpAlignmentIssues({ documentId: doc.id, chunkId, sourceText, draft, issues: fresh, source })
   const keys = [...followedUp, ...fresh.map(issueKey)]
