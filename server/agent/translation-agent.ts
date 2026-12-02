@@ -1,4 +1,5 @@
 import { AIChatAgent } from '@cloudflare/ai-chat'
+import { alignmentFixPrompt, parseAlignmentFix, type FollowUpInput } from '../lib/agent/alignment-followup'
 import { convertToModelMessages, streamText, generateText, stepCountIs } from 'ai'
 import { createWorkersAI } from 'workers-ai-provider'
 import { callable } from 'agents'
@@ -291,6 +292,31 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
    * of shared + ancestor findings, investigates with the branch tools, and
    * records findings. On completion, shared candidate suggestions are promoted.
    */
+  /**
+   * Server-side entry point (Worker -> DO RPC, not exposed to the client): alignment checks or the clef judge flagged
+   * issues in a chunk's draft. Logs them, has the agent model judge each flag, and queues a corrected translation as a
+   * suggestion when at least one is a real error (server/lib/agent/alignment-followup.ts).
+   */
+  async followUpAlignmentIssues(input: FollowUpInput): Promise<{ suggestionId: string | null }> {
+    this.appendActions([{
+      type: 'alignment_issues_found', documentId: input.documentId, chunkId: input.chunkId,
+      issues: input.issues.map((i) => i.message), source: input.source, at: new Date().toISOString(),
+    }])
+    const { system, prompt } = alignmentFixPrompt(input)
+    const workersai = createWorkersAI({ binding: this.env.AI })
+    const { text } = await generateText({ model: workersai(AGENT_MODEL), system, prompt })
+    const fix = parseAlignmentFix(text, input.draft)
+    if (!fix?.translation) {
+      console.log(`[agent] alignment follow-up chunk ${input.chunkId}: no fix (${fix ? `false alarms ${fix.falseAlarms.join(',')}` : 'unparseable reply'})`)
+      return { suggestionId: null }
+    }
+    const suggestionId = this.queueSuggestion({
+      kind: 'translation', documentId: input.documentId, chunkId: input.chunkId, translation: fix.translation,
+      rationale: `Alignment ${input.source === 'clef' ? 'judge' : 'check'}: ${fix.rationale}`.trim(),
+    })
+    return { suggestionId }
+  }
+
   @callable()
   async investigate(goal: string, parentId: string = ROOT_NODE_ID): Promise<{ branchId: string }> {
     this.ensureTreeSchema()

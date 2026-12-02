@@ -2,8 +2,11 @@
  * Server side of alignment classification: entities for the checks, (re)classification of a stored alignment, and
  * persistence in `chunk_alignment` (migration 0023). The classification logic itself is shared/alignment.
  */
+import { getAgentByName } from 'agents'
+import type { TranslationAgent } from '../agent/translation-agent'
+import { newIssues } from './agent/alignment-followup'
 import { reclassify } from '../../shared/alignment/classify'
-import type { AlignmentClassification, ClassifyInput, Link, Span } from '../../shared/alignment/types'
+import { issueKey, type AlignmentClassification, type ClassifyInput, type Link, type Span } from '../../shared/alignment/types'
 
 export async function sha256Hex(text: string): Promise<string> {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
@@ -59,4 +62,24 @@ export async function saveClassification(db: D1Database, chunkId: number, model:
   await db.prepare(
     `UPDATE chunk_alignment SET classification = ?${followedUp ? ', followed_up = ?' : ''} WHERE text_chunk_id = ? AND model = ?`,
   ).bind(...[JSON.stringify(c), ...(followedUp ? [JSON.stringify(followedUp)] : []), chunkId, model]).run()
+}
+
+/**
+ * Hand a chunk's new actionable issues to the user's translation agent (once per issue: keys kept in
+ * chunk_alignment.followed_up). Returns the updated key list, or null when there was nothing new.
+ */
+export async function followUpIssues(
+  env: Env, userId: string, chunkId: number, model: string,
+  sourceText: string, draft: string, c: AlignmentClassification | null, followedUp: string[], source: 'checks' | 'clef',
+): Promise<string[] | null> {
+  const fresh = newIssues(c, followedUp)
+  if (!fresh.length) return null
+  const doc = await env.DB.prepare('SELECT source_document_id AS id FROM text_chunk WHERE id = ?').bind(chunkId).first<{ id: number }>()
+  if (!doc) return null
+  const agent = await getAgentByName<Env, TranslationAgent>(env.TRANSLATION_AGENT, userId)
+  await agent.followUpAlignmentIssues({ documentId: doc.id, chunkId, sourceText, draft, issues: fresh, source })
+  const keys = [...followedUp, ...fresh.map(issueKey)]
+  await env.DB.prepare('UPDATE chunk_alignment SET followed_up = ? WHERE text_chunk_id = ? AND model = ?')
+    .bind(JSON.stringify(keys), chunkId, model).run()
+  return keys
 }

@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { getUserId, userType } from '../lib/auth'
-import { classifyRow, parseClassification, sha256Hex, type AlignmentRow } from '../lib/alignment-store'
+import { classifyRow, followUpIssues, parseClassification, sha256Hex, type AlignmentRow } from '../lib/alignment-store'
 
 /**
  * Word-aligner assets for the in-browser runtime (`src/aligner/`): the ONNX model bundle and onnxruntime-web's WASM
@@ -133,6 +133,11 @@ alignerRoutes.put('/chunk/:chunkId', async (c) => {
   ).bind(parsed.model, sh, th, row.alignment, new Date().toISOString(), sourceText, targetText,
     classification ? JSON.stringify(classification) : null, row.followed_up, chunkId).run()
   if (!meta.changes) return c.json({ error: 'Not found' }, 404)
+  c.executionCtx.waitUntil(
+    followUpIssues(c.env, userId, chunkId, parsed.model, sourceText, targetText, classification,
+      JSON.parse(row.followed_up ?? '[]') as string[], 'checks')
+      .catch((err: unknown) => console.error('[alignment] agent follow-up failed', err)),
+  )
   return c.json({ ok: true, classification })
 })
 
