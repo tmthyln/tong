@@ -78,6 +78,12 @@ name = "refresh-char-ids"
 binding = "REFRESH_CHAR_IDS_WORKFLOW"
 class_name = "RefreshCharIdsWorkflow"
 
+# On-demand clef mistranslation judge over a document's stored word alignments (server/workflows/judge-alignment.ts)
+[[workflows]]
+name = "judge-alignment"
+binding = "JUDGE_ALIGNMENT_WORKFLOW"
+class_name = "JudgeAlignmentWorkflow"
+
 [[vectorize]]
 binding = "CHUNK_VECTORS"
 index_name = "tong-doc-chunks"

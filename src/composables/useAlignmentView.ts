@@ -32,6 +32,16 @@ const TYPE_NOTE: Partial<Record<GroupType, string>> = {
   shifted: 'Possible mistranslation',
 }
 
+export interface JudgeInfo {
+  estimate: { chunks: number; groups: number; usd: number }
+  capUsd: number
+  run: {
+    id: number; status: string; startedAt: string; completedAt: string | null; error: string | null
+    summary: { groupsJudged?: number; mistranslations?: number; usd?: number; truncated?: boolean } | null
+  } | null
+  error?: string
+}
+
 interface StoredRow {
   chunkId: number
   model: string
@@ -50,6 +60,12 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   let stored = new Map<number, StoredRow>()
   let storedLoad: { docId: number; done: Promise<void> } | null = null
   const visible = new Set<number>()
+  /** Pending PUTs of freshly computed alignments (the judge must wait for them to be stored). */
+  const pendingPuts = new Set<Promise<unknown>>()
+  /** Latest clef-judge estimate / run for the document, and the in-browser part of starting one. */
+  const judge = ref<JudgeInfo | null>(null)
+  const judgeBusy = ref<'aligning' | 'judging' | null>(null)
+  const alignAllProgress = ref<{ done: number; total: number } | null>(null)
   /** Note for the word under the pointer (issue message or group type), positioned in viewport coordinates. */
   const hoverNote = ref<{ text: string; x: number; y: number; issue: boolean } | null>(null)
 
@@ -161,7 +177,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         const body = { model: alignment.model, sourceHash: sh, targetHash: th, sourceText: src, targetText: tgt,
           alignment: { srcWords: alignment.srcWords, tgtWords: alignment.tgtWords, links: alignment.links } }
         stored.set(id, { chunkId: id, model: body.model, sourceHash: sh, targetHash: th, alignment: body.alignment })
-        fetch(`/api/aligner/chunk/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        const put = fetch(`/api/aligner/chunk/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
           .then(async (res) => {
             if (!res.ok) return
             const { classification } = (await res.json()) as { classification: AlignmentClassification | null }
@@ -170,6 +186,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
             await setEntry(id, { src, tgt, alignment, classification })
           })
           .catch(() => {})
+          .finally(() => pendingPuts.delete(put))
+        pendingPuts.add(put)
       }
     } catch (e) {
       if (String(e) !== 'Error: cancelled') console.warn('[aligner]', e)
@@ -363,6 +381,61 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     return !!e && e.tgt === (translations.value[chunkId] ?? '')
   }
 
+  async function loadJudge() {
+    const doc = document.value
+    if (!doc) return
+    try {
+      const res = await fetch(`/api/aligner/document/${doc.id}/judge`)
+      if (res.ok) judge.value = (await res.json()) as JudgeInfo
+    } catch { /* offline */ }
+  }
+
+  /** Align every chunk that has a draft (not only those on screen) and wait until all are stored. */
+  async function alignAll() {
+    const doc = document.value
+    if (!doc) return
+    const ids = doc.chunks.filter((c) => (translations.value[c.id] ?? '').trim()).map((c) => c.id)
+    alignAllProgress.value = { done: 0, total: ids.length }
+    for (const id of ids) {
+      await ensure(id)
+      while (computing.value.has(id)) await new Promise((r) => setTimeout(r, 250)) // started by the observer
+      alignAllProgress.value = { done: alignAllProgress.value.done + 1, total: ids.length }
+    }
+    await Promise.all([...pendingPuts])
+    alignAllProgress.value = null
+  }
+
+  /** Clef judgement of the whole document: align what is missing, start the run, wait for it, show the verdicts. */
+  async function startJudge() {
+    const doc = document.value
+    if (!doc || judgeBusy.value) return
+    try {
+      judgeBusy.value = 'aligning'
+      await alignAll()
+      judgeBusy.value = 'judging'
+      const res = await fetch(`/api/aligner/document/${doc.id}/judge`, { method: 'POST' })
+      if (!res.ok && res.status !== 409) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        throw new Error(body.error ?? `HTTP ${res.status}`)
+      }
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 4000))
+        await loadJudge()
+        if (judge.value?.run && judge.value.run.status !== 'in_progress') break
+      }
+      await refreshStored()
+    } catch (e) {
+      judge.value = { ...(judge.value ?? { estimate: { chunks: 0, groups: 0, usd: 0 }, capUsd: 1, run: null }), error: String(e) }
+    } finally {
+      judgeBusy.value = null
+      alignAllProgress.value = null
+    }
+  }
+
+  watch([on, () => document.value?.id], ([v]) => {
+    if (v) void loadJudge()
+  }, { immediate: true })
+
   /** Issues of a chunk's current alignment (for the chunk's issue chip). */
   const chunkIssues = (chunkId: number): AlignmentIssue[] => {
     const e = byChunk.value.get(chunkId)
@@ -374,6 +447,11 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     alignmentHoverNote: hoverNote,
     chunkAlignmentIssues: chunkIssues,
     refreshStoredAlignments: refreshStored,
+    judgeInfo: judge,
+    judgeBusy,
+    alignAllProgress,
+    startJudge,
+    loadJudge,
     alignmentOn: on,
     toggleAlignment: toggle,
     editingChunkId,

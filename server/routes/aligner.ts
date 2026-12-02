@@ -1,6 +1,10 @@
 import { Hono } from 'hono'
 import { getUserId, userType } from '../lib/auth'
 import { classifyRow, followUpIssues, parseClassification, sha256Hex, type AlignmentRow } from '../lib/alignment-store'
+import { estimateUsd, judgeTargets } from '../lib/alignment-judge'
+import { startEnrichmentRun } from '../lib/enrichment-run'
+import { CLEF_MODEL } from '../../shared/alignment/clef'
+import { JUDGE_CAP_USD } from '../workflows/judge-alignment'
 
 /**
  * Word-aligner assets for the in-browser runtime (`src/aligner/`): the ONNX model bundle and onnxruntime-web's WASM
@@ -139,6 +143,58 @@ alignerRoutes.put('/chunk/:chunkId', async (c) => {
       .catch((err: unknown) => console.error('[alignment] agent follow-up failed', err)),
   )
   return c.json({ ok: true, classification })
+})
+
+/** Groups the clef judge would still judge in a document's stored alignments, and the estimated cost. */
+async function judgeEstimate(db: D1Database, documentId: number) {
+  const { results } = await db.prepare(
+    `SELECT a.classification FROM chunk_alignment a JOIN text_chunk t ON t.id = a.text_chunk_id
+     WHERE t.source_document_id = ? AND a.classification IS NOT NULL AND a.source_text IS NOT NULL`,
+  ).bind(documentId).all<{ classification: string }>()
+  const groups = results.reduce((n, r) => n + judgeTargets(parseClassification(r.classification)!).length, 0)
+  return { chunks: results.length, groups, usd: Math.round(estimateUsd(groups) * 1e4) / 1e4 }
+}
+
+interface JudgeRunRow {
+  id: number; status: string; started_at: string; completed_at: string | null; result_summary_json: string | null; error: string | null
+}
+
+async function latestJudgeRun(db: D1Database, documentId: number) {
+  const r = await db.prepare(
+    `SELECT id, status, started_at, completed_at, result_summary_json, error FROM document_enrichment_run
+     WHERE document_id = ? AND kind = 'alignment_judgement' ORDER BY started_at DESC LIMIT 1`,
+  ).bind(documentId).first<JudgeRunRow>()
+  return r && { id: r.id, status: r.status, startedAt: r.started_at, completedAt: r.completed_at, error: r.error,
+    summary: r.result_summary_json ? (JSON.parse(r.result_summary_json) as Record<string, unknown>) : null }
+}
+
+// GET /api/aligner/document/:id/judge — what a clef judgement of the document would cost now, and the latest run.
+alignerRoutes.get('/document/:id/judge', async (c) => {
+  const id = parseInt(c.req.param('id'), 10)
+  if (isNaN(id)) return c.json({ error: 'Invalid document ID' }, 400)
+  const [estimate, run] = await Promise.all([judgeEstimate(c.env.DB, id), latestJudgeRun(c.env.DB, id)])
+  return c.json({ estimate, capUsd: JUDGE_CAP_USD, run })
+})
+
+// POST /api/aligner/document/:id/judge — judge the document's stored alignments with clef (JudgeAlignmentWorkflow),
+// capped at JUDGE_CAP_USD per run. Only chunks aligned in the browser (and stored) are judged.
+alignerRoutes.post('/document/:id/judge', async (c) => {
+  const userId = getUserId(c)
+  if (userType(userId) === 'public') return c.json({ error: 'Unauthorized' }, 401)
+  const id = parseInt(c.req.param('id'), 10)
+  if (isNaN(id)) return c.json({ error: 'Invalid document ID' }, 400)
+  const run = await latestJudgeRun(c.env.DB, id)
+  if (run?.status === 'in_progress' && Date.now() - Date.parse(run.startedAt) < 60 * 60 * 1000) {
+    return c.json({ error: 'A judgement of this document is already running', run }, 409)
+  }
+  const estimate = await judgeEstimate(c.env.DB, id)
+  if (!estimate.groups) return c.json({ error: 'Nothing to judge: align the document first (or it is already judged)', estimate }, 400)
+  const runId = await startEnrichmentRun(c.env.DB, {
+    documentId: id, kind: 'alignment_judgement', model: CLEF_MODEL,
+    params: { capUsd: JUDGE_CAP_USD, estimate, userId }, ontology: [],
+  })
+  await c.env.JUDGE_ALIGNMENT_WORKFLOW.create({ params: { documentId: id, userId, runId, capUsd: JUDGE_CAP_USD } })
+  return c.json({ runId, estimate, capUsd: JUDGE_CAP_USD }, 202)
 })
 
 export default alignerRoutes

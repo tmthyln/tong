@@ -16,6 +16,7 @@ import { reembedStaleChunks } from './lib/reembed'
 export { IngestDocumentWorkflow } from './workflows/ingest-document'
 export { RefreshCedictWorkflow } from './workflows/refresh-cedict'
 export { RefreshCharIdsWorkflow } from './workflows/refresh-char-ids'
+export { JudgeAlignmentWorkflow } from './workflows/judge-alignment'
 export { Lexicon } from './lexicon'
 export { UmapContainer } from './containers/umap'
 // Required by @cloudflare/containers outbound interception (outboundByHost).

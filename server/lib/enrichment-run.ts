@@ -8,6 +8,7 @@ export type EnrichmentKind =
   | 'entity_resolution_retroactive'
   | 'initial_translation'
   | 'initial_translation_refinement'
+  | 'alignment_judgement'
 
 export interface OntologyRef {
   kind: 'node' | 'edge'

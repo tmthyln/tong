@@ -300,6 +300,8 @@ const {
   markFailed,
 } = useSelectionToolbar(document, entityById, fetchDocument)
 
+const judgeMenuOpen = ref(false)
+
 const {
   alignmentEnabled,
   alignmentOn,
@@ -319,6 +321,10 @@ const {
   alignmentHoverNote,
   chunkAlignmentIssues,
   refreshStoredAlignments,
+  judgeInfo,
+  judgeBusy,
+  alignAllProgress,
+  startJudge,
 } = useAlignmentView(document, translations, translationMode)
 
 const similarDocs = ref<SimilarDoc[] | null>(null)
@@ -513,9 +519,39 @@ onUnmounted(() => {
           <span v-else-if="alignmentOn && alignerStatus === 'error'" class="aligner-status text-error mr-2" :title="alignerError ?? ''">
             Aligner unavailable
           </span>
+          <span v-else-if="alignmentOn && judgeBusy === 'aligning' && alignAllProgress" class="aligner-status mr-2">
+            Aligning chunks {{ alignAllProgress.done }}/{{ alignAllProgress.total }}…
+          </span>
+          <span v-else-if="alignmentOn && judgeBusy === 'judging'" class="aligner-status mr-2">
+            Checking meaning…
+          </span>
           <span v-else-if="alignmentOn && alignmentComputing.size > 0" class="aligner-status mr-2">
             Aligning {{ alignmentComputing.size }} chunk{{ alignmentComputing.size === 1 ? '' : 's' }}…
           </span>
+          <v-menu v-if="alignmentOn" v-model="judgeMenuOpen" :close-on-content-click="false" location="bottom end">
+            <template #activator="{ props }">
+              <v-btn v-bind="props" icon="mdi-scale-balance" variant="text" class="mr-1" :loading="!!judgeBusy" title="Check meaning: mistranslation judge" />
+            </template>
+            <v-card max-width="380" class="pa-3 judge-card">
+              <div class="text-subtitle-2 mb-1">Check meaning</div>
+              <div class="text-body-2 mb-2">
+                A decision model (clef) judges every aligned word group of this document for mistranslations; flagged ones go
+                to the translation agent. Chunks not yet aligned are aligned first.
+              </div>
+              <div v-if="judgeInfo" class="text-body-2 mb-2">
+                {{ judgeInfo.estimate.groups }} groups to judge in {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? '' : 's' }}
+                ≈ ${{ judgeInfo.estimate.usd.toFixed(3) }} (cap ${{ judgeInfo.capUsd }} per run)
+              </div>
+              <div v-if="judgeInfo?.run" class="text-caption mb-2">
+                Last run {{ new Date(judgeInfo.run.startedAt).toLocaleString() }}: {{ judgeInfo.run.status }}<template v-if="judgeInfo.run.summary">
+                  · {{ judgeInfo.run.summary.groupsJudged }} groups · {{ judgeInfo.run.summary.mistranslations }} possible mistranslation{{ judgeInfo.run.summary.mistranslations === 1 ? '' : 's' }}
+                  · ${{ (judgeInfo.run.summary.usd ?? 0).toFixed(3) }}<template v-if="judgeInfo.run.summary.truncated"> · stopped at the cap</template></template>
+                <template v-if="judgeInfo.run.error"> · {{ judgeInfo.run.error }}</template>
+              </div>
+              <div v-if="judgeInfo?.error" class="text-caption text-error mb-2">{{ judgeInfo.error }}</div>
+              <v-btn color="primary" size="small" :disabled="!!judgeBusy" @click="judgeMenuOpen = false; startJudge()">Run</v-btn>
+            </v-card>
+          </v-menu>
           <v-btn
             icon="mdi-vector-link"
             :variant="alignmentEnabled ? 'tonal' : 'text'"

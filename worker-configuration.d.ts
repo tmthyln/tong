@@ -12,6 +12,7 @@ interface __BaseEnv_Env {
 	INGEST_DOCUMENT_WORKFLOW: Workflow<Parameters<import("./server/index").IngestDocumentWorkflow['run']>[0]['payload']>;
 	REFRESH_CEDICT_WORKFLOW: Workflow<Parameters<import("./server/index").RefreshCedictWorkflow['run']>[0]['payload']>;
 	REFRESH_CHAR_IDS_WORKFLOW: Workflow<Parameters<import("./server/index").RefreshCharIdsWorkflow['run']>[0]['payload']>;
+	JUDGE_ALIGNMENT_WORKFLOW: Workflow<Parameters<import("./server/index").JudgeAlignmentWorkflow['run']>[0]['payload']>;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {
