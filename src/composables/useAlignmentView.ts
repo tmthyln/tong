@@ -13,6 +13,9 @@ import { wordAtOffset } from '../aligner/words'
 import { useAligner } from './useAligner'
 import { MODEL_ID } from '../aligner/config'
 import { classifyAlignment } from '../../shared/alignment/classify'
+import { isContentGroup } from '../../shared/alignment/structural'
+import { CLEF_PRICE_PER_M, CLEF_TOKENS_PER_GROUP } from '../../shared/alignment/clef'
+import { useUser } from './useUser'
 import type { AlignmentClassification, AlignmentIssue, GroupType } from '../../shared/alignment/types'
 
 const STORAGE_KEY = 'tong.alignmentView'
@@ -55,6 +58,9 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   const aligner = useAligner()
   const enabled = ref(readStored())
   const editingChunkId = ref<number | null>(null)
+  const { userType } = useUser()
+  /** Storing alignments and running the (paid) judge need a signed-in user; the public user is read-only. */
+  const signedIn = computed(() => userType.value !== 'public')
   const byChunk = shallowRef(new Map<number, ChunkAlignment>())
   const computing = ref(new Set<number>())
   let stored = new Map<number, StoredRow>()
@@ -170,24 +176,16 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         aligner.prime(src, tgt, alignment)
         // the server's classification includes the clef judgement, when there is one
         await setEntry(id, { src, tgt, alignment, classification: row.classification ?? classifyLocally(id, src, tgt, alignment) })
+        // Stored before alignments carried their texts (migration 0023): re-send it so the server can classify it, and
+        // the meaning check can see it. No re-alignment needed.
+        if (!row.classification && signedIn.value) save(id, src, tgt, sh, th, alignment)
       } else {
         const alignment = await aligner.align(src, tgt)
         // deterministic classification right away; the server's (authoritative, same library) replaces it once stored
         await setEntry(id, { src, tgt, alignment, classification: classifyLocally(id, src, tgt, alignment) })
-        const body = { model: alignment.model, sourceHash: sh, targetHash: th, sourceText: src, targetText: tgt,
-          alignment: { srcWords: alignment.srcWords, tgtWords: alignment.tgtWords, links: alignment.links } }
-        stored.set(id, { chunkId: id, model: body.model, sourceHash: sh, targetHash: th, alignment: body.alignment })
-        const put = fetch(`/api/aligner/chunk/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-          .then(async (res) => {
-            if (!res.ok) return
-            const { classification } = (await res.json()) as { classification: AlignmentClassification | null }
-            if (!classification) return
-            stored.get(id)!.classification = classification
-            await setEntry(id, { src, tgt, alignment, classification })
-          })
-          .catch(() => {})
-          .finally(() => pendingPuts.delete(put))
-        pendingPuts.add(put)
+        stored.set(id, { chunkId: id, model: alignment.model, sourceHash: sh, targetHash: th,
+          alignment: { srcWords: alignment.srcWords, tgtWords: alignment.tgtWords, links: alignment.links } })
+        if (signedIn.value) save(id, src, tgt, sh, th, alignment)
       }
     } catch (e) {
       if (String(e) !== 'Error: cancelled') console.warn('[aligner]', e)
@@ -196,6 +194,24 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       s.delete(id)
       computing.value = s
     }
+  }
+
+  /** Store an alignment with its texts; the server classifies it, and its classification replaces the local one. */
+  function save(id: number, src: string, tgt: string, sh: string, th: string, alignment: TextAlignment) {
+    const body = { model: alignment.model, sourceHash: sh, targetHash: th, sourceText: src, targetText: tgt,
+      alignment: { srcWords: alignment.srcWords, tgtWords: alignment.tgtWords, links: alignment.links } }
+    const put = fetch(`/api/aligner/chunk/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+          .then(async (res) => {
+            if (!res.ok) return
+            const { classification } = (await res.json()) as { classification: AlignmentClassification | null }
+            if (!classification) return
+            const row = stored.get(id)
+            if (row) row.classification = classification
+            await setEntry(id, { src, tgt, alignment, classification })
+          })
+          .catch(() => {})
+          .finally(() => pendingPuts.delete(put))
+    pendingPuts.add(put)
   }
 
   /**
@@ -405,15 +421,37 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     alignAllProgress.value = null
   }
 
+  /**
+   * What a judgement would cover, from this browser's alignments: groups not yet judged in the chunks aligned here, and
+   * chunks with a draft still to align (the server's estimate only sees stored alignments, i.e. none when signed out).
+   */
+  const localEstimate = computed(() => {
+    const doc = document.value
+    let groups = 0, aligned = 0, pending = 0
+    for (const c of doc?.chunks ?? []) {
+      if (!(translations.value[c.id] ?? '').trim()) continue
+      const e = byChunk.value.get(c.id)
+      if (!e || e.tgt !== translations.value[c.id]) { pending++; continue }
+      aligned++
+      groups += e.classification.groups.filter((g) => g.by === 'rule' && isContentGroup(g, g.type)).length
+    }
+    return { groups, chunks: aligned, pendingChunks: pending, usd: (groups * CLEF_TOKENS_PER_GROUP * CLEF_PRICE_PER_M) / 1e6 }
+  })
+
   /** Clef judgement of the whole document: align what is missing, start the run, wait for it, show the verdicts. */
   async function startJudge() {
     const doc = document.value
     if (!doc || judgeBusy.value) return
+    if (!signedIn.value) {
+      judge.value = { ...(judge.value ?? { estimate: { chunks: 0, groups: 0, usd: 0 }, capUsd: 1, run: null }), error: 'Sign in to run the meaning check.' }
+      return
+    }
     try {
       judgeBusy.value = 'aligning'
       await alignAll()
       judgeBusy.value = 'judging'
       const res = await fetch(`/api/aligner/document/${doc.id}/judge`, { method: 'POST' })
+      if (res.status === 401) throw new Error('Sign in to run the meaning check.')
       if (!res.ok && res.status !== 409) {
         const body = (await res.json().catch(() => ({}))) as { error?: string }
         throw new Error(body.error ?? `HTTP ${res.status}`)
@@ -425,7 +463,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       }
       await refreshStored()
     } catch (e) {
-      judge.value = { ...(judge.value ?? { estimate: { chunks: 0, groups: 0, usd: 0 }, capUsd: 1, run: null }), error: String(e) }
+      judge.value = { ...(judge.value ?? { estimate: { chunks: 0, groups: 0, usd: 0 }, capUsd: 1, run: null }), error: e instanceof Error ? e.message : String(e) }
     } finally {
       judgeBusy.value = null
       alignAllProgress.value = null
@@ -448,6 +486,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     chunkAlignmentIssues: chunkIssues,
     refreshStoredAlignments: refreshStored,
     judgeInfo: judge,
+    judgeSignedIn: signedIn,
+    judgeLocalEstimate: localEstimate,
     judgeBusy,
     alignAllProgress,
     startJudge,

@@ -322,6 +322,8 @@ const {
   chunkAlignmentIssues,
   refreshStoredAlignments,
   judgeInfo,
+  judgeSignedIn,
+  judgeLocalEstimate,
   judgeBusy,
   alignAllProgress,
   startJudge,
@@ -538,9 +540,20 @@ onUnmounted(() => {
                 A decision model (clef) judges every aligned word group of this document for mistranslations; flagged ones go
                 to the translation agent. Chunks not yet aligned are aligned first.
               </div>
-              <div v-if="judgeInfo" class="text-body-2 mb-2">
-                {{ judgeInfo.estimate.groups }} groups to judge in {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? '' : 's' }}
-                ≈ ${{ judgeInfo.estimate.usd.toFixed(3) }} (cap ${{ judgeInfo.capUsd }} per run)
+              <v-alert v-if="!judgeSignedIn" type="info" variant="tonal" density="compact" class="text-body-2 mb-2">
+                Sign in (account menu, top right) to run the check: it stores its results and spends on your account.
+                While signed out, alignments are shown but not saved.
+              </v-alert>
+              <div class="text-body-2 mb-2">
+                <template v-if="judgeLocalEstimate.chunks || !judgeInfo">
+                  {{ judgeLocalEstimate.groups }} groups to judge in {{ judgeLocalEstimate.chunks }} chunk{{ judgeLocalEstimate.chunks === 1 ? '' : 's' }} aligned so far
+                  ≈ ${{ judgeLocalEstimate.usd.toFixed(3) }}<template v-if="judgeLocalEstimate.pendingChunks">, plus {{ judgeLocalEstimate.pendingChunks }} chunk{{ judgeLocalEstimate.pendingChunks === 1 ? '' : 's' }} still to align</template>
+                </template>
+                <template v-else>
+                  {{ judgeInfo.estimate.groups }} groups to judge in {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? '' : 's' }}
+                  ≈ ${{ judgeInfo.estimate.usd.toFixed(3) }}
+                </template>
+                (cap ${{ judgeInfo?.capUsd ?? 1 }} per run)
               </div>
               <div v-if="judgeInfo?.run" class="text-caption mb-2">
                 Last run {{ new Date(judgeInfo.run.startedAt).toLocaleString() }}: {{ judgeInfo.run.status }}<template v-if="judgeInfo.run.summary">
@@ -549,7 +562,7 @@ onUnmounted(() => {
                 <template v-if="judgeInfo.run.error"> · {{ judgeInfo.run.error }}</template>
               </div>
               <div v-if="judgeInfo?.error" class="text-caption text-error mb-2">{{ judgeInfo.error }}</div>
-              <v-btn color="primary" size="small" :disabled="!!judgeBusy" @click="judgeMenuOpen = false; startJudge()">Run</v-btn>
+              <v-btn color="primary" size="small" :disabled="!!judgeBusy || !judgeSignedIn" @click="judgeMenuOpen = false; startJudge()">Run</v-btn>
             </v-card>
           </v-menu>
           <v-btn
