@@ -2,6 +2,7 @@
 import { entityIssues, numberIssues, untranslatedIssues } from './checks'
 import { buildGroups } from './groups'
 import { structuralType } from './structural'
+import { MISTRANSLATION_MIN_P } from './clef'
 import type { AlignmentClassification, AlignmentGroup, AlignmentIssue, ClassifyInput } from './types'
 
 export function words(text: string, spans: ClassifyInput['srcWords']): string[] {
@@ -16,6 +17,17 @@ export function classifyAlignment(inp: ClassifyInput): AlignmentClassification {
   return { version: 1, groups, issues }
 }
 
+/** Issues to show and act on: judged mistranslations below MISTRANSLATION_MIN_P are dropped (also in classifications
+ * stored before the threshold existed). */
+export function confidentIssues(c: AlignmentClassification): AlignmentIssue[] {
+  return c.issues.filter((i) => i.kind !== 'mistranslation' || confident(c, i))
+}
+
+function confident(c: AlignmentClassification, i: AlignmentIssue): boolean {
+  const g = c.groups.find((x) => x.src.join(',') === i.src.join(',') && x.tgt.join(',') === i.tgt.join(','))
+  return (g?.pShift ?? 1) >= MISTRANSLATION_MIN_P
+}
+
 /**
  * Re-run the deterministic part on top of an earlier classification of the same alignment, keeping the clef judge's
  * types and mistranslation issues (they only change when the judge runs again).
@@ -27,7 +39,8 @@ export function reclassify(inp: ClassifyInput, prev: AlignmentClassification | n
   return {
     ...next,
     groups: next.groups.map((g) => judged.get(`${g.src.join(',')}>${g.tgt.join(',')}`) ?? g),
-    issues: [...next.issues, ...prev.issues.filter((i) => i.kind === 'mistranslation')],
+    // judged mistranslations, re-filtered by the current confidence threshold (older runs raised them at any p)
+    issues: [...next.issues, ...prev.issues.filter((i) => i.kind === 'mistranslation' && confident(prev, i))],
     judged: prev.judged,
   }
 }

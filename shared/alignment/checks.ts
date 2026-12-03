@@ -16,12 +16,31 @@ const text = (s: string, words: readonly Span[], idx: readonly number[]) => {
   return runs.map((r) => s.slice(words[r[0]!]![0], words[r.at(-1)!]![1])).join(' … ')
 }
 
+const ZH_NUMERAL = /[零〇一二两三四五六七八九十百千万亿\d.,]/
+
+/** The group's text with each run widened over adjacent Chinese numeral characters (no-op for other languages). */
+function numeralContext(s: string, words: readonly Span[], idx: readonly number[], lang: string): string {
+  if (lang !== 'zh') return text(s, words, idx)
+  const runs: number[][] = []
+  idx.forEach((k, n) => (n && k === idx[n - 1]! + 1 ? runs.at(-1)!.push(k) : runs.push([k])))
+  return runs.map((r) => {
+    let a = words[r[0]!]![0], b = words[r.at(-1)!]![1]
+    if (!ZH_NUMERAL.test(s.slice(a, b))) return s.slice(a, b)
+    while (a > 0 && ZH_NUMERAL.test(s[a - 1]!)) a--
+    while (b < s.length && ZH_NUMERAL.test(s[b]!)) b++
+    return s.slice(a, b)
+  }).join(' … ')
+}
+
 export function numberIssues(inp: ClassifyInput, groups: readonly RawGroup[]): AlignmentIssue[] {
   const out: AlignmentIssue[] = []
   for (const g of groups) {
     if (!g.src.length || !g.tgt.length) continue
     const st = text(inp.srcText, inp.srcWords, g.src), tt = text(inp.tgtText, inp.tgtWords, g.tgt)
-    const { onlyA, onlyB } = factMismatch(facts(st, inp.srcLang), facts(tt, inp.tgtLang))
+    // Read the whole numeral a group's words sit in: segmentation can split one (二 | 十九岁 for 二十九岁 = 29).
+    const sf = facts(numeralContext(inp.srcText, inp.srcWords, g.src, inp.srcLang), inp.srcLang)
+    const tf = facts(numeralContext(inp.tgtText, inp.tgtWords, g.tgt, inp.tgtLang), inp.tgtLang)
+    const { onlyA, onlyB } = factMismatch(sf, tf)
     if (!onlyA.length && !onlyB.length) continue
     const what = onlyA.map(describeFact).join(', ')
     const got = onlyB.map(describeFact).join(', ')

@@ -13,7 +13,13 @@ import type { GroupType, Span } from './types'
 
 export const CLEF_MODEL = '@cf/cloudflare/clef'
 export const CLEF_PRICE_PER_M = 0.24 // USD per 1M input tokens (output is free)
-export const CLEF_TOKENS_PER_GROUP = 560 // research mean 543 (+ margin), for estimates only
+export const CLEF_TOKENS_PER_GROUP = 620 // research mean 543 on the benchmark; ~625 on Tong's fiction (production, 2026-12-03)
+/**
+ * A judged `shifted` group becomes an issue (shown as one, followed up by the agent) only at this calibrated
+ * p(mistranslation). Benchmark held-out half: argmax alone P .72 / R .78; p >= 0.6 P .95 / R .78 (true positives all
+ * >= 0.68, false positives mostly 0.38-0.56). Below it the group is shown as a low-confidence "possible" mark.
+ */
+export const MISTRANSLATION_MIN_P = 0.6
 
 const LANG_NAME: Record<string, string> = { en: 'English', zh: 'Chinese', de: 'German', fr: 'French', ro: 'Romanian' }
 

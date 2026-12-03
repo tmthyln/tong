@@ -34,6 +34,12 @@ describe('alignment judge', () => {
     expect(again.issues).toEqual([])
   })
 
+  it('raises a mistranslation issue only at p(shifted) >= 0.6', () => {
+    const low = applyVerdicts(c, [{ k: 2, type: 'shifted', p: 0.45, pShift: 0.45 }], src, tgt, srcWords, tgtWords, 'now')
+    expect(low.groups[2]!.type).toBe('shifted')
+    expect(low.issues).toEqual([])
+  })
+
   it('does not repeat a deterministic issue as a mistranslation', () => {
     const withNumber: AlignmentClassification = { ...c, issues: [{ kind: 'entity', src: [3], tgt: [3], message: '杭州 is rendered as “Guangzhou”' }] }
     const out = applyVerdicts(withNumber, [{ k: 2, type: 'shifted', p: 0.9, pShift: 0.9 }], src, tgt, srcWords, tgtWords, 'now')
@@ -42,7 +48,7 @@ describe('alignment judge', () => {
   })
 
   it('estimates cost and stops issuing work once over budget', async () => {
-    expect(estimateUsd(1000)).toBeCloseTo(0.1344, 4)
+    expect(estimateUsd(1000)).toBeCloseTo(0.1488, 4)
     let spent = 0
     const out = await mapLimitUntil([1, 2, 3, 4, 5, 6], 2, () => spent >= 3, async (x) => { spent++; return x })
     expect(out.length).toBeLessThan(6)

@@ -6,6 +6,7 @@
  */
 import { issueKey, type AlignmentClassification, type AlignmentIssue, type IssueKind } from '../../../shared/alignment/types'
 import { extractJsonObject, stripJsonFences } from '../llm-utils'
+import { confidentIssues } from '../../../shared/alignment/classify'
 
 /** Issue kinds that are precise enough to act on. Omissions / additions are shown but not followed up: on the aligner's
  * own groups the omission rule has precision ~0.3 (the aligner leaves many translated words unlinked). */
@@ -15,7 +16,7 @@ export function newIssues(c: AlignmentClassification | null, followedUp: readonl
   if (!c) return []
   const done = new Set(followedUp)
   const seen = new Set<string>()
-  return c.issues.filter((i) => {
+  return confidentIssues(c).filter((i) => {
     const k = issueKey(i)
     if (!FOLLOW_UP_KINDS.includes(i.kind) || done.has(k) || seen.has(k)) return false
     seen.add(k)

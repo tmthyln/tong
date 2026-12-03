@@ -4,7 +4,7 @@
  * structural rule's type; judged `shifted` groups become `mistranslation` issues, which the agent then follows up).
  */
 import {
-  CLEF_MODEL, CLEF_PRICE_PER_M, CLEF_TOKENS_PER_GROUP, clefQuestions, clefState, readout, simplifyAnswers,
+  CLEF_MODEL, CLEF_PRICE_PER_M, CLEF_TOKENS_PER_GROUP, MISTRANSLATION_MIN_P, clefQuestions, clefState, readout, simplifyAnswers,
 } from '../../shared/alignment/clef'
 import { groupText } from '../../shared/alignment/checks'
 import { isContentGroup } from '../../shared/alignment/structural'
@@ -40,7 +40,7 @@ export function applyVerdicts(
     Object.assign(g, { type: v.type, by: 'clef', p: round(v.p), pShift: round(v.pShift) })
     // a deterministic issue (number / entity / untranslated) on the same words already says it, more precisely
     const covered = c.issues.some((i) => i.kind !== 'mistranslation' && overlaps(i.src, g.src) && overlaps(i.tgt, g.tgt))
-    if (v.type === 'shifted' && !covered) {
+    if (v.type === 'shifted' && v.pShift >= MISTRANSLATION_MIN_P && !covered) {
       issues.push({ kind: 'mistranslation', src: g.src, tgt: g.tgt,
         message: `“${groupText(srcText, srcWords, g.src)}” may be mistranslated as “${groupText(tgtText, tgtWords, g.tgt)}” (judge ${Math.round(v.pShift * 100)}%)` })
     }

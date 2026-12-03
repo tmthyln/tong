@@ -112,6 +112,10 @@ describe('numbers, dates, weekdays', () => {
     const bad = mk(['下', '周三', '见'], ['see', 'you', 'next', 'Tuesday'], [[0, 2, 1], [1, 3, 1], [2, 0, 1]])
     const groups = buildGroups(3, 4, bad.links, ['下', '周三', '见'], ['see', 'you', 'next', 'Tuesday'])
     expect(numberIssues(bad, groups).map((i) => i.message)).toEqual(['“周三” is rendered as “Tuesday”: Wednesday in the source vs Tuesday in the translation'])
+    // a numeral split by segmentation (二 | 十九岁 = 29) is read whole
+    const split = mk(['今年', '二', '十九岁'], ['twenty-nine', 'years', 'old'], [[2, 0, 1], [2, 1, 1], [2, 2, 1]])
+    expect(numberIssues(split, buildGroups(3, 3, split.links, ['今年', '二', '十九岁'], ['twenty-nine', 'years', 'old']))).toEqual([])
+    expect(zhFacts('年过五旬')).toEqual(['n:50'])
     const ok = mk(['1500万', '欧元'], ['15', 'million', 'euros'], [[0, 0, 1], [0, 1, 1], [1, 2, 1]])
     expect(numberIssues(ok, buildGroups(2, 3, ok.links, ['1500万', '欧元'], ['15', 'million', 'euros']))).toEqual([])
   })

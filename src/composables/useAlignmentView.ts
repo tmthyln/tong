@@ -12,9 +12,9 @@ import { counterpartRuns, wordsInRange } from '../aligner/selection'
 import { wordAtOffset } from '../aligner/words'
 import { useAligner } from './useAligner'
 import { MODEL_ID } from '../aligner/config'
-import { classifyAlignment } from '../../shared/alignment/classify'
+import { classifyAlignment, confidentIssues } from '../../shared/alignment/classify'
 import { isContentGroup } from '../../shared/alignment/structural'
-import { CLEF_PRICE_PER_M, CLEF_TOKENS_PER_GROUP } from '../../shared/alignment/clef'
+import { CLEF_PRICE_PER_M, CLEF_TOKENS_PER_GROUP, MISTRANSLATION_MIN_P } from '../../shared/alignment/clef'
 import { useUser } from './useUser'
 import type { AlignmentClassification, AlignmentIssue, GroupType } from '../../shared/alignment/types'
 
@@ -237,10 +237,11 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         for (const g of e.classification.groups) {
           if (g.type === 'omission') add('align-omission', g.src, 'src')
           else if (g.type === 'addition') add('align-addition', g.tgt, 'tgt')
-          else if (g.type === 'shifted') { add('align-issue', g.src, 'src'); add('align-issue', g.tgt, 'tgt') }
+          else if (g.type === 'shifted' && (g.pShift ?? 1) >= MISTRANSLATION_MIN_P) { add('align-issue', g.src, 'src'); add('align-issue', g.tgt, 'tgt') }
+          else if (g.type === 'shifted') { add('align-partial', g.src, 'src'); add('align-partial', g.tgt, 'tgt') } // low confidence
           else if (g.type === 'partial' || g.type === 'paraphrase') { add('align-partial', g.src, 'src'); add('align-partial', g.tgt, 'tgt') }
         }
-        for (const i of e.classification.issues) { add('align-issue', i.src, 'src'); add('align-issue', i.tgt, 'tgt') }
+        for (const i of confidentIssues(e.classification)) { add('align-issue', i.src, 'src'); add('align-issue', i.tgt, 'tgt') }
       }
     }
     for (const [name, ranges] of Object.entries(sets)) setHighlight(name, ranges)
@@ -255,12 +256,14 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
 
   /** The issue or notable group type covering word `k` on one side of a chunk, as a short note. */
   function noteFor(e: ChunkAlignment, side: 'src' | 'tgt', k: number): { text: string; issue: boolean } | null {
-    const issue = e.classification.issues.find((i) => (side === 'src' ? i.src : i.tgt).includes(k))
+    const issue = confidentIssues(e.classification).find((i) => (side === 'src' ? i.src : i.tgt).includes(k))
     if (issue) return { text: issue.message, issue: true }
     const g = e.classification.groups.find((x) => (side === 'src' ? x.src : x.tgt).includes(k))
     const base = g && TYPE_NOTE[g.type]
     if (!g || !base) return null
-    return { text: g.by === 'clef' && g.p != null ? `${base} (${Math.round(g.p * 100)}%)` : base, issue: g.type === 'shifted' }
+    const confident = g.type !== 'shifted' || (g.pShift ?? 1) >= MISTRANSLATION_MIN_P
+    const label = confident ? base : 'Possibly mistranslated (low confidence)'
+    return { text: g.by === 'clef' && g.p != null ? `${label} (${Math.round((g.type === 'shifted' ? g.pShift ?? g.p : g.p) * 100)}%)` : label, issue: g.type === 'shifted' && confident }
   }
 
   /** Pointer over a source chunk or an aligned draft: highlight the word under it and its counterparts. */
@@ -477,7 +480,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   /** Issues of a chunk's current alignment (for the chunk's issue chip). */
   const chunkIssues = (chunkId: number): AlignmentIssue[] => {
     const e = byChunk.value.get(chunkId)
-    return e && e.tgt === (translations.value[chunkId] ?? '') ? e.classification.issues : []
+    return e && e.tgt === (translations.value[chunkId] ?? '') ? confidentIssues(e.classification) : []
   }
 
   return {
