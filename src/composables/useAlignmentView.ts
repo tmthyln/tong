@@ -12,7 +12,7 @@ import { counterpartRuns, wordsInRange } from '../aligner/selection'
 import { wordAtOffset } from '../aligner/words'
 import { useAligner } from './useAligner'
 import { MODEL_ID } from '../aligner/config'
-import { classifyAlignment, confidentIssues } from '../../shared/alignment/classify'
+import { classifyAlignment, confidentIssues, reclassify } from '../../shared/alignment/classify'
 import { isContentGroup } from '../../shared/alignment/structural'
 import { CLEF_PRICE_PER_M, CLEF_TOKENS_PER_GROUP, MISTRANSLATION_MIN_P } from '../../shared/alignment/clef'
 import { useUser } from './useUser'
@@ -126,9 +126,13 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     })
   }
 
+  function classifyInput(chunkId: number, src: string, tgt: string, a: TextAlignment) {
+    return { srcText: src, tgtText: tgt, srcLang: 'zh', tgtLang: 'en',
+      srcWords: a.srcWords, tgtWords: a.tgtWords, links: a.links, entities: chunkEntities(chunkId) }
+  }
+
   function classifyLocally(chunkId: number, src: string, tgt: string, a: TextAlignment): AlignmentClassification {
-    return classifyAlignment({ srcText: src, tgtText: tgt, srcLang: 'zh', tgtLang: 'en',
-      srcWords: a.srcWords, tgtWords: a.tgtWords, links: a.links, entities: chunkEntities(chunkId) })
+    return classifyAlignment(classifyInput(chunkId, src, tgt, a))
   }
 
   /** Install (or replace) a chunk's classification if its texts are still the ones on screen. */
@@ -174,11 +178,13 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       if (row && row.model === MODEL_ID && row.sourceHash === sh && row.targetHash === th) {
         const alignment: TextAlignment = { model: row.model, ...row.alignment }
         aligner.prime(src, tgt, alignment)
-        // the server's classification includes the clef judgement, when there is one
-        await setEntry(id, { src, tgt, alignment, classification: row.classification ?? classifyLocally(id, src, tgt, alignment) })
-        // Stored before alignments carried their texts (migration 0023): re-send it so the server can classify it, and
-        // the meaning check can see it. No re-alignment needed.
-        if (!row.classification && signedIn.value) save(id, src, tgt, sh, th, alignment)
+        // Re-run the deterministic rules (they may have improved since this was stored), keeping the stored clef verdicts.
+        const fresh = reclassify(classifyInput(id, src, tgt, alignment), row.classification ?? null)
+        await setEntry(id, { src, tgt, alignment, classification: fresh })
+        // Re-send when the stored copy is missing (stored before migration 0023 added texts) or out of date, so the
+        // server's classification, the meaning check and agent follow-up see the same. No re-alignment needed.
+        const stale = !row.classification || JSON.stringify(row.classification.issues) !== JSON.stringify(fresh.issues)
+        if (stale && signedIn.value) save(id, src, tgt, sh, th, alignment)
       } else {
         const alignment = await aligner.align(src, tgt)
         // deterministic classification right away; the server's (authoritative, same library) replaces it once stored
