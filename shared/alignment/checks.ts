@@ -5,7 +5,7 @@
  *   untranslated  Chinese characters left in the translation
  */
 import { hasCjk } from './lexicon'
-import { describeFact, factMismatch, facts } from './numbers'
+import { ambiguousNumber, describeFact, factMismatch, facts } from './numbers'
 import type { RawGroup } from './groups'
 import type { AlignmentIssue, ClassifyInput, Span } from './types'
 
@@ -38,8 +38,10 @@ export function numberIssues(inp: ClassifyInput, groups: readonly RawGroup[]): A
     if (!g.src.length || !g.tgt.length) continue
     const st = text(inp.srcText, inp.srcWords, g.src), tt = text(inp.tgtText, inp.tgtWords, g.tgt)
     // Read the whole numeral a group's words sit in: segmentation can split one (二 | 十九岁 for 二十九岁 = 29).
-    const sf = facts(numeralContext(inp.srcText, inp.srcWords, g.src, inp.srcLang), inp.srcLang)
-    const tf = facts(numeralContext(inp.tgtText, inp.tgtWords, g.tgt, inp.tgtLang), inp.tgtLang)
+    const sc = numeralContext(inp.srcText, inp.srcWords, g.src, inp.srcLang)
+    const tc = numeralContext(inp.tgtText, inp.tgtWords, g.tgt, inp.tgtLang)
+    if (ambiguousNumber(sc, inp.srcLang) || ambiguousNumber(tc, inp.tgtLang)) continue
+    const sf = facts(sc, inp.srcLang), tf = facts(tc, inp.tgtLang)
     const { onlyA, onlyB } = factMismatch(sf, tf)
     if (!onlyA.length && !onlyB.length) continue
     const what = onlyA.map(describeFact).join(', ')

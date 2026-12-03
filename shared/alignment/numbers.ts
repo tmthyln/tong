@@ -57,11 +57,6 @@ export function zhFacts(text: string): NumFact[] {
     }
     return m
   })
-  // decades of age: 五旬 = in one's fifties (50)
-  rest = rest.replace(/([一二三四五六七八九十])旬/g, (_, d: string) => {
-    out.push(`n:${ZH_DIGIT[d] != null ? ZH_DIGIT[d]! * 10 : 100}`)
-    return ' '
-  })
   // arabic numbers with an optional 万/亿 scale: 2005, 1,500, 4.6亿, 1500万
   rest = rest.replace(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*([万亿])?/g, (_, n: string, big?: string) => {
     out.push(`n:${round(Number(n.replace(/,/g, '')) * (big ? ZH_BIG[big]! : 1))}`)
@@ -135,6 +130,16 @@ export function enFacts(text: string): NumFact[] {
   }
   flush()
   return out
+}
+
+/**
+ * Units whose value depends on context, where the check abstains rather than guess (the clef judge, which reads the
+ * sentence, covers those groups): 旬 is ten days (上旬, 中旬) or a decade of age (年过五旬).
+ */
+const ZH_AMBIGUOUS = /旬/
+
+export function ambiguousNumber(text: string, lang: string): boolean {
+  return lang === 'zh' && ZH_AMBIGUOUS.test(text)
 }
 
 export function facts(text: string, lang: string): NumFact[] {

@@ -41,9 +41,25 @@ export function segmentWords(text: string, lang: string): Word[] {
   for (const s of zhSegmenter.segment(text)) {
     if (!s.segment.trim()) continue
     // ICU keeps runs like "2024年" or "iPhone15" together; a segment never contains whitespace except as its own segment.
-    out.push({ text: s.segment, start: s.index, end: s.index + s.segment.length })
+    const w = { text: s.segment, start: s.index, end: s.index + s.segment.length }
+    const prev = out.at(-1)
+    if (prev && prev.end === w.start && splitsNumeral(prev.text, w.text)) {
+      // keep a numeral whole: ICU cuts 二十九岁 into 二 | 十九岁 (the aligner was trained on jieba / gold words, which don't)
+      prev.text += w.text
+      prev.end = w.end
+    } else out.push(w)
   }
   return out
+}
+
+const NUMERAL = '[零〇一二两三四五六七八九十百千万亿0-9０-９]'
+const ALL_NUMERAL = new RegExp(`^${NUMERAL}+$`)
+
+/** Two adjacent segments that cut through one numeral: one side is all numeral characters (not a lone 一, which is
+ * usually "a" or part of a word like 一直) and the cut falls between numeral characters. */
+function splitsNumeral(a: string, b: string): boolean {
+  const whole = (s: string) => ALL_NUMERAL.test(s) && s !== '一'
+  return (whole(a) || whole(b)) && new RegExp(`${NUMERAL}$`).test(a) && new RegExp(`^${NUMERAL}`).test(b)
 }
 
 /** Join words with single spaces (the training-time input layout) and return each word's offsets in the joined text. */

@@ -69,6 +69,9 @@ describe('aligner: labels, windows, words', () => {
     expect(ws.map((w) => zh.slice(w.start, w.end))).toEqual(ws.map((w) => w.text))
     expect(ws.map((w) => w.text).join('')).toBe(zh)
     expect(ws.at(-1)!.text).toBe('。')
+    // numerals are never split across words (ICU: 二 | 十九岁)
+    expect(segmentWords('他今年二十九岁，在第一一直走了三个月，二〇〇五年', 'zh').map((w) => w.text))
+      .toEqual(['他', '今年', '二十九岁', '，', '在', '第一', '一直', '走了', '三个月', '，', '二〇〇五年'])
   })
 })
 

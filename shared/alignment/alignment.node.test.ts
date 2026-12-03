@@ -115,7 +115,9 @@ describe('numbers, dates, weekdays', () => {
     // a numeral split by segmentation (二 | 十九岁 = 29) is read whole
     const split = mk(['今年', '二', '十九岁'], ['twenty-nine', 'years', 'old'], [[2, 0, 1], [2, 1, 1], [2, 2, 1]])
     expect(numberIssues(split, buildGroups(3, 3, split.links, ['今年', '二', '十九岁'], ['twenty-nine', 'years', 'old']))).toEqual([])
-    expect(zhFacts('年过五旬')).toEqual(['n:50'])
+    // 旬 is ten days or a decade depending on context: no guess, no issue
+    const xun = mk(['年', '过', '五旬'], ['in', 'his', 'fifties'], [[2, 2, 1]])
+    expect(numberIssues(xun, buildGroups(3, 3, xun.links, ['年', '过', '五旬'], ['in', 'his', 'fifties']))).toEqual([])
     const ok = mk(['1500万', '欧元'], ['15', 'million', 'euros'], [[0, 0, 1], [0, 1, 1], [1, 2, 1]])
     expect(numberIssues(ok, buildGroups(2, 3, ok.links, ['1500万', '欧元'], ['15', 'million', 'euros']))).toEqual([])
   })
