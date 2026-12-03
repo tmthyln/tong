@@ -80,51 +80,30 @@ function translatorStatus(chunk: Chunk): 'none' | 'ai' | 'self' | 'other' {
   return 'other'
 }
 
-const entityChips = computed<{ text: string; count: number; color: 'blue' | 'red' }[]>(() => {
+// Summary for the header chip: distinct entities (document-scoped parents plus
+// chunk-scoped orphans grouped by text) and their total mentions across chunks.
+const entitySummary = computed<{ distinct: number; total: number }>(() => {
   const doc = document.value
-  if (!doc) return []
-
-  // Document-scoped entities live at doc.entities; count = chunk entities with matching parentId
-  const docEntities = new Map<number, { text: string; count: number; firstSeen: number }>()
-  for (let i = 0; i < doc.entities.length; i++) {
-    const e = doc.entities[i]!
-    const label = e.label || e.extractedText || ''
-    if (!label) continue
-    docEntities.set(e.id, { text: label, count: 0, firstSeen: i })
-  }
+  if (!doc) return { distinct: 0, total: 0 }
+  const docEntityIds = new Set(doc.entities.map(e => e.id))
+  const seen = new Set<string>()
+  let total = 0
   for (const chunk of doc.chunks) {
     for (const e of chunk.entities) {
-      if (e.parentId == null) continue
-      const parent = docEntities.get(e.parentId)
-      if (parent) parent.count++
-    }
-  }
-
-  // Chunk-scoped orphans: chunk entities with no parentId, grouped by extractedText
-  const chunkGroups = new Map<string, { text: string; count: number; firstSeen: number }>()
-  for (const chunk of doc.chunks) {
-    for (const e of chunk.entities) {
-      if (e.parentId != null) continue
-      const key = e.extractedText || e.label || ''
-      if (!key) continue
-      const pos = chunk.order * 100000 + (e.startIndex ?? 0)
-      const existing = chunkGroups.get(key)
-      if (existing) {
-        existing.count++
-        existing.firstSeen = Math.min(existing.firstSeen, pos)
+      let key: string
+      if (e.parentId != null) {
+        if (!docEntityIds.has(e.parentId)) continue
+        key = `parent:${e.parentId}`
       } else {
-        chunkGroups.set(key, { text: key, count: 1, firstSeen: pos })
+        const text = e.extractedText || e.label || ''
+        if (!text) continue
+        key = `orphan:${text}`
       }
+      seen.add(key)
+      total++
     }
   }
-
-  const docItems = [...docEntities.values()].sort((a, b) => b.count - a.count || a.firstSeen - b.firstSeen)
-  const chunkItems = [...chunkGroups.values()].sort((a, b) => b.count - a.count || a.firstSeen - b.firstSeen)
-
-  return [
-    ...docItems.map(i => ({ ...i, color: 'blue' as const })),
-    ...chunkItems.map(i => ({ ...i, color: 'red' as const })),
-  ]
+  return { distinct: seen.size, total }
 })
 
 // Set of entity IDs that are the first occurrence of their identity key across all chunks
@@ -592,15 +571,11 @@ onUnmounted(() => {
         Initial translation drafts are still being generated for this document. Some chunks may not have a translation yet.
       </v-alert>
 
-      <div class="mb-4">
-        <v-chip
-          v-for="(chip, i) in entityChips"
-          :key="i"
-          :color="chip.color"
-          size="small"
-          variant="tonal"
-          class="mr-1 mb-1"
-        >{{ chip.text }}<span v-if="chip.count > 1" class="ml-1 opacity-60">{{ chip.count }}</span></v-chip>
+      <div v-if="entitySummary.distinct" class="mb-4">
+        <v-chip size="small" variant="tonal" color="blue" prepend-icon="mdi-tag-multiple-outline">
+          {{ entitySummary.distinct }} {{ entitySummary.distinct === 1 ? 'entity' : 'entities' }}
+          found {{ entitySummary.total }} {{ entitySummary.total === 1 ? 'time' : 'times' }}
+        </v-chip>
       </div>
 
       <!-- Reading / Translation view (unified) -->
