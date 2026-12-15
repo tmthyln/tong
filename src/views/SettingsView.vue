@@ -301,6 +301,60 @@ async function startCharDataRefresh() {
   }
 }
 
+// Meaning-search index (DICT_VECTORS): one embedding per CEDICT entry.
+interface VectorsJob {
+  jobId: string
+  status: 'running' | 'completed' | 'failed'
+  stage: 'planning' | 'embedding' | 'cleanup' | null
+  total: number | null
+  processed: number
+  removed: number
+  percent: number | null
+  error: string | null
+}
+
+const vectorsJob = ref<VectorsJob | null>(null)
+const vectorsStarting = ref(false)
+let vectorsPollTimer: ReturnType<typeof setTimeout> | null = null
+
+const VECTOR_STAGES: Record<string, string> = {
+  planning: 'Finding entries to embed…',
+  embedding: 'Embedding entries…',
+  cleanup: 'Removing vectors of deleted entries…',
+}
+
+function stopVectorsPolling() {
+  if (vectorsPollTimer) {
+    clearTimeout(vectorsPollTimer)
+    vectorsPollTimer = null
+  }
+}
+
+function scheduleVectorsPoll(jobId: string) {
+  vectorsPollTimer = setTimeout(async () => {
+    const res = await fetch(`/api/dictionary/vectors/refresh/${jobId}`)
+    if (res.ok) {
+      vectorsJob.value = await res.json() as VectorsJob
+      if (vectorsJob.value.status !== 'running') stopVectorsPolling()
+    }
+    if (vectorsPollTimer !== null) scheduleVectorsPoll(jobId)
+  }, 3000)
+}
+
+async function startVectorsRefresh() {
+  vectorsStarting.value = true
+  try {
+    const res = await fetch('/api/dictionary/vectors/refresh', { method: 'POST' })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const { jobId } = await res.json() as { jobId: string }
+    vectorsJob.value = { jobId, status: 'running', stage: null, total: null, processed: 0, removed: 0, percent: null, error: null }
+    stopVectorsPolling()
+    scheduleVectorsPoll(jobId)
+  } finally {
+    vectorsStarting.value = false
+  }
+}
+
 interface RefreshJob {
   jobId: string
   status: 'running' | 'completed' | 'failed'
@@ -359,6 +413,7 @@ onUnmounted(() => {
   stopPolling()
   stopCharIdsPolling()
   stopCharDataPolling()
+  stopVectorsPolling()
 })
 </script>
 
@@ -525,7 +580,7 @@ onUnmounted(() => {
 
     <!-- Dictionary -->
     <h2 class="text-h5 mb-3">Dictionary</h2>
-    <v-card variant="outlined" class="mb-8">
+    <v-card variant="outlined" class="mb-4">
       <v-card-text>
         <div class="d-flex align-start justify-space-between ga-4 flex-wrap">
           <div>
@@ -593,6 +648,55 @@ onUnmounted(() => {
             icon="mdi-alert-circle-outline"
           >
             <span class="text-body-2">{{ refreshJob.error ?? 'Refresh failed.' }}</span>
+          </v-alert>
+        </template>
+      </v-card-text>
+    </v-card>
+
+    <v-card variant="outlined" class="mb-8">
+      <v-card-text>
+        <div class="d-flex align-start justify-space-between ga-4 flex-wrap">
+          <div>
+            <div class="text-body-1 font-weight-medium mb-1">Meaning search index</div>
+            <div class="text-body-2 text-medium-emphasis">
+              Embed every dictionary entry (EmbeddingGemma → Vectorize) for search by meaning and "Similar words".
+              Only new or changed entries are embedded; re-run after a dictionary refresh. The first run takes a few minutes.
+            </div>
+          </div>
+          <v-btn
+            prepend-icon="mdi-refresh"
+            variant="tonal"
+            :loading="vectorsStarting"
+            :disabled="vectorsJob?.status === 'running'"
+            @click="startVectorsRefresh"
+          >
+            Update
+          </v-btn>
+        </div>
+        <template v-if="vectorsJob">
+          <v-divider class="my-4" />
+          <template v-if="vectorsJob.status === 'running'">
+            <div class="d-flex align-center justify-space-between mb-2">
+              <span class="text-body-2 font-weight-medium">{{ VECTOR_STAGES[vectorsJob.stage ?? ''] ?? 'Starting…' }}</span>
+              <span v-if="vectorsJob.total" class="text-caption text-medium-emphasis">
+                {{ vectorsJob.processed.toLocaleString() }} / {{ vectorsJob.total.toLocaleString() }} entries
+              </span>
+            </div>
+            <v-progress-linear
+              :model-value="vectorsJob.percent ?? 0"
+              :indeterminate="vectorsJob.percent === null"
+              color="primary"
+              rounded
+              height="6"
+            />
+          </template>
+          <v-alert v-else-if="vectorsJob.status === 'completed'" type="success" variant="tonal" density="compact" icon="mdi-check-circle-outline">
+            <span class="text-body-2">
+              Index up to date — {{ vectorsJob.processed.toLocaleString() }} entries embedded<template v-if="vectorsJob.removed">, {{ vectorsJob.removed.toLocaleString() }} removed</template>.
+            </span>
+          </v-alert>
+          <v-alert v-else-if="vectorsJob.status === 'failed'" type="error" variant="tonal" density="compact" icon="mdi-alert-circle-outline">
+            <span class="text-body-2">{{ vectorsJob.error ?? 'Update failed.' }}</span>
           </v-alert>
         </template>
       </v-card-text>

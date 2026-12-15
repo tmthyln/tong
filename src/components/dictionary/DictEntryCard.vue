@@ -1,15 +1,48 @@
 <script setup lang="ts">
-// One dictionary entry: headword (click to swap scripts), pronunciation, numbered senses.
+// One dictionary entry: headword (click to swap scripts), pronunciation, numbered senses,
+// and (unless dense) a "Similar words" row from the meaning-search index.
+import { ref, watch } from 'vue'
 import DictHeadword from '../DictHeadword.vue'
 import DictPronunciation from '../DictPronunciation.vue'
-import type { DictEntry } from '../../types/dictionary'
+import type { DictEntry, ScoredEntry, SimilarResponse } from '../../types/dictionary'
 
-defineProps<{
+const props = defineProps<{
   entry: DictEntry
   /** Query text, so the script it was typed in is shown first. */
   queryText?: string
   dense?: boolean
+  /** Hide the "Similar words" toggle. */
+  noSimilar?: boolean
 }>()
+
+const similarOpen = ref(false)
+const similar = ref<ScoredEntry[] | null>(null)
+const similarState = ref<'idle' | 'loading' | 'ready' | 'unindexed' | 'error'>('idle')
+
+async function toggleSimilar() {
+  similarOpen.value = !similarOpen.value
+  if (!similarOpen.value || similarState.value === 'loading' || similarState.value === 'ready') return
+  similarState.value = 'loading'
+  try {
+    const res = await fetch(`/api/dictionary/entry/${props.entry.id}/similar?limit=10`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const data = await res.json() as SimilarResponse
+    similar.value = data.results
+    similarState.value = data.indexed ? 'ready' : 'unindexed'
+  } catch {
+    similarState.value = 'error'
+  }
+}
+
+watch(() => props.entry.id, () => {
+  similarOpen.value = false
+  similar.value = null
+  similarState.value = 'idle'
+})
+
+function firstSense(e: DictEntry): string {
+  return (e.definitions[0] ?? '').split(' / ')[0]!.replace(/\[[^\]]*\]/g, '')
+}
 
 const emit = defineEmits<{ lookup: [text: string] }>()
 
@@ -60,6 +93,34 @@ function splitRefs(def: string): Array<{ text: string; ref?: string }> {
           </template>
         </span>
       </div>
+      <div v-if="!dense && !noSimilar" class="similar mt-1">
+        <button type="button" class="similar-toggle text-caption" :aria-expanded="similarOpen" @click="toggleSimilar">
+          <v-icon size="14" :icon="similarOpen ? 'mdi-chevron-down' : 'mdi-chevron-right'" />
+          Similar words
+        </button>
+        <div v-if="similarOpen" class="similar-body mt-1">
+          <v-progress-linear v-if="similarState === 'loading'" indeterminate height="2" class="my-2" />
+          <span v-else-if="similarState === 'unindexed'" class="text-caption text-medium-emphasis">
+            Not available yet: build the meaning search index in Settings → Dictionary.
+          </span>
+          <span v-else-if="similarState === 'error'" class="text-caption text-error">Couldn't load similar words.</span>
+          <span v-else-if="similar && !similar.length" class="text-caption text-medium-emphasis">No similar words found.</span>
+          <div v-else-if="similar" class="d-flex flex-wrap ga-1">
+            <DictHeadword
+              v-for="s in similar"
+              :key="s.id"
+              v-slot="{ primary }"
+              :traditional="s.traditional"
+              :simplified="s.simplified"
+            >
+              <v-chip size="small" variant="tonal" class="similar-chip" @click="emit('lookup', s.simplified)">
+                <span lang="zh">{{ primary }}</span>
+                <span class="ml-1 text-medium-emphasis similar-gloss">{{ firstSense(s) }}</span>
+              </v-chip>
+            </DictHeadword>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -96,4 +157,10 @@ function splitRefs(def: string): Array<{ text: string; ref?: string }> {
 }
 .ref { color: rgb(var(--v-theme-primary)); cursor: pointer; text-decoration: none; }
 .ref:hover { text-decoration: underline; }
+.similar-toggle {
+  display: inline-flex; align-items: center; gap: 2px; padding: 0; background: none; border: 0; cursor: pointer;
+  color: rgba(var(--v-theme-on-surface), 0.6);
+}
+.similar-toggle:hover, .similar-toggle:focus-visible { color: rgb(var(--v-theme-primary)); }
+.similar-gloss { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

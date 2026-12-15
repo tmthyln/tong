@@ -80,4 +80,17 @@ export interface DictionaryStats {
   wordFrequencies: number
   characters: number
   decompositions: number
+  /** Entries with a meaning-search vector (DICT_VECTORS). */
+  vectors: number
+}
+
+export interface ScoredEntry extends DictEntry {
+  /** Cosine similarity to the query / entry. */
+  score: number
+}
+
+export interface SimilarResponse {
+  /** False when the entry has no vector yet (index not built). */
+  indexed: boolean
+  results: ScoredEntry[]
 }

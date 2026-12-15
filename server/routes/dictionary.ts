@@ -7,6 +7,7 @@ import {
   type DisambiguateEntry,
 } from '../lib/agent/explain'
 import { basicSearch, sequenceSearch } from '../lib/agent/dictionary-search'
+import { similarEntries } from '../lib/dictionary/vectors'
 
 const dictionaryRoutes = new Hono<{ Bindings: Env }>()
 
@@ -134,17 +135,67 @@ dictionaryRoutes.get('/refresh/:jobId', async (c) => {
 // GET /api/dictionary/stats
 // Row counts of the data each search mode depends on, so the UI can say what is missing.
 dictionaryRoutes.get('/stats', async (c) => {
-  const [entries, wordFreqs, charInfo, charIds] = await c.env.DB.batch<{ n: number }>([
+  const [entries, wordFreqs, charInfo, charIds, vectors] = await c.env.DB.batch<{ n: number }>([
     c.env.DB.prepare(`SELECT count(*) AS n FROM dictionary_entry`),
     c.env.DB.prepare(`SELECT count(*) AS n FROM dictionary_word_freq`),
     c.env.DB.prepare(`SELECT count(*) AS n FROM char_info`),
     c.env.DB.prepare(`SELECT count(*) AS n FROM char_ids`),
+    c.env.DB.prepare(`SELECT count(*) AS n FROM dictionary_entry_vector`),
   ])
   return c.json({
     entries: entries.results[0]?.n ?? 0,
     wordFrequencies: wordFreqs.results[0]?.n ?? 0,
     characters: charInfo.results[0]?.n ?? 0,
     decompositions: charIds.results[0]?.n ?? 0,
+    vectors: vectors.results[0]?.n ?? 0,
+  })
+})
+
+// GET /api/dictionary/entry/:id/similar — entries closest in meaning (DICT_VECTORS neighbours).
+//
+// Query params: limit (default 8, max 30)
+// Returns { indexed: false } when the entry has no vector (index not built yet), else
+// { indexed: true, results: [{ ...entry, score }] }.
+dictionaryRoutes.get('/entry/:id/similar', async (c) => {
+  const id = Number.parseInt(c.req.param('id'), 10)
+  if (!Number.isFinite(id)) return c.json({ error: 'Bad entry id' }, 400)
+  const limit = Math.min(Math.max(Number.parseInt(c.req.query('limit') ?? '', 10) || 8, 1), 30)
+  const { indexed, results } = await similarEntries(c.env, id, limit)
+  return c.json({ indexed, results: results.map((m) => ({ ...m.entry, score: m.score })) })
+})
+
+// POST /api/dictionary/vectors/refresh
+// Starts the workflow that embeds CEDICT entries into DICT_VECTORS (semantic search).
+dictionaryRoutes.post('/vectors/refresh', async (c) => {
+  const jobId = `dictionary-vectors-${Date.now()}`
+  await c.env.DB.prepare(`INSERT INTO dictionary_vectors_job (id) VALUES (?)`).bind(jobId).run()
+  await c.env.REFRESH_DICTIONARY_VECTORS_WORKFLOW.create({ id: jobId, params: { jobId } })
+  return c.json({ jobId })
+})
+
+// GET /api/dictionary/vectors/refresh/:jobId
+dictionaryRoutes.get('/vectors/refresh/:jobId', async (c) => {
+  const job = await c.env.DB.prepare(
+    `SELECT id, status, stage, total, processed, removed, started_at, completed_at, error
+     FROM dictionary_vectors_job WHERE id = ?`,
+  )
+    .bind(c.req.param('jobId'))
+    .first<{
+      id: string; status: string; stage: string | null; total: number | null; processed: number; removed: number
+      started_at: string; completed_at: string | null; error: string | null
+    }>()
+  if (!job) return c.json({ error: 'Job not found' }, 404)
+  return c.json({
+    jobId: job.id,
+    status: job.status,
+    stage: job.stage,
+    total: job.total,
+    processed: job.processed,
+    removed: job.removed,
+    percent: job.total ? Math.round((job.processed / job.total) * 100) : job.status === 'completed' ? 100 : null,
+    startedAt: job.started_at,
+    completedAt: job.completed_at,
+    error: job.error,
   })
 })
 

@@ -45,7 +45,7 @@ const MIGRATIONS = join(import.meta.dirname, '../../../migrations')
 /** In-memory database with the dictionary-related migrations applied. */
 export function dictionaryFixtureDb(): DatabaseSync {
   const db = new DatabaseSync(':memory:')
-  for (const f of ['0008_dictionary.sql', '0014_char_ids.sql', '0024_dictionary-search.sql']) {
+  for (const f of ['0008_dictionary.sql', '0014_char_ids.sql', '0024_dictionary-search.sql', '0027_dictionary-vectors.sql']) {
     db.exec(readFileSync(join(MIGRATIONS, f), 'utf8'))
   }
   return db

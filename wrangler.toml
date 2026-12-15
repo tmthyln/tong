@@ -84,6 +84,12 @@ name = "refresh-char-data"
 binding = "REFRESH_CHAR_DATA_WORKFLOW"
 class_name = "RefreshCharDataWorkflow"
 
+# Semantic dictionary search: one embedding per CEDICT entry → DICT_VECTORS (server/workflows/refresh-dictionary-vectors.ts)
+[[workflows]]
+name = "refresh-dictionary-vectors"
+binding = "REFRESH_DICTIONARY_VECTORS_WORKFLOW"
+class_name = "RefreshDictionaryVectorsWorkflow"
+
 # On-demand clef mistranslation judge over a document's stored word alignments (server/workflows/judge-alignment.ts)
 [[workflows]]
 name = "judge-alignment"
@@ -99,6 +105,14 @@ class_name = "GenerateWikiWorkflow"
 [[vectorize]]
 binding = "CHUNK_VECTORS"
 index_name = "tong-doc-chunks"
+remote = true
+
+# Semantic dictionary search (768-d cosine, EmbeddingGemma; metadata indexes on kind, len).
+# Shared by dev and production like CHUNK_VECTORS: vectors are keyed by a stable entry
+# hash, mapped to each database's ids by dictionary_entry_vector.
+[[vectorize]]
+binding = "DICT_VECTORS"
+index_name = "tong-dictionary"
 remote = true
 
 [ai]

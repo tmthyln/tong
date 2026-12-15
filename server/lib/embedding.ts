@@ -40,6 +40,25 @@ export async function embedTexts(
   return data.map((d) => d.embedding)
 }
 
+/**
+ * Embed documents that have their own title (EmbeddingGemma's document prompt is
+ * `title: {title} | text: {text}`). Dictionary entries use the headword as the
+ * title: it helps Chinese queries find near-synonyms (see
+ * docs/superpowers/specs/2026-12-15-semantic-dictionary-search-design.md).
+ */
+export async function embedTitledDocuments(
+  env: Env,
+  docs: Array<{ title: string; text: string }>
+): Promise<number[][]> {
+  if (docs.length === 0) return []
+  const result = (await (env.AI.run as AiRun)(EMBEDDING_MODEL, {
+    input: docs.map((d) => `title: ${d.title.replace(/\|/g, '/') || 'none'} | text: ${d.text}`),
+    dimensions: EMBEDDING_DIMENSIONS,
+  })) as EmbeddingGemmaResponse
+  const data = [...(result.data ?? [])].sort((a, b) => a.index - b.index)
+  return data.map((d) => d.embedding)
+}
+
 export async function embedText(
   env: Env,
   text: string,
