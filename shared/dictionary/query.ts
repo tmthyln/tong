@@ -267,7 +267,7 @@ export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
         break
       case 'run': {
         const alts = readings.get(p)
-        if (alts && force !== 'english') {
+        if (alts) {
           const readingsHere = alts.map((alt) => alt.map(sylToken))
           // Capitals next to Chinese are more likely headword letters ("AA制", "B超") than pinyin.
           if (result.hasHanzi && /[A-Z]/.test(p.text)) readingsHere.unshift(literalTokens(p))

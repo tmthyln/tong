@@ -78,6 +78,12 @@ name = "refresh-char-ids"
 binding = "REFRESH_CHAR_IDS_WORKFLOW"
 class_name = "RefreshCharIdsWorkflow"
 
+# Word frequencies (jieba) + Unihan strokes/radicals for dictionary search ranking and filters
+[[workflows]]
+name = "refresh-char-data"
+binding = "REFRESH_CHAR_DATA_WORKFLOW"
+class_name = "RefreshCharDataWorkflow"
+
 # On-demand clef mistranslation judge over a document's stored word alignments (server/workflows/judge-alignment.ts)
 [[workflows]]
 name = "judge-alignment"

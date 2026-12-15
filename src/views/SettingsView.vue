@@ -249,6 +249,58 @@ async function startCharIdsRefresh() {
   }
 }
 
+interface CharDataRefreshJob {
+  jobId: string
+  status: 'running' | 'completed' | 'failed'
+  stage: 'frequencies' | 'characters' | 'finishing' | null
+  total: number | null
+  processed: number
+  percent: number | null
+  error: string | null
+}
+
+const charDataJob = ref<CharDataRefreshJob | null>(null)
+const charDataStarting = ref(false)
+let charDataPollTimer: ReturnType<typeof setTimeout> | null = null
+
+const CHAR_DATA_STAGES: Record<string, string> = {
+  frequencies: 'Loading word frequencies…',
+  characters: 'Loading character data…',
+  finishing: 'Finishing…',
+}
+
+function stopCharDataPolling() {
+  if (charDataPollTimer) {
+    clearTimeout(charDataPollTimer)
+    charDataPollTimer = null
+  }
+}
+
+function scheduleCharDataPoll(jobId: string) {
+  charDataPollTimer = setTimeout(async () => {
+    const res = await fetch(`/api/dictionary/char-data/refresh/${jobId}`)
+    if (res.ok) {
+      charDataJob.value = await res.json() as CharDataRefreshJob
+      if (charDataJob.value.status !== 'running') stopCharDataPolling()
+    }
+    if (charDataPollTimer !== null) scheduleCharDataPoll(jobId)
+  }, 2000)
+}
+
+async function startCharDataRefresh() {
+  charDataStarting.value = true
+  try {
+    const res = await fetch('/api/dictionary/char-data/refresh', { method: 'POST' })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const { jobId } = await res.json() as { jobId: string }
+    charDataJob.value = { jobId, status: 'running', stage: null, total: null, processed: 0, percent: null, error: null }
+    stopCharDataPolling()
+    scheduleCharDataPoll(jobId)
+  } finally {
+    charDataStarting.value = false
+  }
+}
+
 interface RefreshJob {
   jobId: string
   status: 'running' | 'completed' | 'failed'
@@ -306,6 +358,7 @@ onMounted(fetchAll)
 onUnmounted(() => {
   stopPolling()
   stopCharIdsPolling()
+  stopCharDataPolling()
 })
 </script>
 
@@ -547,6 +600,52 @@ onUnmounted(() => {
 
     <!-- Character Structure -->
     <h2 class="text-h5 mb-3">Character Structure</h2>
+    <v-card variant="outlined" class="mb-4">
+      <v-card-text>
+        <div class="d-flex align-start justify-space-between ga-4 flex-wrap">
+          <div>
+            <div class="text-body-1 font-weight-medium mb-1">Frequencies, strokes &amp; radicals</div>
+            <div class="text-body-2 text-medium-emphasis">
+              Download word frequencies (jieba, ~350K words) and Unihan stroke counts and radicals (~100K characters).
+              Ranks dictionary results and segmentations, and enables stroke and radical filters. Full replacement.
+            </div>
+          </div>
+          <v-btn
+            prepend-icon="mdi-refresh"
+            variant="tonal"
+            :loading="charDataStarting"
+            :disabled="charDataJob?.status === 'running'"
+            @click="startCharDataRefresh"
+          >
+            Refresh
+          </v-btn>
+        </div>
+        <template v-if="charDataJob">
+          <v-divider class="my-4" />
+          <template v-if="charDataJob.status === 'running'">
+            <div class="d-flex align-center justify-space-between mb-2">
+              <span class="text-body-2 font-weight-medium">{{ CHAR_DATA_STAGES[charDataJob.stage ?? ''] ?? 'Downloading…' }}</span>
+              <span v-if="charDataJob.total" class="text-caption text-medium-emphasis">
+                {{ charDataJob.processed.toLocaleString() }} / {{ charDataJob.total.toLocaleString() }} rows
+              </span>
+            </div>
+            <v-progress-linear
+              :model-value="charDataJob.percent ?? 0"
+              :indeterminate="charDataJob.percent === null"
+              color="primary"
+              rounded
+              height="6"
+            />
+          </template>
+          <v-alert v-else-if="charDataJob.status === 'completed'" type="success" variant="tonal" density="compact" icon="mdi-check-circle-outline">
+            <span class="text-body-2">Import complete — {{ charDataJob.processed.toLocaleString() }} rows loaded.</span>
+          </v-alert>
+          <v-alert v-else-if="charDataJob.status === 'failed'" type="error" variant="tonal" density="compact" icon="mdi-alert-circle-outline">
+            <span class="text-body-2">{{ charDataJob.error ?? 'Refresh failed.' }}</span>
+          </v-alert>
+        </template>
+      </v-card-text>
+    </v-card>
     <v-card variant="outlined" class="mb-8">
       <v-card-text>
         <div class="d-flex align-start justify-space-between ga-4 flex-wrap">

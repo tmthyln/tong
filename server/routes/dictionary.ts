@@ -134,6 +134,57 @@ dictionaryRoutes.get('/refresh/:jobId', async (c) => {
   })
 })
 
+// GET /api/dictionary/stats
+// Row counts of the data each search mode depends on, so the UI can say what is missing.
+dictionaryRoutes.get('/stats', async (c) => {
+  const [entries, wordFreqs, charInfo, charIds] = await c.env.DB.batch<{ n: number }>([
+    c.env.DB.prepare(`SELECT count(*) AS n FROM dictionary_entry`),
+    c.env.DB.prepare(`SELECT count(*) AS n FROM dictionary_word_freq`),
+    c.env.DB.prepare(`SELECT count(*) AS n FROM char_info`),
+    c.env.DB.prepare(`SELECT count(*) AS n FROM char_ids`),
+  ])
+  return c.json({
+    entries: entries.results[0]?.n ?? 0,
+    wordFrequencies: wordFreqs.results[0]?.n ?? 0,
+    characters: charInfo.results[0]?.n ?? 0,
+    decompositions: charIds.results[0]?.n ?? 0,
+  })
+})
+
+// POST /api/dictionary/char-data/refresh
+// Starts the workflow that loads word frequencies (jieba) and Unihan strokes/radicals.
+dictionaryRoutes.post('/char-data/refresh', async (c) => {
+  const jobId = `char-data-refresh-${Date.now()}`
+  await c.env.DB.prepare(`INSERT INTO char_data_refresh_job (id) VALUES (?)`).bind(jobId).run()
+  await c.env.REFRESH_CHAR_DATA_WORKFLOW.create({ id: jobId, params: { jobId } })
+  return c.json({ jobId })
+})
+
+// GET /api/dictionary/char-data/refresh/:jobId
+dictionaryRoutes.get('/char-data/refresh/:jobId', async (c) => {
+  const job = await c.env.DB.prepare(
+    `SELECT id, status, stage, total, processed, started_at, completed_at, error
+     FROM char_data_refresh_job WHERE id = ?`,
+  )
+    .bind(c.req.param('jobId'))
+    .first<{
+      id: string; status: string; stage: string | null; total: number | null; processed: number
+      started_at: string; completed_at: string | null; error: string | null
+    }>()
+  if (!job) return c.json({ error: 'Job not found' }, 404)
+  return c.json({
+    jobId: job.id,
+    status: job.status,
+    stage: job.stage,
+    total: job.total,
+    processed: job.processed,
+    percent: job.total ? Math.round((job.processed / job.total) * 100) : null,
+    startedAt: job.started_at,
+    completedAt: job.completed_at,
+    error: job.error,
+  })
+})
+
 dictionaryRoutes.route('/components', charIdsRoutes)
 
 export default dictionaryRoutes
