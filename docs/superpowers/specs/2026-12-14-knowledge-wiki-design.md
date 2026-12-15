@@ -283,3 +283,90 @@ other eval in this repo.
   - length, sections, links; prompt/completion tokens, neurons, latency.
 - Noise: `--reps`, mean ± sd, as in the other harnesses. Judge: a different
   model family from the generator.
+
+## 6. v2 (2026-12-15): propagation, review, versioning, ambitious strategies
+
+### 6.1 References: cited vs consulted
+
+*Sources* lists only the passages the article actually cites. Passages the writer
+was given but didn't cite are kept in the revision's context snapshot and shown
+collapsed as **Consulted, not cited**. They matter in two ways: as a check for
+omissions (a fact in a consulted passage that the page leaves out), and as the
+benchmark's **context utilisation** (cited ÷ provided). Staleness depends only on
+cited passages. Change review (6.3) looks at the subject's whole neighbourhood, so a
+change in an unused passage can still trigger a revision when it matters.
+
+### 6.2 Change detection: scope snapshots
+
+Changes are detected, not hooked. Ingest, coreference re-runs, entity edits,
+manual deletes and promotion re-runs each change the graph in their own code path,
+and hooking each one would be fragile. Instead `wiki_scope_state` keeps the
+fact map (key → fingerprint, §3.6) of every relation and entity in a scope as of
+its last review. A sweep diffs the current graph against it:
+
+- **added** facts (new relations, new entities, a subject seen in a new document);
+- **removed** facts;
+- **changed** facts (new evidence, preferred translation, aliases).
+
+The sweep runs on the existing 10-minute cron, from *Review changes* on the wiki
+index, and lazily when the index loads. A scope whose fact map is still moving
+(an ingest in progress) waits until two consecutive sweeps agree. That is the
+debounce.
+
+### 6.3 Review: none / revise / rewrite
+
+Every page the delta touches gets a review. A page is touched when the delta
+includes facts on its subject, facts cited in its sections, entities it links,
+or new documents its subject appears in. The review is one cheap LLM call. It
+sees the page's sections and the delta, with evidence passages for added facts,
+and returns `{decision: none | revise | rewrite, sections, rationale}`:
+
+- **none**: nothing worth changing, for example trivia or a fact the page already states.
+  Recorded, and the snapshot advances.
+- **revise**: a new revision in mode `update`. The previous text plus the new
+  passages, with an instruction to integrate the listed changes, fix what they
+  contradict and leave the rest alone. Citation ids stay stable.
+- **rewrite**: a full regeneration. Used when the subject's picture changed
+  materially (many new facts, a new document centred on it, a merge).
+
+Every review is stored in `wiki_review` (trigger, delta summary, decision,
+rationale, resulting revision). The wiki setting `review_policy` controls what
+happens next:
+
+- `auto` (default) applies decisions;
+- `revise-only` applies revisions and queues rewrites for approval;
+- `manual` queues everything.
+
+Newly eligible entities (salience crossing the threshold) are listed as new
+suggested pages. They are never created automatically.
+
+### 6.4 Versioning and tracked changes
+
+Revisions were already immutable. Each one now records *why* it exists: mode,
+review id and trigger. The article view can show **changes since the previous
+revision** inline (added sentences marked, removed ones listed per section), and
+history shows each revision's reason.
+
+### 6.5 Strategies
+
+- `kg-crawl`, a **semantic graph crawl**. Best-first expansion from the subject over
+  lifted relations. A node's priority is its semantic similarity to the subject
+  (cosine of mean mention-chunk embeddings) × path strength (product of edge
+  weights `1 − e^(−evidence/2)`) × depth decay. So the crawl goes deep along
+  directions that stay on topic and stops early in ones that drift. Facts are
+  the relations among visited nodes; passages are their evidence ranked by node
+  priority, plus subject mentions.
+- `agentic`, a **research-then-write** loop. The writer starts from a small kg-cover
+  context and may request more, up to 4 rounds:
+  - `search_text(term)`: substring search over the scope's chunks;
+  - `search_semantic(query)`: embedding search;
+  - `crawl(entity, edge?)`: an entity's relations and their evidence;
+  - `entity(label)`: aliases, mentions, documents.
+
+  Each answer appends passages under new E-ids. The research trail is kept in the
+  revision and shown on the page.
+- **Page boundaries.** Entities that have their own page are marked in the prompt,
+  and the writer may give them at most two sentences plus a link. The crawl
+  treats them as leaves: it includes them but doesn't expand past them unless
+  they are very similar to the subject. So pages may overlap at their edges
+  without retelling each other.

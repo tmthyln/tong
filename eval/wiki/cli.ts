@@ -150,6 +150,8 @@ interface Row {
   sections?: number
   links?: number
   invalidCitations?: number
+  /** Distinct passages cited ÷ passages provided. */
+  utilization?: number
   metrics?: ReturnType<typeof citationMetrics>
   coverage?: { covered: number; total: number }
   judgeErrors?: string[]
@@ -202,6 +204,7 @@ async function runOne(
     sections: parsed.sections.filter((s) => s.heading).length,
     links: new Set(parsed.sections.flatMap((s) => s.sentences.flatMap((t) => t.links))).size,
     invalidCitations: parsed.invalidCitations.length,
+    utilization: context.passages.length ? new Set(parsed.sections.flatMap((s) => s.sentences.flatMap((t) => t.citations))).size / context.passages.length : 0,
     metrics,
     coverage: factCoverage(graph, subjectId, parsed.sections),
     judgeErrors: v.errors.length ? v.errors : undefined,
@@ -259,6 +262,7 @@ function summarize(rows: Row[]) {
       uncited: mean(ok.map((r) => r.metrics!.uncitedRate)),
       precision: mean(ok.map((r) => r.metrics!.citationPrecision)),
       coverage: mean(ok.filter((r) => r.coverage!.total > 0).map((r) => r.coverage!.covered / r.coverage!.total)),
+      utilization: mean(ok.map((r) => r.utilization ?? NaN)),
       words: mean(ok.map((r) => r.words!)),
       sentences: mean(ok.map((r) => r.metrics!.sentences)),
       links: mean(ok.map((r) => r.links!)),
@@ -273,7 +277,7 @@ function summarize(rows: Row[]) {
 function printTable(summary: ReturnType<typeof summarize>) {
   const f = (x: number, d = 2) => (Number.isFinite(x) ? x.toFixed(d) : '—')
   console.log(
-    ['strategy', 'model', 'n', 'support (95% CI)', 'unsup', 'uncited', 'cite-prec', 'fact-cov', 'words', 'links', 'prompt-tok', '$/100 pages', 's/page'].join(' | '),
+    ['strategy', 'model', 'n', 'support (95% CI)', 'unsup', 'uncited', 'cite-prec', 'fact-cov', 'used', 'words', 'links', 'prompt-tok', '$/100 pages', 's/page'].join(' | '),
   )
   for (const s of summary) {
     console.log(
@@ -286,6 +290,7 @@ function printTable(summary: ReturnType<typeof summarize>) {
         f(s.uncited),
         f(s.precision),
         f(s.coverage),
+        f(s.utilization),
         f(s.words, 0),
         f(s.links, 0),
         f(s.promptTokens, 0),

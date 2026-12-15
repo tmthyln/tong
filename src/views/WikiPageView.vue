@@ -76,6 +76,10 @@ const references = computed(() => {
     .map(([id, n]) => ({ id, n, passage: passages.get(id)!, uses: uses.get(id) ?? [] }))
 })
 
+/** Passages the writer was given but did not cite (kept for transparency and omission checks). */
+const consulted = computed(() => (revision.value?.context?.passages ?? []).filter((p) => citeNumbers.value[p.id] === undefined))
+const showConsulted = ref(false)
+
 // ── links ──
 const labelToEntity = computed(() => {
   const m = new Map<string, number>()
@@ -328,7 +332,7 @@ watch(
       </div>
       <div v-if="revision" class="text-caption text-medium-emphasis mb-3">
         Revision {{ revision.revisionNumber }} · {{ new Date(revision.dateCreated).toLocaleString() }} · {{ revision.model.replace(/^@cf\//, '') }} ·
-        context {{ revision.strategy }} ({{ revision.context?.passages.length ?? 0 }} passages)
+        context {{ revision.strategy }} · cites {{ references.length }} of {{ revision.context?.passages.length ?? 0 }} passages
         <span v-if="page.steering"> · page steering on</span>
       </div>
 
@@ -461,6 +465,20 @@ watch(
                   <span class="snippet zh">{{ r.passage.text.slice(0, 60) }}{{ r.passage.text.length > 60 ? '…' : '' }}</span>
                 </li>
               </ol>
+              <div v-if="consulted.length" class="consulted">
+                <a href="#" class="text-caption" @click.prevent="showConsulted = !showConsulted">
+                  {{ showConsulted ? '▾' : '▸' }} Consulted, not cited ({{ consulted.length }})
+                </a>
+                <p v-if="showConsulted" class="text-caption text-medium-emphasis mt-1 mb-1">
+                  The writer saw these passages but cited none of them. They don't support anything on the page; check them for facts the page leaves out.
+                </p>
+                <ul v-if="showConsulted">
+                  <li v-for="p in consulted" :key="p.id">
+                    <a href="#" class="zh" @click.prevent="openCitation(p.id)">《{{ p.documentTitle }}》 passage {{ p.chunkOrder + 1 }}</a>
+                    <span class="snippet zh">{{ p.text.slice(0, 60) }}{{ p.text.length > 60 ? '…' : '' }}</span>
+                  </li>
+                </ul>
+              </div>
             </section>
           </div>
         </v-col>
@@ -772,6 +790,11 @@ watch(
 }
 .references li.active {
   background: rgba(var(--v-theme-warning), 0.16);
+}
+.consulted ul {
+  list-style: none;
+  padding-left: 0.6em;
+  font-size: 0.82rem;
 }
 .backlinks a {
   margin-right: 3px;

@@ -104,7 +104,7 @@ function docLink(p: Pick<ContextPassage, 'documentId' | 'chunkId'>) {
       <div v-if="passages.get(target.id)" class="px-4 pb-4">
         <template v-for="p in [passages.get(target.id)!]" :key="p.id">
           <div class="d-flex align-center flex-wrap ga-2 mb-2">
-            <v-chip size="small" color="primary" label>[{{ citeNumbers[p.id] }}]</v-chip>
+            <v-chip size="small" :color="citeNumbers[p.id] ? 'primary' : 'grey'" label>{{ citeNumbers[p.id] ? `[${citeNumbers[p.id]}]` : 'not cited' }}</v-chip>
             <span class="text-body-2 zh">《{{ p.documentTitle }}》</span>
             <span class="text-caption text-medium-emphasis">passage {{ p.chunkOrder + 1 }}</span>
             <v-spacer />
