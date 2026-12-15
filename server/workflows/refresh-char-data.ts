@@ -80,11 +80,6 @@ export class RefreshCharDataWorkflow extends WorkflowEntrypoint<Env, Params> {
         })
       }
 
-      await step.do('traditional-frequencies', async () => {
-        await setJob(`stage = 'finishing'`)
-        await this.env.DB.prepare(TRADITIONAL_FREQ_SQL).run()
-      })
-
       // Needs CEDICT entries (and the frequencies just loaded) in D1.
       await step.do('reading-shares', async () => {
         const entries: Array<{ simplified: string; traditional: string; pinyin: string; freq: number }> = []
@@ -106,6 +101,11 @@ export class RefreshCharDataWorkflow extends WorkflowEntrypoint<Env, Params> {
         const particles: string[] = particlesObj ? await particlesObj.json() : []
         await this.env.DB.prepare(`DELETE FROM char_reading`).run()
         await this.insertJsonRows(INSERT_CHAR_READING_SQL, computeReadingShares(entries, particles))
+      })
+
+      await step.do('traditional-frequencies', async () => {
+        await setJob(`stage = 'finishing'`)
+        await this.env.DB.prepare(TRADITIONAL_FREQ_SQL).run()
       })
 
       await step.do('finalize', async () => {

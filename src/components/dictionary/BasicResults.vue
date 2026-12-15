@@ -1,0 +1,91 @@
+<script setup lang="ts">
+// Basic search results: one section per reading of the query (Chinese / pinyin /
+// English), each split into match tiers (exact, starts with, contains).
+import { computed, ref, watch } from 'vue'
+import DictEntryCard from './DictEntryCard.vue'
+import type { DictEntry, SearchGroup } from '../../types/dictionary'
+
+const props = defineProps<{ groups: SearchGroup[]; query: string; loadingMore: boolean }>()
+const emit = defineEmits<{ lookup: [text: string]; more: [] }>()
+
+const GROUP_LABEL: Record<SearchGroup['kind'], string> = {
+  hanzi: 'Chinese',
+  pinyin: 'Pinyin',
+  english: 'English meaning',
+}
+
+const TIER_LABEL: Record<NonNullable<DictEntry['match']>, string> = {
+  exact: 'Exact match',
+  prefix: 'Starting with',
+  contains: 'Containing',
+  definition: '',
+}
+
+const sections = computed(() =>
+  props.groups.map((g) => {
+    const tiers: Array<{ tier: NonNullable<DictEntry['match']>; entries: DictEntry[] }> = []
+    for (const e of g.results) {
+      const tier = e.match ?? 'exact'
+      const last = tiers.at(-1)
+      if (last?.tier === tier) last.entries.push(e)
+      else tiers.push({ tier, entries: [e] })
+    }
+    return { ...g, tiers }
+  }),
+)
+
+const anyMore = computed(() => visibleSections.value.some((g) => g.hasMore))
+const showGroupHeaders = computed(() => props.groups.length > 1)
+
+// With several readings (pinyin + English), chips at the top show them all and filter.
+const only = ref<SearchGroup['kind'] | null>(null)
+watch(() => props.groups.map((g) => g.kind).join(), () => { only.value = null })
+const visibleSections = computed(() => sections.value.filter((g) => !only.value || g.kind === only.value))
+</script>
+
+<template>
+  <div>
+    <div v-if="showGroupHeaders" class="d-flex flex-wrap align-center ga-2 mb-3">
+      <span class="text-caption text-medium-emphasis">Show</span>
+      <v-chip size="small" label :variant="only === null ? 'flat' : 'outlined'" :color="only === null ? 'primary' : undefined" @click="only = null">All</v-chip>
+      <v-chip
+        v-for="g in sections"
+        :key="g.kind"
+        size="small"
+        label
+        :variant="only === g.kind ? 'flat' : 'outlined'"
+        :color="only === g.kind ? 'primary' : undefined"
+        @click="only = only === g.kind ? null : g.kind"
+      >
+        {{ GROUP_LABEL[g.kind] }} <span class="ml-1 opacity-70">{{ g.results.length }}{{ g.hasMore ? '+' : '' }}</span>
+      </v-chip>
+    </div>
+    <section v-for="g in visibleSections" :key="g.kind" class="mb-6">
+      <div v-if="showGroupHeaders && !only" class="d-flex align-center ga-2 mb-2">
+        <span class="text-subtitle-2">{{ GROUP_LABEL[g.kind] }}</span>
+        <span class="text-caption text-medium-emphasis">{{ g.results.length }}{{ g.hasMore ? '+' : '' }}</span>
+        <v-divider />
+      </div>
+      <template v-for="t in g.tiers" :key="t.tier">
+        <div v-if="TIER_LABEL[t.tier] && (g.tiers.length > 1 || t.tier !== 'exact')" class="tier-label text-caption text-medium-emphasis">
+          {{ TIER_LABEL[t.tier] }}<template v-if="t.tier !== 'exact'"> “{{ query.trim() }}”</template>
+        </div>
+        <DictEntryCard
+          v-for="e in t.entries"
+          :key="e.id"
+          :entry="e"
+          :query-text="query.trim()"
+          class="mb-2"
+          @lookup="emit('lookup', $event)"
+        />
+      </template>
+    </section>
+    <div v-if="anyMore" class="d-flex justify-center mb-6">
+      <v-btn variant="tonal" :loading="loadingMore" prepend-icon="mdi-chevron-down" @click="emit('more')">Show more</v-btn>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.tier-label { margin: 10px 0 6px 2px; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
+</style>

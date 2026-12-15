@@ -1,0 +1,83 @@
+// Dictionary search API shapes (server/lib/dictionary/*).
+
+import type { QueryPart } from '../../shared/dictionary/query'
+
+export interface DictEntry {
+  id: number
+  traditional: string
+  simplified: string
+  pinyin: string
+  definitions: string[]
+  freq?: number
+  match?: 'exact' | 'prefix' | 'contains' | 'definition'
+}
+
+export interface SearchGroup {
+  kind: 'hanzi' | 'pinyin' | 'english'
+  results: DictEntry[]
+  hasMore: boolean
+}
+
+export interface BasicSearchResponse {
+  results: DictEntry[]
+  groups: SearchGroup[]
+  parts: QueryPart[]
+  errors: string[]
+}
+
+export interface SequenceSegment {
+  kind: 'word' | 'unmatched' | 'separator'
+  text: string
+  from: number
+  to: number
+  entries: DictEntry[]
+}
+
+export interface Sequence {
+  segments: SequenceSegment[]
+  score: number
+}
+
+export interface SequenceResponse {
+  query: string
+  parts: QueryPart[]
+  errors: string[]
+  segmentations: Sequence[]
+}
+
+export interface StructureChar {
+  character: string
+  codepoint: string
+  strokes: number | null
+  radical: number | null
+  freq: number
+  pinyin: string[]
+  gloss: string | null
+  variant: string | null
+}
+
+export interface StructureResponse {
+  chars: StructureChar[]
+  total: number
+  expanded: Record<string, string[]>
+  notes: string[]
+  error?: string
+}
+
+export interface CharDetailResponse {
+  character: string
+  codepoint: string
+  strokes: number | null
+  radical: number | null
+  radicalStrokes: number | null
+  freq: number
+  components: string[]
+  entries: Array<{ id: number; idsString: string | null; tags: string | null }>
+}
+
+export interface DictionaryStats {
+  entries: number
+  wordFrequencies: number
+  characters: number
+  decompositions: number
+}

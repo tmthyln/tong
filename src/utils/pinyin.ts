@@ -14,7 +14,7 @@ export const TONE_MARKS: Record<string, string[]> = {
  *   2. 'ou' — mark goes on 'o':                     dou4 → dòu
  *   3. Otherwise mark the last vowel in the nucleus: liu2 → liú, gui4 → guì
  * Tone 5 (neutral) strips the number and returns the bare syllable: ma5 → ma
- * 'v' is treated as 'ü':                            lv4 → lǜ
+ * 'v' and CEDICT's 'u:' are treated as 'ü':        lv4, lu:4 → lǜ
  */
 function syllableToMarked(syllable: string): string {
   const m = syllable.match(/^(.+?)([1-5])$/)
@@ -23,7 +23,7 @@ function syllableToMarked(syllable: string): string {
   const toneStr = m[2]
   if (syl === undefined || toneStr === undefined) return syllable
   const tone = parseInt(toneStr) - 1
-  const s = syl.replace(/v/g, 'ü')
+  const s = syl.replace(/u:/g, 'ü').replace(/v/g, 'ü')
   if (tone === 4) return s
   if (/[ae]/.test(s))
     return s.replace(/[ae]/, (ch) => TONE_MARKS[ch]?.[tone] ?? ch)
