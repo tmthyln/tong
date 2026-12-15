@@ -18,6 +18,7 @@ import { parseArticle, splitNotes, type ParsedSection } from './parse'
 import {
   getConfig,
   getPage,
+  getReview,
   getRevision,
   listFeedback,
   rebindPage,
@@ -33,8 +34,10 @@ export interface DraftRequest {
   mode: GenerationMode
   /** One-off instructions for this generation. */
   instructions?: string | null
-  /** Section ordinals to rewrite (stale-sections mode). */
+  /** Section ordinals to rewrite (stale-sections mode) or expected to change (update mode). */
   sections?: number[]
+  /** The change review this generation applies (update mode, or full for a rewrite decision). */
+  reviewId?: number | null
 }
 
 export interface DraftDeps {
@@ -61,6 +64,7 @@ export interface PageDraft {
   model: string
   steering: Steering
   feedbackIds: number[]
+  reviewId: number | null
   usage: ChatUsage & { latencyMs: number; verifyModel?: string; invalidCitations: string[]; unresolvedLinks: string[]; verifyErrors?: string[] }
 }
 
@@ -80,7 +84,11 @@ export async function draftPage(db: D1Database, req: DraftRequest, deps: DraftDe
   const previous = page.currentRevisionId && req.mode !== 'full' ? await getRevision(db, page.currentRevisionId) : null
   const feedback = req.mode === 'feedback' ? await listFeedback(db, page.id, 'open') : []
   const notes: EditorNote[] = feedback.map((f, i) => ({ id: `U${i + 1}`, feedbackId: f.id, kind: f.kind, text: f.comment, quote: f.quote }))
-  const extraChunkIds = feedback.length ? await chunksForFeedback(db, graph, entity, feedback.map((f) => `${f.quote ?? ''} ${f.comment}`)) : []
+  const review = req.reviewId ? await getReview(db, req.reviewId) : null
+  const extraChunkIds = [
+    ...(review?.delta.chunkIds ?? []),
+    ...(feedback.length ? await chunksForFeedback(db, graph, entity, feedback.map((f) => `${f.quote ?? ''} ${f.comment}`)) : []),
+  ]
 
   const strategy = deps.strategy ?? config.strategy
   let context = await assembleContext(db, graph, entity.id, {
@@ -100,7 +108,15 @@ export async function draftPage(db: D1Database, req: DraftRequest, deps: DraftDe
   const model = deps.model ?? config.model ?? WIKI_MODEL
   const res = await generateArticle(
     deps.client,
-    { context, steering, language: config.language as WikiLanguage, previous: previous?.contentMd ?? null, rewriteSections },
+    {
+      context,
+      steering,
+      language: config.language as WikiLanguage,
+      previous: previous?.contentMd ?? null,
+      rewriteSections,
+      changes: req.mode === 'update' ? review?.delta.lines : undefined,
+      focusSections: req.mode === 'update' && previous ? previous.sections.filter((s) => (req.sections ?? []).includes(s.ordinal)).map((s) => s.heading ?? '(lead)') : undefined,
+    },
     { model },
   )
 
@@ -132,6 +148,7 @@ export async function draftPage(db: D1Database, req: DraftRequest, deps: DraftDe
     model,
     steering,
     feedbackIds: feedback.map((f) => f.id),
+    reviewId: req.reviewId ?? null,
     usage: { ...res.usage, latencyMs: res.latencyMs, invalidCitations: parsed.invalidCitations, unresolvedLinks: parsed.unresolvedLinks },
   }
 }
@@ -163,6 +180,7 @@ export async function saveDraft(db: D1Database, draft: PageDraft, createdBy: str
     notes: draft.notes,
     usage: draft.usage as unknown as Record<string, unknown>,
     createdBy,
+    reviewId: draft.reviewId,
     sections: draft.sections,
   })
 }

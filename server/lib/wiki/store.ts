@@ -7,8 +7,8 @@ import { DEFAULT_EXCLUDED_TYPES } from './selection'
 import { DEFAULT_STRATEGY, STRATEGIES, type ContextStrategy, type WikiContext } from './context'
 import type { InfoboxRow } from './infobox'
 import type { FactRef } from './facts'
-import type { WikiConfig, PageStatus, GenerationMode, WikiPage, StoredSentence, StoredSection, WikiRevision, WikiFeedback, RevisionSummary } from '../../../shared/wiki/types'
-export type { WikiConfig, PageStatus, GenerationMode, WikiPage, StoredSentence, StoredSection, WikiRevision, WikiFeedback, RevisionSummary }
+import type { WikiConfig, PageStatus, GenerationMode, WikiPage, StoredSentence, StoredSection, WikiRevision, WikiFeedback, RevisionSummary, WikiReview, PageDelta, ReviewDecision, ReviewStatus } from '../../../shared/wiki/types'
+export type { WikiConfig, PageStatus, GenerationMode, WikiPage, StoredSentence, StoredSection, WikiRevision, WikiFeedback, RevisionSummary, WikiReview, PageDelta, ReviewDecision, ReviewStatus }
 
 const now = () => new Date().toISOString()
 const json = <T>(s: string | null | undefined, fallback: T): T => {
@@ -29,6 +29,7 @@ interface ConfigRow {
   model: string | null
   steering: string | null
   excluded_types_json: string
+  review_policy?: string
 }
 
 export async function getConfig(db: D1Database, scopeId: number): Promise<WikiConfig> {
@@ -40,6 +41,7 @@ export async function getConfig(db: D1Database, scopeId: number): Promise<WikiCo
     model: r?.model ?? null,
     steering: r?.steering ?? null,
     excludedTypes: json(r?.excluded_types_json, DEFAULT_EXCLUDED_TYPES),
+    reviewPolicy: r?.review_policy === 'manual' || r?.review_policy === 'revise-only' ? r.review_policy : 'auto',
   }
 }
 
@@ -48,13 +50,13 @@ export async function saveConfig(db: D1Database, scopeId: number, patch: Partial
   const next = { ...cur, ...patch }
   await db
     .prepare(
-      `INSERT INTO wiki_config (knowledge_scope_id, language, strategy, model, steering, excluded_types_json, date_modified)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO wiki_config (knowledge_scope_id, language, strategy, model, steering, excluded_types_json, review_policy, date_modified)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (knowledge_scope_id) DO UPDATE SET language = excluded.language, strategy = excluded.strategy,
          model = excluded.model, steering = excluded.steering, excluded_types_json = excluded.excluded_types_json,
-         date_modified = excluded.date_modified`,
+         review_policy = excluded.review_policy, date_modified = excluded.date_modified`,
     )
-    .bind(scopeId, next.language, next.strategy, next.model, next.steering, JSON.stringify(next.excludedTypes), now())
+    .bind(scopeId, next.language, next.strategy, next.model, next.steering, JSON.stringify(next.excludedTypes), next.reviewPolicy, now())
     .run()
   return next
 }
@@ -158,6 +160,7 @@ export interface NewRevision {
   notes: string | null
   usage: Record<string, unknown>
   createdBy: string | null
+  reviewId?: number | null
   sections: StoredSection[]
 }
 
@@ -166,8 +169,8 @@ export async function saveRevision(db: D1Database, rev: NewRevision): Promise<nu
   const inserted = await db
     .prepare(
       `INSERT INTO wiki_revision (page_id, revision_number, mode, content_md, infobox_json, context_json, strategy, model,
-         steering_json, feedback_ids_json, notes, usage_json, created_by, date_created)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+         steering_json, feedback_ids_json, notes, usage_json, created_by, date_created, review_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     )
     .bind(
       rev.pageId,
@@ -184,6 +187,7 @@ export async function saveRevision(db: D1Database, rev: NewRevision): Promise<nu
       JSON.stringify(rev.usage),
       rev.createdBy,
       now(),
+      rev.reviewId ?? null,
     )
     .first<{ id: number }>()
   const id = inserted!.id
@@ -220,6 +224,7 @@ interface RevisionRow {
   usage_json: string
   created_by: string | null
   date_created: string
+  review_id: number | null
 }
 
 export async function getRevision(db: D1Database, revisionId: number): Promise<WikiRevision | null> {
@@ -245,6 +250,7 @@ export async function getRevision(db: D1Database, revisionId: number): Promise<W
     usage: json(r.usage_json, {}),
     createdBy: r.created_by,
     dateCreated: r.date_created,
+    reviewId: r.review_id ?? null,
     sections: sections.results.map((s) => ({
       ordinal: s.ordinal,
       heading: s.heading,
@@ -258,7 +264,7 @@ export async function getRevision(db: D1Database, revisionId: number): Promise<W
 export async function listRevisions(db: D1Database, pageId: number): Promise<RevisionSummary[]> {
   const rows = await db
     .prepare(
-      `SELECT id, revision_number, mode, model, strategy, feedback_ids_json, steering_json, created_by, date_created
+      `SELECT id, revision_number, mode, model, strategy, feedback_ids_json, steering_json, created_by, date_created, review_id
        FROM wiki_revision WHERE page_id = ? ORDER BY revision_number DESC`,
     )
     .bind(pageId)
@@ -267,6 +273,7 @@ export async function listRevisions(db: D1Database, pageId: number): Promise<Rev
     id: r.id,
     revisionNumber: r.revision_number,
     mode: r.mode as GenerationMode,
+    reviewId: r.review_id ?? null,
     model: r.model,
     strategy: r.strategy,
     feedbackIds: json(r.feedback_ids_json, []),
@@ -343,4 +350,127 @@ export async function listFeedback(db: D1Database, pageId: number, status?: Wiki
 export async function setFeedbackStatus(db: D1Database, id: number, status: WikiFeedback['status']): Promise<boolean> {
   const r = await db.prepare('UPDATE wiki_feedback SET status = ? WHERE id = ?').bind(status, id).run()
   return (r.meta.changes ?? 0) > 0
+}
+
+// ── change propagation: scope snapshots and reviews ─────────────────────────
+
+export interface ScopeState {
+  facts: Record<string, string>
+  factsFp: string
+  pendingFp: string | null
+  dateReviewed: string | null
+  dateChecked: string | null
+}
+
+export async function getScopeState(db: D1Database, scopeId: number): Promise<ScopeState | null> {
+  const r = await db
+    .prepare('SELECT facts_json, facts_fp, pending_fp, date_reviewed, date_checked FROM wiki_scope_state WHERE knowledge_scope_id = ?')
+    .bind(scopeId)
+    .first<{ facts_json: string; facts_fp: string; pending_fp: string | null; date_reviewed: string | null; date_checked: string | null }>()
+  return r ? { facts: json(r.facts_json, {}), factsFp: r.facts_fp, pendingFp: r.pending_fp, dateReviewed: r.date_reviewed, dateChecked: r.date_checked } : null
+}
+
+/** Set the reviewed baseline (clears the pending fingerprint). */
+export async function setScopeBaseline(db: D1Database, scopeId: number, facts: Record<string, string>, factsFp: string) {
+  const t = now()
+  await db
+    .prepare(
+      `INSERT INTO wiki_scope_state (knowledge_scope_id, facts_json, facts_fp, pending_fp, date_reviewed, date_checked)
+       VALUES (?, ?, ?, NULL, ?, ?)
+       ON CONFLICT (knowledge_scope_id) DO UPDATE SET facts_json = excluded.facts_json, facts_fp = excluded.facts_fp,
+         pending_fp = NULL, date_reviewed = excluded.date_reviewed, date_checked = excluded.date_checked`,
+    )
+    .bind(scopeId, JSON.stringify(facts), factsFp, t, t)
+    .run()
+}
+
+export async function setScopePending(db: D1Database, scopeId: number, pendingFp: string | null) {
+  await db.prepare('UPDATE wiki_scope_state SET pending_fp = ?, date_checked = ? WHERE knowledge_scope_id = ?').bind(pendingFp, now(), scopeId).run()
+}
+
+interface ReviewRow {
+  id: number
+  knowledge_scope_id: number
+  page_id: number | null
+  trigger: string
+  delta_json: string
+  decision: string | null
+  sections_json: string
+  rationale: string | null
+  status: string
+  revision_id: number | null
+  model: string | null
+  error: string | null
+  date_created: string
+  date_resolved: string | null
+}
+
+const toReview = (r: ReviewRow): WikiReview => ({
+  id: r.id,
+  knowledgeScopeId: r.knowledge_scope_id,
+  pageId: r.page_id,
+  trigger: r.trigger as WikiReview['trigger'],
+  delta: json(r.delta_json, { added: [], removed: [], changed: [], lines: [], chunkIds: [] }),
+  decision: r.decision as ReviewDecision | null,
+  sections: json(r.sections_json, []),
+  rationale: r.rationale,
+  status: r.status as ReviewStatus,
+  revisionId: r.revision_id,
+  model: r.model,
+  error: r.error,
+  dateCreated: r.date_created,
+  dateResolved: r.date_resolved,
+})
+
+export async function createReview(
+  db: D1Database,
+  r: { scopeId: number; pageId: number | null; trigger: WikiReview['trigger']; delta: PageDelta; decision?: ReviewDecision | null; status?: ReviewStatus },
+): Promise<number> {
+  const row = await db
+    .prepare(
+      `INSERT INTO wiki_review (knowledge_scope_id, page_id, trigger, delta_json, decision, status, date_created)
+       VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    )
+    .bind(r.scopeId, r.pageId, r.trigger, JSON.stringify(r.delta), r.decision ?? null, r.status ?? 'pending', now())
+    .first<{ id: number }>()
+  return row!.id
+}
+
+export async function getReview(db: D1Database, id: number): Promise<WikiReview | null> {
+  const r = await db.prepare('SELECT * FROM wiki_review WHERE id = ?').bind(id).first<ReviewRow>()
+  return r ? toReview(r) : null
+}
+
+export async function listReviews(db: D1Database, filter: { scopeId?: number; pageId?: number; limit?: number }): Promise<WikiReview[]> {
+  const where = filter.pageId !== undefined ? 'page_id = ?' : 'knowledge_scope_id = ?'
+  const rows = await db
+    .prepare(`SELECT * FROM wiki_review WHERE ${where} ORDER BY id DESC LIMIT ?`)
+    .bind(filter.pageId ?? filter.scopeId ?? -1, filter.limit ?? 100)
+    .all<ReviewRow>()
+  return rows.results.map(toReview)
+}
+
+export async function updateReview(
+  db: D1Database,
+  id: number,
+  patch: Partial<{ decision: ReviewDecision; sections: number[]; rationale: string | null; status: ReviewStatus; revisionId: number | null; model: string; error: string | null }>,
+) {
+  const sets: string[] = []
+  const binds: unknown[] = []
+  const add = (col: string, v: unknown) => {
+    sets.push(`${col} = ?`)
+    binds.push(v)
+  }
+  if (patch.decision !== undefined) add('decision', patch.decision)
+  if (patch.sections !== undefined) add('sections_json', JSON.stringify(patch.sections))
+  if (patch.rationale !== undefined) add('rationale', patch.rationale)
+  if (patch.revisionId !== undefined) add('revision_id', patch.revisionId)
+  if (patch.model !== undefined) add('model', patch.model)
+  if (patch.error !== undefined) add('error', patch.error)
+  if (patch.status !== undefined) {
+    add('status', patch.status)
+    if (['applied', 'dismissed', 'failed', 'assessed'].includes(patch.status)) add('date_resolved', now())
+  }
+  if (!sets.length) return
+  await db.prepare(`UPDATE wiki_review SET ${sets.join(', ')} WHERE id = ?`).bind(...binds, id).run()
 }

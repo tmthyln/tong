@@ -55,3 +55,31 @@ describe('wiki routes', () => {
     expect(passages.passages[0].quotes.length).toBeGreaterThan(0)
   })
 })
+
+describe('wiki review routes', () => {
+  it('sweeps on demand, applies queued reviews and dismisses others', async () => {
+    const { f, created, req } = setup()
+    const { pageIds } = await (await req(`/scope/${f.scopeId}/pages`, { method: 'POST', body: JSON.stringify({ entityIds: [f.tangsan], generate: false }) })).json<{ pageIds: number[] }>()
+    // First sweep only takes the baseline.
+    expect((await (await req(`/scope/${f.scopeId}/review`, { method: 'POST' })).json<{ status: string }>()).status).toBe('initialized')
+    // Give the page a revision, then change the graph.
+    const { draftPage, saveDraft } = await import('../lib/wiki/pipeline')
+    const fake = { async chat(r: { model: string }) { return { model: r.model, content: '[[唐三|Tang San]] joined [[唐门|the sect]].[E1]', finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, neurons: 0 }, latencyMs: 0 } } }
+    await saveDraft(f.d1, await draftPage(f.d1, { pageId: pageIds[0], mode: 'full' }, { client: fake, strategy: 'kg-1hop' }), null)
+    f.db.prepare(`DELETE FROM extracted_relationship WHERE edge_type = 'MEMBER_OF'`).run()
+    const sweep = await (await req(`/scope/${f.scopeId}/review`, { method: 'POST' })).json<{ status: string; reviewIds: number[]; workflowId: string }>()
+    expect(sweep.status).toBe('reviewed')
+    expect(created.at(-1)).toMatchObject({ params: { reviewIds: sweep.reviewIds, pageIds: [] } })
+
+    const { updateReview } = await import('../lib/wiki/store')
+    await updateReview(f.d1, sweep.reviewIds[0], { decision: 'revise', status: 'queued' })
+    const applied = await req(`/review/${sweep.reviewIds[0]}/apply`, { method: 'POST' })
+    expect(applied.status).toBe(202)
+    expect(created.at(-1)).toMatchObject({ params: { reviewIds: [sweep.reviewIds[0]], approved: true } })
+    expect((await req(`/review/${sweep.reviewIds[0]}/apply`, { method: 'POST' })).status).toBe(409)
+    expect((await req(`/review/${sweep.reviewIds[0]}/dismiss`, { method: 'POST' })).status).toBe(200)
+
+    const page = await (await req(`/page/${pageIds[0]}`)).json<{ reviews: Array<{ status: string }> }>()
+    expect(page.reviews[0].status).toBe('dismissed')
+  })
+})

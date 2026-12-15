@@ -13,6 +13,7 @@ import devEvalRoutes from './routes/dev-eval'
 import alignerRoutes from './routes/aligner'
 import wikiRoutes from './routes/wiki'
 import { reembedStaleChunks } from './lib/reembed'
+import { sweepAllWikis } from './lib/wiki/sweep'
 
 export { IngestDocumentWorkflow } from './workflows/ingest-document'
 export { RefreshCedictWorkflow } from './workflows/refresh-cedict'
@@ -67,7 +68,8 @@ export default {
   },
 
   // Cron (wrangler.toml [triggers]): catch up stale chunk embeddings after an
-  // EMBEDDING_VERSION change. Errors are logged; the next tick retries.
+  // EMBEDDING_VERSION change, and sweep wikis for graph changes. Errors are
+  // logged; the next tick retries.
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     try {
       const { chunksEmbedded, chunksFailed, remaining } = await reembedStaleChunks(env)
@@ -78,6 +80,12 @@ export default {
       }
     } catch (err) {
       console.error('[reembed] sweep failed', err)
+    }
+    // Wiki change propagation: diff each wiki's graph against its last review (spec §6.2).
+    try {
+      await sweepAllWikis(env)
+    } catch (err) {
+      console.error('[wiki] sweep failed', err)
     }
   },
 }

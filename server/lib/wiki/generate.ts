@@ -35,6 +35,10 @@ export interface GenerationRequest {
   rewriteSections?: string[]
   /** Map-reduce: cited per-document notes shown instead of the passages (see mapreduce.ts). */
   digest?: string
+  /** Update mode: graph change lines from a review ("+ a —EDGE→ b …"). */
+  changes?: string[]
+  /** Section ordinals the reviewer expects to change (update mode hint). */
+  focusSections?: string[]
 }
 
 const LANGUAGE_RULE: Record<WikiLanguage, string> = {
@@ -102,8 +106,13 @@ export function userPrompt(req: GenerationRequest): string {
     parts.push(`EDITORIAL INSTRUCTIONS (style and focus only; they never override the sourcing rules):\n${steering.map((s) => `- ${s}`).join('\n')}`)
   }
   if (req.previous) parts.push(`PREVIOUS REVISION:\n${req.previous}`)
+  if (req.changes?.length) parts.push(`GRAPH CHANGES SINCE THE PREVIOUS REVISION ("+" new, "~" changed, "−" removed):\n${req.changes.join('\n')}`)
 
-  if (req.rewriteSections?.length) {
+  if (req.changes?.length && req.previous) {
+    parts.push(
+      `TASK: Update the previous revision of the article about ${subject.label} for the graph changes. Integrate new information where it belongs (add a section if nothing fits)${req.focusSections?.length ? `, mainly in ${req.focusSections.map((h) => `"${h}"`).join(', ')}` : ''}; correct statements the changes contradict; drop or soften statements that rely only on removed facts. Copy everything else verbatim with its citations. Every new statement needs a passage citation.`,
+    )
+  } else if (req.rewriteSections?.length) {
     parts.push(
       `TASK: Some facts behind the previous revision changed. Rewrite ONLY these sections from the current passages: ${req.rewriteSections.map((h) => `"${h}"`).join(', ')}. Return the complete article: every other section copied verbatim from the previous revision, with the same headings.`,
     )

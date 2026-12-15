@@ -12,6 +12,7 @@ import { buildInfobox } from '../lib/wiki/infobox'
 import { loadEdgeTypes } from '../lib/wiki/pipeline'
 import { rankEntities } from '../lib/wiki/selection'
 import { newFacts, staleSections } from '../lib/wiki/staleness'
+import { sweepAndReview } from '../lib/wiki/sweep'
 import {
   addFeedback,
   currentSectionFacts,
@@ -19,6 +20,9 @@ import {
   ensurePage,
   getConfig,
   getPage,
+  getReview,
+  listReviews,
+  updateReview,
   getRevision,
   listFeedback,
   listPages,
@@ -91,7 +95,15 @@ wikiRoutes.get('/scope/:id', async (c) => {
   if (scopeId === null) return c.json({ error: 'Invalid scope id' }, 400)
   const scope = await c.env.DB.prepare('SELECT id, name FROM knowledge_scope WHERE id = ?').bind(scopeId).first<{ id: number; name: string }>()
   if (!scope) return c.json({ error: 'Scope not found' }, 404)
-  const [config, pages, graph, feedbackCounts] = await Promise.all([
+  // Lazy change sweep (debounced inside: a change is reviewed once two sweeps agree).
+  let sweep: { status: string } | null = null
+  if ((await c.env.DB.prepare('SELECT 1 FROM wiki_page WHERE knowledge_scope_id = ? LIMIT 1').bind(scopeId).first()) && canWrite(c)) {
+    sweep = await sweepAndReview(c.env, scopeId, { userId: getUserId(c) }).catch((err) => {
+      console.error('[wiki] lazy sweep failed', err)
+      return null
+    })
+  }
+  const [config, pages, graph, feedbackCounts, reviews] = await Promise.all([
     getConfig(c.env.DB, scopeId),
     listPages(c.env.DB, scopeId),
     loadScopeGraph(c.env.DB, scopeId),
@@ -101,6 +113,7 @@ wikiRoutes.get('/scope/:id', async (c) => {
     )
       .bind(scopeId)
       .all<{ page_id: number; n: number }>(),
+    listReviews(c.env.DB, { scopeId, limit: 100 }),
   ])
   const openFeedback = new Map(feedbackCounts.results.map((r) => [r.page_id, r.n]))
   const pageByEntity = new Map<number, number>()
@@ -127,6 +140,8 @@ wikiRoutes.get('/scope/:id', async (c) => {
       orphaned: !entityByPage.has(p.id),
     })),
     candidates,
+    reviews: reviews.map((r) => ({ ...r, pageTitle: pages.find((p) => p.id === r.pageId)?.title ?? null })),
+    sweep,
     stats: { entities: graph.entities.size, relations: graph.relations.length, documents: graph.documents.size },
   })
 })
@@ -143,6 +158,7 @@ wikiRoutes.put('/scope/:id/config', async (c) => {
   if (body.model !== undefined) patch.model = body.model?.trim() || null
   if (body.steering !== undefined) patch.steering = body.steering?.trim() || null
   if (Array.isArray(body.excludedTypes)) patch.excludedTypes = body.excludedTypes.map(String)
+  if (body.reviewPolicy === 'auto' || body.reviewPolicy === 'revise-only' || body.reviewPolicy === 'manual') patch.reviewPolicy = body.reviewPolicy
   return c.json({ config: await saveConfig(c.env.DB, scopeId, patch) })
 })
 
@@ -185,12 +201,13 @@ wikiRoutes.get('/page/:id', async (c) => {
   if (!page) return c.json({ error: 'Page not found' }, 404)
   const requested = parseInt(c.req.query('revision') ?? '', 10)
   const revisionId = Number.isNaN(requested) ? page.currentRevisionId : requested
-  const [revision, revisions, feedback, graph, edgeTypes] = await Promise.all([
+  const [revision, revisions, feedback, graph, edgeTypes, reviews] = await Promise.all([
     revisionId ? getRevision(c.env.DB, revisionId) : Promise.resolve(null),
     listRevisions(c.env.DB, pageId),
     listFeedback(c.env.DB, pageId),
     loadScopeGraph(c.env.DB, page.knowledgeScopeId),
     loadEdgeTypes(c.env.DB),
+    listReviews(c.env.DB, { pageId, limit: 30 }),
   ])
   if (revision && revision.pageId !== pageId) return c.json({ error: 'Revision belongs to another page' }, 400)
   const entity = resolvePageEntity(graph, { entityId: page.entityId, label: page.entityLabel, type: page.entityType, aliases: page.entityAliases })
@@ -229,6 +246,7 @@ wikiRoutes.get('/page/:id', async (c) => {
     revisions,
     feedback,
     staleness,
+    reviews,
   })
 })
 
@@ -300,6 +318,40 @@ wikiRoutes.patch('/feedback/:id', async (c) => {
   const { status } = await c.req.json<{ status: string }>()
   if (status !== 'open' && status !== 'dismissed') return c.json({ error: 'status must be open or dismissed' }, 400)
   if (!(await setFeedbackStatus(c.env.DB, id, status))) return c.json({ error: 'Feedback not found' }, 404)
+  return c.json({ ok: true })
+})
+
+// POST /api/wiki/scope/:id/review — sweep now (no debounce) and review touched pages.
+wikiRoutes.post('/scope/:id/review', async (c) => {
+  if (!canWrite(c)) return c.json({ error: 'Unauthorized' }, 401)
+  const scopeId = intParam(c, 'id')
+  if (scopeId === null) return c.json({ error: 'Invalid scope id' }, 400)
+  return c.json(await sweepAndReview(c.env, scopeId, { force: true, trigger: 'manual', userId: getUserId(c) }))
+})
+
+// POST /api/wiki/review/:id/apply — apply a queued review's decision.
+wikiRoutes.post('/review/:id/apply', async (c) => {
+  if (!canWrite(c)) return c.json({ error: 'Unauthorized' }, 401)
+  const id = intParam(c, 'id')
+  if (id === null) return c.json({ error: 'Invalid review id' }, 400)
+  const review = await getReview(c.env.DB, id)
+  if (!review) return c.json({ error: 'Review not found' }, 404)
+  if (!review.pageId || (review.decision !== 'revise' && review.decision !== 'rewrite')) return c.json({ error: 'Nothing to apply' }, 400)
+  if (review.status !== 'queued' && review.status !== 'failed') return c.json({ error: `Review is ${review.status}` }, 409)
+  await updateReview(c.env.DB, id, { status: 'applying', error: null })
+  const instance = await c.env.GENERATE_WIKI_WORKFLOW.create({
+    params: { scopeId: review.knowledgeScopeId, pageIds: [], mode: 'full', reviewIds: [id], approved: true, userId: getUserId(c) },
+  })
+  return c.json({ workflowId: instance.id }, 202)
+})
+
+// POST /api/wiki/review/:id/dismiss
+wikiRoutes.post('/review/:id/dismiss', async (c) => {
+  if (!canWrite(c)) return c.json({ error: 'Unauthorized' }, 401)
+  const id = intParam(c, 'id')
+  if (id === null) return c.json({ error: 'Invalid review id' }, 400)
+  if (!(await getReview(c.env.DB, id))) return c.json({ error: 'Review not found' }, 404)
+  await updateReview(c.env.DB, id, { status: 'dismissed' })
   return c.json({ ok: true })
 })
 

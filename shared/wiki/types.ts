@@ -117,11 +117,13 @@ export interface WikiConfig {
   model: string | null
   steering: string | null
   excludedTypes: string[]
+  reviewPolicy: ReviewPolicy
 }
 
 export type PageStatus = 'pending' | 'generating' | 'ready' | 'failed'
 
-export type GenerationMode = 'full' | 'feedback' | 'stale-sections'
+/** full: fresh; feedback: apply editor notes; stale-sections: rewrite flagged sections; update: integrate graph changes (review). */
+export type GenerationMode = 'full' | 'feedback' | 'stale-sections' | 'update'
 
 export interface WikiPage {
   id: number
@@ -168,6 +170,8 @@ export interface WikiRevision {
   usage: Record<string, unknown>
   createdBy: string | null
   dateCreated: string
+  /** The change review that produced this revision, if any. */
+  reviewId: number | null
   sections: StoredSection[]
 }
 
@@ -189,6 +193,7 @@ export interface RevisionSummary {
   id: number
   revisionNumber: number
   mode: GenerationMode
+  reviewId: number | null
   model: string
   strategy: string
   feedbackIds: number[]
@@ -225,4 +230,39 @@ export interface PageStaleness {
   sections: StaleSection[]
   /** Relations of the subject that the revision's context did not contain. */
   newFacts: string[]
+}
+
+/** What happens to a review's decision: auto applies all; revise-only queues rewrites; manual queues everything. */
+export type ReviewPolicy = 'auto' | 'revise-only' | 'manual'
+export type ReviewDecision = 'none' | 'revise' | 'rewrite' | 'suggest'
+export type ReviewStatus = 'pending' | 'assessed' | 'queued' | 'applying' | 'applied' | 'dismissed' | 'failed'
+
+/** The slice of a scope-wide graph change that concerns one page. */
+export interface PageDelta {
+  added: string[]
+  removed: string[]
+  changed: string[]
+  /** Human-readable change lines (shown to the reviewer model and the user). */
+  lines: string[]
+  /** Evidence chunks for added/changed facts and new appearances, most relevant first. */
+  chunkIds: number[]
+  /** Scope-level item: newly eligible entities without a page. */
+  newEntities?: Array<{ entityId: number; label: string; type: string }>
+}
+
+export interface WikiReview {
+  id: number
+  knowledgeScopeId: number
+  pageId: number | null
+  trigger: 'graph-change' | 'manual'
+  delta: PageDelta
+  decision: ReviewDecision | null
+  sections: number[]
+  rationale: string | null
+  status: ReviewStatus
+  revisionId: number | null
+  model: string | null
+  error: string | null
+  dateCreated: string
+  dateResolved: string | null
 }

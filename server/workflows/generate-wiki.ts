@@ -1,13 +1,19 @@
 /**
- * Generate (or regenerate) wiki pages: per page draft → verify → save, each a
- * retried step. Started by the wiki routes (server/routes/wiki.ts). Page status
- * goes generating → ready, or failed with the error.
+ * Generate, regenerate and review wiki pages. Started by the wiki routes
+ * (server/routes/wiki.ts) and the cron sweep (server/index.ts).
+ *
+ * - pageIds: per page draft → verify → save, each a retried step. Status goes
+ *   generating → ready, or failed with the error.
+ * - reviewIds: per change review, assess (none / revise / rewrite), then apply
+ *   it when the scope's review policy allows (or `approved` says the user did):
+ *   revise → an `update` revision, rewrite → a full one. Otherwise it is queued.
  */
 import { WorkflowEntrypoint, WorkflowStep, WorkflowEvent } from 'cloudflare:workers'
-import { workersAiClient } from '../lib/extraction/llm'
+import { workersAiClient, type LlmClient } from '../lib/extraction/llm'
 import { embedText } from '../lib/embedding'
 import { draftPage, saveDraft, verifyDraft, type PageDraft } from '../lib/wiki/pipeline'
-import { setPageStatus, type GenerationMode } from '../lib/wiki/store'
+import { assessReview, autoApplies, REVIEW_MODEL } from '../lib/wiki/review'
+import { getConfig, getPage, getRevision, getReview, setPageStatus, updateReview, type GenerationMode } from '../lib/wiki/store'
 
 export interface GenerateWikiParams {
   scopeId: number
@@ -16,6 +22,10 @@ export interface GenerateWikiParams {
   instructions?: string | null
   /** stale-sections mode: section ordinals per page id. */
   sections?: Record<string, number[]>
+  /** Change reviews to assess and (policy permitting) apply. */
+  reviewIds?: number[]
+  /** The user approved these reviews' decisions: apply without re-assessing. */
+  approved?: boolean
   userId: string | null
 }
 
@@ -23,33 +33,88 @@ const LLM_RETRIES = { retries: { limit: 3, delay: '10 seconds', backoff: 'expone
 
 export class GenerateWikiWorkflow extends WorkflowEntrypoint<Env, GenerateWikiParams> {
   async run(event: WorkflowEvent<GenerateWikiParams>, step: WorkflowStep) {
-    const { pageIds, mode, instructions, sections, userId } = event.payload
+    const { pageIds, mode, instructions, sections, userId, reviewIds = [], approved } = event.payload
     const client = workersAiClient(this.env.AI)
-    const results: Array<{ pageId: number; revisionId?: number; error?: string }> = []
+    const results: Array<{ pageId?: number; reviewId?: number; revisionId?: number; decision?: string; error?: string }> = []
 
     for (const pageId of pageIds) {
       try {
-        await step.do(`start-${pageId}`, async () => setPageStatus(this.env.DB, pageId, 'generating'))
-        const draft = await step.do(`draft-${pageId}`, LLM_RETRIES, async () => {
-          const d = await draftPage(
-            this.env.DB,
-            { pageId, mode, instructions, sections: sections?.[String(pageId)] },
-            { client, retrieve: (q, k) => this.retrieve(q, k) },
-          )
-          return JSON.parse(JSON.stringify(d)) as PageDraft
-        })
-        const verified = await step.do(`verify-${pageId}`, LLM_RETRIES, async () =>
-          JSON.parse(JSON.stringify(await verifyDraft(client, draft))) as PageDraft,
-        )
-        const revisionId = await step.do(`save-${pageId}`, async () => saveDraft(this.env.DB, verified, userId))
+        const revisionId = await this.generate(step, client, `${pageId}`, { pageId, mode, instructions, sections: sections?.[String(pageId)] }, userId)
         results.push({ pageId, revisionId })
       } catch (err) {
+        results.push({ pageId, error: err instanceof Error ? err.message : String(err) })
+      }
+    }
+
+    for (const reviewId of reviewIds) {
+      try {
+        const outcome = await step.do(`assess-${reviewId}`, LLM_RETRIES, async () => {
+          const review = await getReview(this.env.DB, reviewId)
+          if (!review?.pageId) return null
+          const page = await getPage(this.env.DB, review.pageId)
+          if (!page?.currentRevisionId) return null
+          const config = await getConfig(this.env.DB, page.knowledgeScopeId)
+          if (approved && review.decision && review.decision !== 'suggest') {
+            return { pageId: page.id, decision: review.decision, sections: review.sections, apply: true }
+          }
+          const revision = await getRevision(this.env.DB, page.currentRevisionId)
+          if (!revision) return null
+          const a = await assessReview(client, revision, review.delta, page.entityLabel)
+          const apply = autoApplies(config.reviewPolicy, a.decision)
+          await updateReview(this.env.DB, reviewId, {
+            decision: a.decision,
+            sections: a.sections,
+            rationale: a.rationale,
+            model: REVIEW_MODEL,
+            status: a.decision === 'none' ? 'assessed' : apply ? 'applying' : 'queued',
+          })
+          return { pageId: page.id, decision: a.decision, sections: a.sections, apply }
+        })
+        if (!outcome || outcome.decision === 'none' || !outcome.apply) {
+          results.push({ reviewId, decision: outcome?.decision })
+          continue
+        }
+        await step.do(`applying-${reviewId}`, async () => updateReview(this.env.DB, reviewId, { status: 'applying' }))
+        const revisionId = await this.generate(
+          step,
+          client,
+          `r${reviewId}`,
+          { pageId: outcome.pageId, mode: outcome.decision === 'rewrite' ? 'full' : 'update', sections: outcome.sections, reviewId },
+          userId,
+        )
+        await step.do(`applied-${reviewId}`, async () => updateReview(this.env.DB, reviewId, { status: 'applied', revisionId }))
+        results.push({ reviewId, decision: outcome.decision, revisionId })
+      } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        await step.do(`fail-${pageId}`, async () => setPageStatus(this.env.DB, pageId, 'failed', msg.slice(0, 500)))
-        results.push({ pageId, error: msg })
+        await step.do(`review-fail-${reviewId}`, async () => updateReview(this.env.DB, reviewId, { status: 'failed', error: msg.slice(0, 500) }))
+        results.push({ reviewId, error: msg })
       }
     }
     return { results }
+  }
+
+  /** draft → verify → save as retried steps; marks the page failed on error (and rethrows). */
+  private async generate(
+    step: WorkflowStep,
+    client: LlmClient,
+    tag: string,
+    req: { pageId: number; mode: GenerationMode; instructions?: string | null; sections?: number[]; reviewId?: number },
+    userId: string | null,
+  ): Promise<number> {
+    const { pageId } = req
+    try {
+      await step.do(`start-${tag}`, async () => setPageStatus(this.env.DB, pageId, 'generating'))
+      const draft = await step.do(`draft-${tag}`, LLM_RETRIES, async () => {
+        const d = await draftPage(this.env.DB, req, { client, retrieve: (q, k) => this.retrieve(q, k) })
+        return JSON.parse(JSON.stringify(d)) as PageDraft
+      })
+      const verified = await step.do(`verify-${tag}`, LLM_RETRIES, async () => JSON.parse(JSON.stringify(await verifyDraft(client, draft))) as PageDraft)
+      return await step.do(`save-${tag}`, async () => saveDraft(this.env.DB, verified, userId))
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      await step.do(`fail-${tag}`, async () => setPageStatus(this.env.DB, pageId, 'failed', msg.slice(0, 500)))
+      throw err
+    }
   }
 
   /** Semantic strategy: nearest chunk vectors to the query (scope filtering happens in assembleContext). */
