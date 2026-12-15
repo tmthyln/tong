@@ -101,16 +101,76 @@ async function setParent(env: Env, parentId: number, ids: number[]) {
 }
 
 /**
+ * Merge scope entities of one knowledge scope that share entity type and label
+ * into the oldest of them: members and scope relationships move over (then
+ * duplicate and self-loop relationships are dropped), and a preferred
+ * translation is kept if only a duplicate had one. Concurrent promotions of
+ * documents that share a name can each mint a scope entity for it.
+ */
+export async function mergeDuplicateScopeEntities(env: Env, knowledgeScopeId: number): Promise<number> {
+  const rows = await env.DB.prepare(
+    `SELECT id, entity_type, label FROM extracted_entity
+     WHERE scope = 'scope' AND knowledge_scope_id = ? AND label IS NOT NULL
+     ORDER BY id`,
+  )
+    .bind(knowledgeScopeId)
+    .all<{ id: number; entity_type: string; label: string }>()
+  const keep = new Map<string, number>()
+  const stmts: D1PreparedStatement[] = []
+  let merged = 0
+  for (const r of rows.results) {
+    const key = `${r.entity_type}\t${r.label}`
+    const into = keep.get(key)
+    if (into === undefined) {
+      keep.set(key, r.id)
+      continue
+    }
+    merged++
+    stmts.push(
+      env.DB.prepare('UPDATE extracted_entity SET parent_id = ? WHERE parent_id = ?').bind(into, r.id),
+      env.DB.prepare('UPDATE extracted_relationship SET from_entity_id = ? WHERE from_entity_id = ?').bind(into, r.id),
+      env.DB.prepare('UPDATE extracted_relationship SET to_entity_id = ? WHERE to_entity_id = ?').bind(into, r.id),
+      env.DB.prepare(
+        `UPDATE extracted_entity
+         SET (preferred_translation, preferred_translation_by, preferred_translation_date) =
+             (SELECT d.preferred_translation, d.preferred_translation_by, d.preferred_translation_date FROM extracted_entity d WHERE d.id = ?)
+         WHERE id = ? AND preferred_translation IS NULL`,
+      ).bind(r.id, into),
+      // Members moved first: the parent_id FK cascades deletes to children.
+      env.DB.prepare('DELETE FROM extracted_entity WHERE id = ?').bind(r.id),
+    )
+  }
+  if (merged === 0) return 0
+  stmts.push(
+    env.DB.prepare(
+      `DELETE FROM extracted_relationship
+       WHERE scope = 'scope' AND knowledge_scope_id = ?
+         AND (from_entity_id = to_entity_id
+              OR id NOT IN (SELECT MIN(id) FROM extracted_relationship
+                            WHERE scope = 'scope' AND knowledge_scope_id = ?
+                            GROUP BY from_entity_id, to_entity_id, edge_type))`,
+    ).bind(knowledgeScopeId, knowledgeScopeId),
+  )
+  await env.DB.batch(stmts)
+  return merged
+}
+
+/**
  * Promote a document's document-scope entities to scope-scope under the
  * given knowledge scope. Idempotent per trigger document; safe to call
  * repeatedly.
  *
- * Rules (unchanged):
+ * Rules:
  * - If the scope has fewer than 2 documents, returns skipped='only_one_document_in_scope'.
+ * - KB candidates of one type + label count as one: a scope entity together
+ *   with unpromoted copies of its name, or unpromoted copies in several
+ *   documents. Linking to the group parents all of its unpromoted members.
  * - A trigger entity linked to an existing scope entity gets it as parent.
- * - A trigger entity linked to another document's unpromoted entity mints a new
- *   scope entity (≥2 distinct documents) that both get as parent.
+ * - A trigger entity linked to other documents' unpromoted entities mints a new
+ *   scope entity (≥2 distinct documents) that all of them get as parent.
  * - Entities with no cross-document match remain unpromoted.
+ * - Same-name duplicate scope entities are merged, and scope entities left
+ *   without members are deleted, so re-running heals earlier drift.
  */
 export async function promoteDocumentToScope(
   triggerDocumentId: number,
@@ -125,10 +185,22 @@ export async function promoteDocumentToScope(
     return { scopeEntitiesCreated: 0, scopeEntitiesLinked: 0, affectedDocumentIds: [], skipped: 'only_one_document_in_scope' }
   }
 
-  // Clear stale parent links from the trigger document only.
-  await env.DB.prepare(`UPDATE extracted_entity SET parent_id = NULL WHERE source_document_id = ? AND scope = 'document'`)
-    .bind(triggerDocumentId)
-    .run()
+  // Heal drift from earlier runs first: concurrent promotions can each mint a
+  // scope entity for the same name.
+  await mergeDuplicateScopeEntities(env, knowledgeScopeId)
+
+  // Clear stale parent links from the trigger document only, then drop the
+  // scope entities that had no other members (the orphan-cleanup trigger only
+  // fires on DELETE). Left in place, the trigger would re-link to them by label
+  // and keep single-document scope entities alive forever.
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE extracted_entity SET parent_id = NULL WHERE source_document_id = ? AND scope = 'document'`).bind(triggerDocumentId),
+    env.DB.prepare(
+      `DELETE FROM extracted_entity
+       WHERE scope = 'scope' AND knowledge_scope_id = ?
+         AND NOT EXISTS (SELECT 1 FROM extracted_entity c WHERE c.parent_id = extracted_entity.id)`,
+    ).bind(knowledgeScopeId),
+  ])
 
   // Queries: the trigger document's document-scope entities.
   const triggerRows = await env.DB.prepare(
@@ -180,24 +252,41 @@ export async function promoteDocumentToScope(
     [triggerDocumentId, knowledgeScopeId],
   )
 
-  const kb: KbEntity[] = [
-    ...scopeRows.results.map((r) => ({
-      id: `s${r.id}`,
-      type: r.entity_type,
-      label: r.label,
-      aliases: withLabel(scopeAliases.get(r.id)?.aliases, r.label),
-      contexts: scopeAliases.get(r.id)?.context ? [scopeAliases.get(r.id)!.context!] : [],
-    })),
-    ...otherRows.results.map((r) => ({
-      id: `d${r.id}`,
-      type: r.entity_type,
-      label: r.label,
-      aliases: withLabel(otherAliases.get(r.id)?.aliases, r.label),
-      contexts: otherAliases.get(r.id)?.context ? [otherAliases.get(r.id)!.context!] : [],
-    })),
-  ]
+  // Group the KB by name before linking. One entity left unpromoted in several
+  // documents (or unpromoted next to the scope entity of its name) must count
+  // as one candidate, not as an ambiguous match. Grouping by exact type + label
+  // is deliberately narrower than the alias match: different entities that
+  // share an alias (王 for 王允 and 王朗) stay separate, and stay ambiguous.
+  interface KbGroup {
+    entity: KbEntity
+    scopeId: number | null
+    members: Array<{ id: number; entity_type: string; label: string; source_document_id: number }>
+  }
+  const groups = new Map<string, KbGroup>()
+  const nameKey = (type: string, label: string) => `${type}\t${label}`
+  for (const r of scopeRows.results) {
+    const a = scopeAliases.get(r.id)
+    groups.set(nameKey(r.entity_type, r.label), {
+      entity: { id: `s${r.id}`, type: r.entity_type, label: r.label, aliases: withLabel(a?.aliases, r.label), contexts: a?.context ? [a.context] : [] },
+      scopeId: r.id,
+      members: [],
+    })
+  }
+  for (const r of otherRows.results) {
+    const a = otherAliases.get(r.id)
+    const key = nameKey(r.entity_type, r.label)
+    let g = groups.get(key)
+    if (!g) {
+      g = { entity: { id: `d${r.id}`, type: r.entity_type, label: r.label, aliases: [r.label], contexts: [] }, scopeId: null, members: [] }
+      groups.set(key, g)
+    }
+    g.members.push(r)
+    for (const x of a?.aliases ?? []) if (!g.entity.aliases.includes(x)) g.entity.aliases.push(x)
+    if (a?.context && g.entity.contexts.length < 3) g.entity.contexts.push(a.context)
+  }
+  const groupById = new Map([...groups.values()].map((g) => [g.entity.id, g]))
+  const kb: KbEntity[] = [...groups.values()].map((g) => g.entity)
   if (kb.length === 0) return { scopeEntitiesCreated: 0, scopeEntitiesLinked: 0, affectedDocumentIds: [], skipped: null }
-
   const link =
     deps.link ??
     (async (q: LinkQuery[], k: KbEntity[]) => {
@@ -220,21 +309,24 @@ export async function promoteDocumentToScope(
     if (t) byTarget.set(t, [...(byTarget.get(t) ?? []), Number(q.id)])
   }
 
-  const otherById = new Map(otherRows.results.map((r) => [r.id, r]))
   const triggerById = new Map(triggerRows.results.map((r) => [r.id, r]))
   let created = 0
   let linked = 0
   const affected = new Set<number>()
   for (const [target, ids] of byTarget) {
-    if (target.startsWith('s')) {
-      await setParent(env, Number(target.slice(1)), ids)
+    const g = groupById.get(target)
+    if (!g) continue
+    // Unpromoted copies of the name in other documents join the same parent.
+    const memberIds = g.members.map((m) => m.id)
+    for (const m of g.members) affected.add(m.source_document_id)
+    if (g.scopeId !== null) {
+      await setParent(env, g.scopeId, [...memberIds, ...ids])
       linked++
       continue
     }
-    const other = otherById.get(Number(target.slice(1)))
-    if (!other) continue
+    if (g.members.length === 0) continue
     // Mint a scope entity; label by the most frequent label among members (first seen on ties).
-    const labels = [other.label, ...ids.map((id) => triggerById.get(id)!.label)]
+    const labels = [...g.members.map((m) => m.label), ...ids.map((id) => triggerById.get(id)!.label)]
     const counts = new Map<string, number>()
     for (const l of labels) counts.set(l, (counts.get(l) ?? 0) + 1)
     const label = [...counts].sort((a, b) => b[1] - a[1])[0][0]
@@ -244,13 +336,13 @@ export async function promoteDocumentToScope(
        VALUES (?, NULL, ?, NULL, ?, 'scope', ?)
        RETURNING id`,
     )
-      .bind(triggerDocumentId, other.entity_type, label, knowledgeScopeId)
+      .bind(triggerDocumentId, g.members[0].entity_type, label, knowledgeScopeId)
       .first<{ id: number }>()
     if (!inserted) continue
-    await setParent(env, inserted.id, [other.id, ...ids])
+    await setParent(env, inserted.id, [...memberIds, ...ids])
     created++
-    affected.add(other.source_document_id)
   }
+  affected.delete(triggerDocumentId)
 
   return { scopeEntitiesCreated: created, scopeEntitiesLinked: linked, affectedDocumentIds: [...affected], skipped: null }
 }

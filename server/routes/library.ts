@@ -20,19 +20,8 @@ import { getUserId, userType } from '../lib/auth'
 import { reembedDocument, type ReembedResult } from '../lib/reembed'
 import { fetchVectorsByIds } from '../lib/chunk-vectors'
 import { extractTermsFromText } from '../lib/text-terms'
-import {
-  promoteDocumentToScope,
-  promoteDocumentRelationshipsToScope,
-  SCOPE_PROMOTION_LINKER,
-} from '../lib/scope-promotion'
-import {
-  startEnrichmentRun,
-  completeEnrichmentRun,
-  failEnrichmentRun,
-  computeProcessingStatus,
-  type OntologyRef,
-  type EnrichmentRunSummary,
-} from '../lib/enrichment-run'
+import { runScopePromotion } from '../lib/scope-promotion-run'
+import { computeProcessingStatus, type EnrichmentRunSummary } from '../lib/enrichment-run'
 
 const libraryRoutes = new Hono<{ Bindings: Env }>()
 
@@ -1269,71 +1258,13 @@ libraryRoutes.patch('/document/:id', async (c) => {
   return c.json({ success: true })
 })
 
-async function loadOntologyForRun(db: D1Database): Promise<OntologyRef[]> {
-  const [nodeRows, edgeRows] = await Promise.all([
-    db
-      .prepare('SELECT name, version FROM node_type WHERE is_current = 1')
-      .all<{ name: string; version: number }>(),
-    db
-      .prepare('SELECT name, version FROM edge_type WHERE is_current = 1')
-      .all<{ name: string; version: number }>(),
-  ])
-  return [
-    ...nodeRows.results.map((r) => ({ kind: 'node' as const, name: r.name, version: r.version })),
-    ...edgeRows.results.map((r) => ({ kind: 'edge' as const, name: r.name, version: r.version })),
-  ]
-}
-
 async function runScopePromotionAsync(
   env: Env,
   triggerDocumentId: number,
   knowledgeScopeId: number
 ): Promise<void> {
-  const ontology = await loadOntologyForRun(env.DB)
-  const runId = await startEnrichmentRun(env.DB, {
-    documentId: triggerDocumentId,
-    kind: 'entity_resolution',
-    model: SCOPE_PROMOTION_LINKER,
-    params: { knowledge_scope_id: knowledgeScopeId, trigger: 'late_assignment' },
-    ontology,
-  })
-  try {
-    const entResult = await promoteDocumentToScope(triggerDocumentId, knowledgeScopeId, env)
-    if (entResult.skipped) {
-      await completeEnrichmentRun(env.DB, runId, { skipped: entResult.skipped })
-      return
-    }
-    const relResult = await promoteDocumentRelationshipsToScope(
-      triggerDocumentId,
-      knowledgeScopeId,
-      env
-    )
-    for (const m of entResult.affectedDocumentIds) {
-      const retroRelResult = await promoteDocumentRelationshipsToScope(m, knowledgeScopeId, env)
-      const retroId = await startEnrichmentRun(env.DB, {
-        documentId: m,
-        kind: 'entity_resolution_retroactive',
-        model: SCOPE_PROMOTION_LINKER,
-        params: {
-          knowledge_scope_id: knowledgeScopeId,
-          triggered_by_document_id: triggerDocumentId,
-        },
-        ontology,
-      })
-      await completeEnrichmentRun(env.DB, retroId, {
-        scope_relationships_promoted: retroRelResult.relationshipsPromoted,
-      })
-    }
-    await completeEnrichmentRun(env.DB, runId, {
-      scope_entities_created: entResult.scopeEntitiesCreated,
-      scope_entities_linked: entResult.scopeEntitiesLinked,
-      scope_relationships_promoted: relResult.relationshipsPromoted,
-      affected_document_ids: entResult.affectedDocumentIds,
-    })
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    await failEnrichmentRun(env.DB, runId, msg)
-  }
+  // Failures are recorded as a failed enrichment run.
+  await runScopePromotion(env, triggerDocumentId, knowledgeScopeId, { params: { trigger: 'late_assignment' } }).catch(() => {})
 }
 
 async function folderExists(db: D1Database, folderId: number): Promise<boolean> {

@@ -95,6 +95,119 @@ describe('promoteDocumentToScope', () => {
   })
 })
 
+// ── Drift: the same name left unpromoted in several documents ──────────────
+//
+// Observed on a six-chapter scope ingested concurrently: every document's
+// coreference had finished before the first promotion, so each trigger saw the
+// name in several other documents (and later also a scope entity carrying it)
+// and treated those copies as ambiguous candidates — nothing linked, and the
+// name stayed an unpromoted document entity in up to five documents.
+
+describe('promoteDocumentToScope: copies of one name across documents', () => {
+  const 唐三 = { label: '唐三', type: 'PERSON', forms: ['唐三'] }
+  const 唐昊 = { label: '唐昊', type: 'PERSON', forms: ['唐昊'] }
+
+  /** Labels with more than one entity among scope entities and unpromoted document entities. */
+  const duplicates = (s: ReturnType<typeof seed>) =>
+    s.db
+      .prepare(
+        `SELECT entity_type, label, COUNT(*) AS n FROM extracted_entity
+         WHERE scope = 'scope' OR (scope = 'document' AND parent_id IS NULL)
+         GROUP BY entity_type, label HAVING n > 1`,
+      )
+      .all()
+
+  it('promotes a name that every document already has (all coreference done before promotion)', async () => {
+    const s = seed()
+    const docs = [0, 1, 2, 3].map(() => s.addDoc('唐三看著唐昊。唐三。', [唐三, 唐昊]))
+    for (const d of docs) await promoteDocumentToScope(d.docId, s.scope, s.env)
+    expect(s.scopeEntities().map((e) => e.label).sort()).toEqual(['唐三', '唐昊'])
+    for (const d of docs) for (const id of d.ids) expect(s.parentOf(id)).not.toBeNull()
+    expect(new Set(docs.map((d) => s.parentOf(d.ids[0]))).size).toBe(1)
+    expect(duplicates(s)).toEqual([])
+  })
+
+  it('folds unpromoted copies into the scope entity of the same name (stale state from an earlier run)', async () => {
+    const s = seed()
+    const docs = [0, 1, 2, 3].map(() => s.addDoc('唐三。唐三。', [唐三]))
+    // A scope entity whose other members were unlinked, as a re-promotion of
+    // doc 2 or a coreference re-run leaves it: one child, three loose copies.
+    const scopeId = Number(
+      s.db.prepare(`INSERT INTO extracted_entity (source_document_id, entity_type, label, scope, knowledge_scope_id) VALUES (?, 'PERSON', '唐三', 'scope', ?)`).run(docs[0].docId, s.scope)
+        .lastInsertRowid,
+    )
+    s.db.prepare('UPDATE extracted_entity SET parent_id = ? WHERE id = ?').run(scopeId, docs[0].ids[0])
+
+    const result = await promoteDocumentToScope(docs[1].docId, s.scope, s.env)
+    expect(result).toMatchObject({ scopeEntitiesCreated: 0, scopeEntitiesLinked: 1 })
+    expect(result.affectedDocumentIds.sort((x, y) => x - y)).toEqual([docs[2].docId, docs[3].docId])
+    for (const d of docs) expect(s.parentOf(d.ids[0])).toBe(scopeId)
+    expect(duplicates(s)).toEqual([])
+  })
+
+  it('merges duplicate scope entities of one name, keeping their members and relationships', async () => {
+    const s = seed()
+    const a = s.addDoc('唐三見唐昊。', [唐三, 唐昊])
+    const b = s.addDoc('唐三見唐昊。', [唐三, 唐昊])
+    const insertScope = (docId: number, label: string) =>
+      Number(
+        s.db.prepare(`INSERT INTO extracted_entity (source_document_id, entity_type, label, scope, knowledge_scope_id) VALUES (?, 'PERSON', ?, 'scope', ?)`).run(docId, label, s.scope)
+          .lastInsertRowid,
+      )
+    // Two concurrent promotions each minted their own 唐三 and 唐昊.
+    const t1 = insertScope(a.docId, '唐三'), h1 = insertScope(a.docId, '唐昊')
+    const t2 = insertScope(b.docId, '唐三'), h2 = insertScope(b.docId, '唐昊')
+    s.db.prepare('UPDATE extracted_entity SET parent_id = ? WHERE id = ?').run(t1, a.ids[0])
+    s.db.prepare('UPDATE extracted_entity SET parent_id = ? WHERE id = ?').run(h1, a.ids[1])
+    s.db.prepare('UPDATE extracted_entity SET parent_id = ? WHERE id = ?').run(t2, b.ids[0])
+    s.db.prepare('UPDATE extracted_entity SET parent_id = ? WHERE id = ?').run(h2, b.ids[1])
+    s.db.prepare(`UPDATE extracted_entity SET preferred_translation = 'Tang San' WHERE id = ?`).run(t2)
+    const rel = s.db.prepare(
+      `INSERT INTO extracted_relationship (source_document_id, from_entity_id, to_entity_id, edge_type, scope, knowledge_scope_id) VALUES (?, ?, ?, 'CHILD_OF', 'scope', ?)`,
+    )
+    rel.run(a.docId, t1, h1, s.scope)
+    rel.run(b.docId, t2, h2, s.scope)
+
+    // A third document triggers promotion; the duplicates heal on the way.
+    const c = s.addDoc('唐三。', [唐三])
+    await promoteDocumentToScope(c.docId, s.scope, s.env)
+    expect(s.scopeEntities().map((e) => e.id).sort((x, y) => x - y)).toEqual([t1, h1].sort((x, y) => x - y))
+    for (const d of [a, b]) {
+      expect(s.parentOf(d.ids[0])).toBe(t1)
+      expect(s.parentOf(d.ids[1])).toBe(h1)
+    }
+    expect(s.parentOf(c.ids[0])).toBe(t1)
+    expect(s.db.prepare('SELECT preferred_translation FROM extracted_entity WHERE id = ?').get(t1)).toEqual({ preferred_translation: 'Tang San' })
+    expect(s.db.prepare(`SELECT from_entity_id AS f, to_entity_id AS t FROM extracted_relationship WHERE scope = 'scope'`).all()).toEqual([{ f: t1, t: h1 }])
+    expect(duplicates(s)).toEqual([])
+  })
+
+  it('deletes scope entities the trigger document was the last member of', async () => {
+    const s = seed()
+    const a = s.addDoc('唐三。', [唐三])
+    s.addDoc('唐昊。', [唐昊])
+    const stale = Number(
+      s.db.prepare(`INSERT INTO extracted_entity (source_document_id, entity_type, label, scope, knowledge_scope_id) VALUES (?, 'PERSON', '唐三', 'scope', ?)`).run(a.docId, s.scope).lastInsertRowid,
+    )
+    s.db.prepare('UPDATE extracted_entity SET parent_id = ? WHERE id = ?').run(stale, a.ids[0])
+    await promoteDocumentToScope(a.docId, s.scope, s.env)
+    expect(s.scopeEntities()).toEqual([])
+    expect(s.parentOf(a.ids[0])).toBeNull()
+  })
+
+  it('still treats two different entities sharing an alias as ambiguous', async () => {
+    const s = seed()
+    // Two documents with different people called 王 (different labels) …
+    s.addDoc('王允曰。王。', [{ label: '王允', type: 'PERSON', forms: ['王允', '王'] }])
+    s.addDoc('王朗曰。王。', [{ label: '王朗', type: 'PERSON', forms: ['王朗', '王'] }])
+    // … and a third that only says 王.
+    const c = s.addDoc('王至。王。', [{ label: '王', type: 'PERSON', forms: ['王'] }])
+    await promoteDocumentToScope(c.docId, s.scope, s.env)
+    expect(s.parentOf(c.ids[0])).toBeNull()
+    expect(s.scopeEntities()).toEqual([])
+  })
+})
+
 // ── Mock env for promoteDocumentRelationshipsToScope ─────────────────────
 
 interface FakeStatement {

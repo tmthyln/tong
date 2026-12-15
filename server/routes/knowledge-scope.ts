@@ -1,16 +1,6 @@
 import { Hono } from 'hono'
 import { getUserId, userType } from '../lib/auth'
-import {
-  promoteDocumentToScope,
-  promoteDocumentRelationshipsToScope,
-  SCOPE_PROMOTION_LINKER,
-} from '../lib/scope-promotion'
-import {
-  startEnrichmentRun,
-  completeEnrichmentRun,
-  failEnrichmentRun,
-  type OntologyRef,
-} from '../lib/enrichment-run'
+import { loadOntologyForRun, runScopePromotion } from '../lib/scope-promotion-run'
 
 const knowledgeScopeRoutes = new Hono<{ Bindings: Env }>()
 
@@ -192,52 +182,15 @@ knowledgeScopeRoutes.post('/:id/run-promotion', async (c) => {
   const affectedAll = new Set<number>()
 
   for (const d of docs.results) {
-    const runId = await startEnrichmentRun(c.env.DB, {
-      documentId: d.id,
-      kind: 'entity_resolution',
-      model: SCOPE_PROMOTION_LINKER,
-      params: { knowledge_scope_id: id, trigger: 'manual_rerun' },
-      ontology,
-    })
     try {
-      const entResult = await promoteDocumentToScope(d.id, id, c.env)
+      const r = await runScopePromotion(c.env, d.id, id, { params: { trigger: 'manual_rerun' }, ontology })
       documentsProcessed += 1
-      if (entResult.skipped) {
-        await completeEnrichmentRun(c.env.DB, runId, { skipped: entResult.skipped })
-        continue
-      }
-      scopeEntitiesCreated += entResult.scopeEntitiesCreated
-      scopeEntitiesLinked += entResult.scopeEntitiesLinked
-      const relResult = await promoteDocumentRelationshipsToScope(d.id, id, c.env)
-      scopeRelationshipsPromoted += relResult.relationshipsPromoted
-      for (const m of entResult.affectedDocumentIds) {
-        affectedAll.add(m)
-        const retroRelResult = await promoteDocumentRelationshipsToScope(m, id, c.env)
-        scopeRelationshipsPromoted += retroRelResult.relationshipsPromoted
-        const retroId = await startEnrichmentRun(c.env.DB, {
-          documentId: m,
-          kind: 'entity_resolution_retroactive',
-          model: SCOPE_PROMOTION_LINKER,
-          params: {
-            knowledge_scope_id: id,
-            triggered_by_document_id: d.id,
-            trigger: 'manual_rerun',
-          },
-          ontology,
-        })
-        await completeEnrichmentRun(c.env.DB, retroId, {
-          scope_relationships_promoted: retroRelResult.relationshipsPromoted,
-        })
-      }
-      await completeEnrichmentRun(c.env.DB, runId, {
-        scope_entities_created: entResult.scopeEntitiesCreated,
-        scope_entities_linked: entResult.scopeEntitiesLinked,
-        scope_relationships_promoted: relResult.relationshipsPromoted,
-        affected_document_ids: entResult.affectedDocumentIds,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      await failEnrichmentRun(c.env.DB, runId, msg)
+      scopeEntitiesCreated += r.entities.scopeEntitiesCreated
+      scopeEntitiesLinked += r.entities.scopeEntitiesLinked
+      scopeRelationshipsPromoted += r.relationshipsPromoted
+      for (const m of r.entities.affectedDocumentIds) affectedAll.add(m)
+    } catch {
+      // Recorded as a failed enrichment run; carry on with the other documents.
     }
   }
 
@@ -249,20 +202,5 @@ knowledgeScopeRoutes.post('/:id/run-promotion', async (c) => {
     affectedDocumentIds: [...affectedAll],
   })
 })
-
-async function loadOntologyForRun(db: D1Database): Promise<OntologyRef[]> {
-  const [nodeRows, edgeRows] = await Promise.all([
-    db
-      .prepare('SELECT name, version FROM node_type WHERE is_current = 1')
-      .all<{ name: string; version: number }>(),
-    db
-      .prepare('SELECT name, version FROM edge_type WHERE is_current = 1')
-      .all<{ name: string; version: number }>(),
-  ])
-  return [
-    ...nodeRows.results.map((r) => ({ kind: 'node' as const, name: r.name, version: r.version })),
-    ...edgeRows.results.map((r) => ({ kind: 'edge' as const, name: r.name, version: r.version })),
-  ]
-}
 
 export default knowledgeScopeRoutes

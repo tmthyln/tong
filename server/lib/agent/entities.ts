@@ -6,6 +6,7 @@
 // run it in the background via waitUntil.
 
 import { resolveDocumentCoreference } from '../coreference'
+import { repromoteDocument } from '../scope-promotion-run'
 import { extractRelationships, type EdgeTypeInput } from '../relationship-extraction'
 import { anchorRelations } from '../relationship-anchoring'
 
@@ -145,7 +146,10 @@ export async function searchEntities(
   }))
 }
 
-/** Refresh document coreference and re-extract relationships around a changed chunk. */
+/**
+ * Refresh document coreference and re-extract relationships around a changed
+ * chunk, then re-run scope promotion for the document's knowledge scope.
+ */
 export async function enrichAfterEntityChange(
   env: Env,
   chunkId: number,
@@ -159,6 +163,13 @@ export async function enrichAfterEntityChange(
   // Chunk-scope relationships survive, so re-derive the document-scope layer
   // from them — otherwise the graph outside the changed chunk's window is lost.
   await rebuildDocumentScopeRelationships(documentId, env)
+  // The rebuilt document-scope entities start without scope parents, and the
+  // deletes left the scope's entities with fewer (or no) members: re-link the
+  // document to its knowledge scope, or its names drift into unpromoted
+  // duplicates of other documents' entities.
+  await repromoteDocument(env, documentId, 'entity_change').catch((err) =>
+    console.warn(`[entities] scope promotion after entity change in document ${documentId} failed:`, err),
+  )
 }
 
 /**

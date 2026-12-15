@@ -103,7 +103,19 @@ describe('retrieval helpers', () => {
     expect(exactAliasMatch(q(['玄德']), kb)?.id).toBe('a')
     expect(exactAliasMatch(q(['曹操']), kb)).toBeNull()
     const dup = [...kb, { id: 'd', type: 'PERSON', label: '玄德', aliases: ['玄德'], contexts: [] }]
-    expect(exactAliasMatch(q(['玄德']), dup)).toBeNull()
+    // Two KB entities answer to 玄德: ambiguous unless one carries the query's label.
+    expect(exactAliasMatch({ ...q(['玄德']), label: '劉玄德' }, dup)).toBeNull()
+    expect(exactAliasMatch(q(['玄德']), dup)?.id).toBe('d')
+  })
+
+  it('breaks a tie between same-type alias hits by the query\'s own label', () => {
+    const jack: KbEntity[] = [
+      { id: 'old', type: 'PERSON', label: '老杰克', aliases: ['老杰克', '杰克'], contexts: [] },
+      { id: 'jack', type: 'PERSON', label: '杰克', aliases: ['杰克', '老杰克'], contexts: [] },
+    ]
+    expect(exactAliasMatch({ id: 'q', type: 'PERSON', label: '老杰克', aliases: ['老杰克', '杰克'] }, jack)?.id).toBe('old')
+    expect(exactAliasMatch({ id: 'q', type: 'PERSON', label: '杰克', aliases: ['杰克'] }, jack)?.id).toBe('jack')
+    expect(exactAliasMatch({ id: 'q', type: 'PERSON', label: '杰克老', aliases: ['杰克'] }, jack)).toBeNull()
   })
 })
 

@@ -234,11 +234,18 @@ export function retrieveCandidates(q: LinkQuery, kb: KbEntity[], k: number, minS
     .map((x) => x.e)
 }
 
-/** The KB entity sharing an exact alias with the query, if exactly one (same type preferred). */
+/**
+ * The KB entity sharing an exact alias with the query, if exactly one (same
+ * type preferred). Among several same-type hits, the only one with the query's
+ * own label wins: one person labelled 老杰克 in some documents and 杰克 in
+ * others carries both names everywhere, so every copy hits both entities.
+ */
 export function exactAliasMatch(q: LinkQuery, kb: KbEntity[]): KbEntity | null {
   const hits = kb.filter((e) => e.aliases.some((a) => q.aliases.includes(a)))
   const sameType = hits.filter((e) => e.type === q.type)
   if (sameType.length === 1) return sameType[0]
+  const sameLabel = sameType.filter((e) => e.label === q.label)
+  if (sameLabel.length === 1) return sameLabel[0]
   if (sameType.length === 0 && hits.length === 1) return hits[0]
   return null
 }

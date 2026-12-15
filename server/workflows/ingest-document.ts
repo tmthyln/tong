@@ -32,20 +32,15 @@ import {
   failEnrichmentRun,
   type OntologyRef,
 } from '../lib/enrichment-run'
-import {
-  promoteDocumentToScope,
-  promoteDocumentRelationshipsToScope,
-  SCOPE_PROMOTION_LINKER,
-} from '../lib/scope-promotion'
+import { runScopePromotion as runScopePromotionWithRuns } from '../lib/scope-promotion-run'
 
 const LLM_STEP_RETRIES = { retries: { limit: 4, delay: '5 second', backoff: 'exponential' } } as const
 
 
 /**
- * Run scope promotion for one document under a known knowledge scope. Writes
- * one entity_resolution enrichment run for the trigger document, and one
- * entity_resolution_retroactive run for each other document whose entities
- * were touched in the process.
+ * Run scope promotion for one document under a known knowledge scope, as one
+ * step (see runScopePromotion in server/lib/scope-promotion-run.ts for the
+ * enrichment runs it writes).
  */
 async function runScopePromotion(
   env: Env,
@@ -55,51 +50,8 @@ async function runScopePromotion(
   step: WorkflowStep
 ): Promise<void> {
   const ontology = [...ctx.nodeOntology, ...ctx.edgeOntology]
-
   await step.do('scope-promote-trigger', LLM_STEP_RETRIES, async () => {
-    const runId = await startEnrichmentRun(env.DB, {
-      documentId: triggerDocumentId,
-      kind: 'entity_resolution',
-      model: SCOPE_PROMOTION_LINKER,
-      params: { knowledge_scope_id: knowledgeScopeId },
-      ontology,
-    })
-    try {
-      const entResult = await promoteDocumentToScope(triggerDocumentId, knowledgeScopeId, env)
-      if (entResult.skipped) {
-        await completeEnrichmentRun(env.DB, runId, { skipped: entResult.skipped })
-        return
-      }
-      const relResult = await promoteDocumentRelationshipsToScope(
-        triggerDocumentId,
-        knowledgeScopeId,
-        env
-      )
-      // Retroactive runs for affected docs.
-      for (const m of entResult.affectedDocumentIds) {
-        const retroRelResult = await promoteDocumentRelationshipsToScope(m, knowledgeScopeId, env)
-        const retroId = await startEnrichmentRun(env.DB, {
-          documentId: m,
-          kind: 'entity_resolution_retroactive',
-          model: SCOPE_PROMOTION_LINKER,
-          params: { knowledge_scope_id: knowledgeScopeId, triggered_by_document_id: triggerDocumentId },
-          ontology,
-        })
-        await completeEnrichmentRun(env.DB, retroId, {
-          scope_relationships_promoted: retroRelResult.relationshipsPromoted,
-        })
-      }
-      await completeEnrichmentRun(env.DB, runId, {
-        scope_entities_created: entResult.scopeEntitiesCreated,
-        scope_entities_linked: entResult.scopeEntitiesLinked,
-        scope_relationships_promoted: relResult.relationshipsPromoted,
-        affected_document_ids: entResult.affectedDocumentIds,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      await failEnrichmentRun(env.DB, runId, msg)
-      throw err
-    }
+    await runScopePromotionWithRuns(env, triggerDocumentId, knowledgeScopeId, { ontology })
   })
 }
 
