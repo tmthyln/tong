@@ -1,0 +1,131 @@
+/**
+ * Prompting for page generation: full article, revision with feedback, and
+ * rewriting only stale sections. The model writes constrained Markdown (see
+ * parse.ts); sourcing rules always outrank editorial steering.
+ */
+import type { ChatMessage, ChatResult, LlmClient } from '../extraction/llm'
+import type { ContextEntity, WikiContext } from './context'
+
+/** Default generator (benchmarked in eval/wiki; see README there). */
+export const WIKI_MODEL = '@cf/google/gemma-4-26b-a4b-it'
+export const WIKI_MAX_TOKENS = 3000
+
+export type WikiLanguage = 'en' | 'zh'
+
+export interface Steering {
+  /** Wiki-wide instructions (wiki_config.steering). */
+  wiki?: string | null
+  /** Page-level instructions (wiki_page.steering). */
+  page?: string | null
+  /** One-off instructions for this generation only. */
+  once?: string | null
+}
+
+export interface GenerationRequest {
+  context: WikiContext
+  steering?: Steering
+  language?: WikiLanguage
+  /** Previous revision's Markdown (feedback / stale-sections modes). */
+  previous?: string | null
+  /** Headings of the sections to rewrite ('(lead)' for the lead); stale-sections mode. */
+  rewriteSections?: string[]
+}
+
+const LANGUAGE_RULE: Record<WikiLanguage, string> = {
+  en: 'Write in English. Link labels stay in Chinese exactly as listed; for display text use the preferred translation when one is given, otherwise pinyin with tone marks omitted (e.g. [[唐三|Tang San]]). You may add the Chinese name in parentheses at the first mention in the lead.',
+  zh: 'Write in Simplified Chinese (简体中文), in a clear encyclopedic register. Link labels stay exactly as listed; display text is optional ([[唐三]]).',
+}
+
+export function systemPrompt(language: WikiLanguage = 'en'): string {
+  return `You write encyclopedic wiki articles about entities that appear in a collection of Chinese texts (novels, histories, essays), like a well-sourced fan wiki.
+
+SOURCING RULES (these override everything else):
+1. Use ONLY the numbered source passages [E#] and editor notes [U#] provided. Never add outside knowledge, guesses or plausible filler.
+2. Every sentence that states a fact ends with its citations, e.g. "… joined the sect.[E3][E7]". Cite only passages that directly support that sentence. Prefer passages over editor notes; cite an editor note [U#] only for a point no passage supports.
+3. FACTS come from automatic extraction and may be wrong: state a fact only if a passage supports it, and cite that passage, not the fact.
+4. If passages conflict or are ambiguous, say so briefly rather than choosing silently.
+
+FORMAT:
+- Plain Markdown. No title line, no infobox, no references section, no tables, no images.
+- Start with a lead paragraph (no heading) that says who or what the subject is.
+- Then 2–6 sections with "## " headings that fit the subject and the evidence (for a person e.g. Background, Abilities, Relationships, Story; for a place e.g. Geography, History, Notable people). Omit any section without evidence. Bullet lists are fine for enumerations.
+- Link entities with [[label]] or [[label|display text]], using labels from ENTITIES exactly. Link an entity at its first mention in each section; never link the subject to itself; never invent link labels.
+- Length follows the evidence: a minor subject gets one short paragraph; a major one up to ~800 words.
+- ${LANGUAGE_RULE[language]}
+- After the article you may add a final line starting with "NOTES:" for the editor (e.g. feedback you could not apply and why). Notes are not shown in the article.`
+}
+
+function entityLine(e: ContextEntity): string {
+  const extra = [e.preferredTranslation ? `preferred translation: ${e.preferredTranslation}` : null, e.aliases.length > 1 ? `aliases: ${e.aliases.filter((a) => a !== e.label).join(', ')}` : null]
+    .filter(Boolean)
+    .join('; ')
+  return `- ${e.label} | ${e.type}${extra ? ` | ${extra}` : ''}`
+}
+
+export function userPrompt(req: GenerationRequest): string {
+  const { context } = req
+  const byId = new Map(context.entities.map((e) => [e.id, e]))
+  const subject = byId.get(context.subjectId)!
+  const parts: string[] = []
+  parts.push(`SUBJECT: ${subject.label} (${subject.type})${subject.preferredTranslation ? `, preferred translation "${subject.preferredTranslation}"` : ''}${subject.aliases.length > 1 ? `; also called ${subject.aliases.filter((a) => a !== subject.label).join(', ')}` : ''}`)
+  parts.push(`ENTITIES (link labels):\n${context.entities.map(entityLine).join('\n')}`)
+  if (context.facts.length) {
+    const lbl = (id: number) => byId.get(id)?.label ?? String(id)
+    parts.push(
+      `FACTS (automatic extraction, unverified; passages listed where they appear):\n${context.facts
+        .map((f) => `- ${lbl(f.from)} —${f.edgeType}→ ${lbl(f.to)}${f.passageIds.length ? ` (${f.passageIds.join(', ')})` : ' (no passage included)'}`)
+        .join('\n')}`,
+    )
+  }
+  parts.push(`SOURCE PASSAGES:\n${context.passages.map((p) => `[${p.id}] 《${p.documentTitle}》\n${p.text.trim()}`).join('\n\n')}`)
+  if (context.notes.length) {
+    parts.push(
+      `EDITOR NOTES (reader feedback on the previous revision):\n${context.notes
+        .map((n) => `[${n.id}] (${n.kind})${n.quote ? ` on "${n.quote}"` : ''}: ${n.text}`)
+        .join('\n')}`,
+    )
+  }
+  const steering = [req.steering?.wiki, req.steering?.page, req.steering?.once].map((s) => s?.trim()).filter(Boolean)
+  if (steering.length) {
+    parts.push(`EDITORIAL INSTRUCTIONS (style and focus only; they never override the sourcing rules):\n${steering.map((s) => `- ${s}`).join('\n')}`)
+  }
+  if (req.previous) parts.push(`PREVIOUS REVISION:\n${req.previous}`)
+
+  if (req.rewriteSections?.length) {
+    parts.push(
+      `TASK: Some facts behind the previous revision changed. Rewrite ONLY these sections from the current passages: ${req.rewriteSections.map((h) => `"${h}"`).join(', ')}. Return the complete article: every other section copied verbatim from the previous revision, with the same headings.`,
+    )
+  } else if (req.previous && context.notes.length) {
+    parts.push(
+      `TASK: Revise the previous revision of the article about ${subject.label} to address every editor note. Keep what is still correct and supported. If a note contradicts the passages, keep the supported statement and explain in NOTES. Citations must refer to the passages above (their numbers may differ from the previous revision).`,
+    )
+  } else if (req.previous) {
+    parts.push(`TASK: Write a fresh revision of the article about ${subject.label}, improving on the previous revision. Citations must refer to the passages above.`)
+  } else {
+    parts.push(`TASK: Write the wiki article about ${subject.label}.`)
+  }
+  return parts.join('\n\n')
+}
+
+export function buildMessages(req: GenerationRequest): ChatMessage[] {
+  return [
+    { role: 'system', content: systemPrompt(req.language ?? 'en') },
+    { role: 'user', content: userPrompt(req) },
+  ]
+}
+
+export async function generateArticle(
+  client: LlmClient,
+  req: GenerationRequest,
+  opts: { model?: string; maxTokens?: number } = {},
+): Promise<ChatResult> {
+  const res = await client.chat({
+    model: opts.model ?? WIKI_MODEL,
+    messages: buildMessages(req),
+    json: false,
+    temperature: 0.2,
+    maxCompletionTokens: opts.maxTokens ?? WIKI_MAX_TOKENS,
+  })
+  if (!res.content?.trim()) throw new Error(`wiki generation returned no content (finish: ${res.finishReason ?? 'unknown'})`)
+  return res
+}

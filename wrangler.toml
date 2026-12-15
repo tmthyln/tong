@@ -90,6 +90,12 @@ name = "judge-alignment"
 binding = "JUDGE_ALIGNMENT_WORKFLOW"
 class_name = "JudgeAlignmentWorkflow"
 
+# Knowledge wiki page generation: draft → verify → save per page (server/workflows/generate-wiki.ts)
+[[workflows]]
+name = "generate-wiki"
+binding = "GENERATE_WIKI_WORKFLOW"
+class_name = "GenerateWikiWorkflow"
+
 [[vectorize]]
 binding = "CHUNK_VECTORS"
 index_name = "tong-doc-chunks"

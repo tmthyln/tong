@@ -11,6 +11,7 @@ import authRoutes from './routes/auth'
 import preferencesRoutes from './routes/preferences'
 import devEvalRoutes from './routes/dev-eval'
 import alignerRoutes from './routes/aligner'
+import wikiRoutes from './routes/wiki'
 import { reembedStaleChunks } from './lib/reembed'
 
 export { IngestDocumentWorkflow } from './workflows/ingest-document'
@@ -18,6 +19,7 @@ export { RefreshCedictWorkflow } from './workflows/refresh-cedict'
 export { RefreshCharIdsWorkflow } from './workflows/refresh-char-ids'
 export { RefreshCharDataWorkflow } from './workflows/refresh-char-data'
 export { JudgeAlignmentWorkflow } from './workflows/judge-alignment'
+export { GenerateWikiWorkflow } from './workflows/generate-wiki'
 export { Lexicon } from './lexicon'
 export { UmapContainer } from './containers/umap'
 // Required by @cloudflare/containers outbound interception (outboundByHost).
@@ -37,6 +39,7 @@ app.route('/api/knowledge-scope', knowledgeScopeRoutes)
 app.route('/api/preferences', preferencesRoutes)
 app.route('/api/dev/eval', devEvalRoutes)
 app.route('/api/aligner', alignerRoutes)
+app.route('/api/wiki', wikiRoutes)
 
 // Agents SDK owns `/agents/*` (WebSocket + RPC for the TranslationAgent);
 // everything else falls through to the Hono app.

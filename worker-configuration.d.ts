@@ -14,6 +14,7 @@ interface __BaseEnv_Env {
 	REFRESH_CHAR_IDS_WORKFLOW: Workflow<Parameters<import("./server/index").RefreshCharIdsWorkflow['run']>[0]['payload']>;
 	REFRESH_CHAR_DATA_WORKFLOW: Workflow<Parameters<import("./server/index").RefreshCharDataWorkflow['run']>[0]['payload']>;
 	JUDGE_ALIGNMENT_WORKFLOW: Workflow<Parameters<import("./server/index").JudgeAlignmentWorkflow['run']>[0]['payload']>;
+	GENERATE_WIKI_WORKFLOW: Workflow<Parameters<import("./server/index").GenerateWikiWorkflow['run']>[0]['payload']>;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {

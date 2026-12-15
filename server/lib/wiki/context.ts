@@ -384,3 +384,36 @@ function quotesIn(relations: WikiRelation[], chunkId: number, text: string): Arr
   }
   return out.sort((a, b) => a.start - b.start)
 }
+
+/**
+ * Passages for arbitrary chunks (infobox evidence, inspector lookups outside a
+ * revision's context): text with highlights for the focus entities and every
+ * evidence quote of relations between them.
+ */
+export async function describePassages(
+  db: D1Database,
+  graph: ScopeGraph,
+  chunkIds: number[],
+  focusEntityIds: number[],
+): Promise<Array<Omit<ContextPassage, 'id' | 'reason'>>> {
+  const ids = chunkIds.filter((id) => graph.chunks.has(id))
+  const texts = await loadChunks(db, ids)
+  const focus = focusEntityIds.filter((id) => graph.entities.has(id))
+  const focusSet = new Set(focus)
+  const relations = graph.relations.filter((r) => focusSet.has(r.from) || focusSet.has(r.to))
+  return ids
+    .filter((id) => texts.has(id))
+    .map((chunkId) => {
+      const t = texts.get(chunkId)!
+      return {
+        chunkId,
+        documentId: t.documentId,
+        documentTitle: graph.documents.get(t.documentId)?.title ?? `Document ${t.documentId}`,
+        chunkOrder: t.order,
+        text: t.content,
+        highlights: highlightsIn(graph, focus, chunkId, t.content),
+        quotes: quotesIn(relations, chunkId, t.content),
+        factKeys: relations.filter((r) => r.evidence.some((e) => e.chunkIds.includes(chunkId))).map((r) => r.key),
+      }
+    })
+}
