@@ -36,6 +36,10 @@ const ENTRIES = [
   { t: '說', s: '说', p: 'shuo1', d: ['to speak', 'to say'], freq: 219817 },
   { t: '說', s: '说', p: 'shui4', d: ['to persuade'], freq: 219817 },
   { t: '說話', s: '说话', p: 'shuo1 hua4', d: ['to speak'], freq: 9000 },
+  { t: '亞當·斯密', s: '亚当·斯密', p: 'Ya4 dang1 Si1 mi4', d: ['Adam Smith'] },
+  { t: '趙', s: '赵', p: 'Zhao4', d: ['surname Zhao'], freq: 5000 },
+  { t: '大紅', s: '大红', p: 'da4 hong2', d: ['big red', 'scarlet'], freq: 100 },
+  { t: '大', s: '大', p: 'da4', d: ['big', 'red-letter (day)'], freq: 200000 },
 ]
 
 let env: Env
@@ -113,6 +117,22 @@ describe('basicSearch', () => {
   it('def: filter narrows pattern results', async () => {
     expect(heads(await basicSearch(env, { q: 'shui def:fruit' })).pinyin).toEqual(['水果:shui3 guo3'])
     expect(heads(await basicSearch(env, { q: '水', def: 'river' })).hanzi).toEqual(['水:shui3'])
+  })
+
+  it('name headwords match with or without the dot', async () => {
+    expect(heads(await basicSearch(env, { q: '亚当·斯密' })).hanzi).toEqual(['亚当·斯密:Ya4 dang1 Si1 mi4'])
+    expect(heads(await basicSearch(env, { q: '亚当斯密' })).hanzi).toEqual(['亚当·斯密:Ya4 dang1 Si1 mi4'])
+    expect((await seq('亚当·斯密'))[0]).toBe('亚当·斯密')
+  })
+
+  it('leading pinyin wildcard respects syllable boundaries', async () => {
+    expect(heads(await basicSearch(env, { q: '*hao' })).pinyin).toEqual(['好:hao3', '好:hao4', '你好:ni3 hao3'])
+  })
+
+  it('several def: filters must each match', async () => {
+    expect(heads(await basicSearch(env, { q: 'da def:big def:red' })).pinyin).toEqual(['大:da4', '大红:da4 hong2'])
+    expect(heads(await basicSearch(env, { q: 'da def:big def:scarlet' })).pinyin).toEqual(['大红:da4 hong2'])
+    expect(heads(await basicSearch(env, { q: 'da* def:scarlet def:big' })).pinyin).toEqual(['大红:da4 hong2'])
   })
 
   it('headword letters next to Chinese', async () => {

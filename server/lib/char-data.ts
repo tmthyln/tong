@@ -45,25 +45,24 @@ export type CharRow = [string, string, number | null, number | null, number | nu
 
 export function parseUnihanIrg(text: string): CharRow[] {
   const byCp = new Map<string, { strokes: number | null; radical: number | null; residual: number | null }>()
-  for (const line of text.split('\n')) {
-    if (!line.startsWith('U+')) continue
-    const [cp, field, value] = line.split('\t')
-    if (!cp || !value || (field !== 'kTotalStrokes' && field !== 'kRSUnicode')) continue
+  // Scan only the two fields we need: splitting the whole ~13 MB file into lines
+  // would hold ~1M strings at once on a 128 MB Worker.
+  const re = /^U\+([0-9A-F]+)\t(kTotalStrokes|kRSUnicode)\t([^\n]+)$/gm
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const [, cp, field, value] = m as unknown as [string, string, string, string]
     const rec = byCp.get(cp) ?? { strokes: null, radical: null, residual: null }
     if (field === 'kTotalStrokes') {
       // Several values: the first is the mainland (G) count.
       rec.strokes = Number(value.split(' ')[0])
     } else {
       // "85.5", "120'.6" (simplified radical form), several readings → first one.
-      const m = /^(\d+)'*\.(-?\d+)/.exec(value.split(' ')[0]!)
-      if (m) { rec.radical = Number(m[1]); rec.residual = Number(m[2]) }
+      const r = /^(\d+)'*\.(-?\d+)/.exec(value.split(' ')[0]!)
+      if (r) { rec.radical = Number(r[1]); rec.residual = Number(r[2]) }
     }
     byCp.set(cp, rec)
   }
   const rows: CharRow[] = []
-  for (const [cp, r] of byCp) {
-    rows.push([String.fromCodePoint(parseInt(cp.slice(2), 16)), cp, r.strokes, r.radical, r.residual])
-  }
+  for (const [cp, r] of byCp) rows.push([String.fromCodePoint(parseInt(cp, 16)), `U+${cp}`, r.strokes, r.radical, r.residual])
   return rows
 }
 

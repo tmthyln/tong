@@ -19,6 +19,19 @@ ALTER TABLE dictionary_entry ADD COLUMN pinyin_plain TEXT GENERATED ALWAYS AS (
 
 CREATE INDEX idx_dictionary_entry_pinyin_plain ON dictionary_entry (pinyin_plain);
 
+-- Headwords without name dots / idiom commas ('亚当·斯密' → '亚当斯密'), the form
+-- queries are matched against (keep in step with headwordKey() in server/lib/dictionary/entries.ts).
+ALTER TABLE dictionary_entry ADD COLUMN simplified_key TEXT GENERATED ALWAYS AS (
+  replace(replace(replace(replace(simplified, '·', ''), '・', ''), '，', ''), ',', '')
+) VIRTUAL;
+
+ALTER TABLE dictionary_entry ADD COLUMN traditional_key TEXT GENERATED ALWAYS AS (
+  replace(replace(replace(replace(traditional, '·', ''), '・', ''), '，', ''), ',', '')
+) VIRTUAL;
+
+CREATE INDEX idx_dictionary_entry_simplified_key ON dictionary_entry (simplified_key);
+CREATE INDEX idx_dictionary_entry_traditional_key ON dictionary_entry (traditional_key);
+
 -- Word frequencies (jieba's dict.txt, simplified script) for ranking results and
 -- scoring segmentations. Joined on dictionary_entry.simplified.
 CREATE TABLE dictionary_word_freq (

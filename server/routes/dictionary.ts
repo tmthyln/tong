@@ -26,7 +26,7 @@ dictionaryRoutes.get('/search', async (c) => {
     tone: c.req.query('tone'),
     def: c.req.query('def'),
     headwordsOnly: c.req.query('headwords') === '1',
-    limit: c.req.query('limit') ? parseInt(c.req.query('limit')!, 10) : undefined,
+    limit: Number.parseInt(c.req.query('limit') ?? '', 10) || undefined,
   })
   return c.json({ results: res.groups.flatMap((g) => g.results), ...res })
 })
@@ -39,8 +39,7 @@ dictionaryRoutes.get('/search', async (c) => {
 //
 // Returns { query, parts, errors, segmentations: [{ score, segments: [{ kind, text, from, to, entries }] }] }.
 dictionaryRoutes.get('/segment', async (c) => {
-  const limitParam = c.req.query('limit')
-  return c.json(await sequenceSearch(c.env, c.req.query('q') ?? '', limitParam ? parseInt(limitParam, 10) : 10))
+  return c.json(await sequenceSearch(c.env, c.req.query('q') ?? '', Number.parseInt(c.req.query('limit') ?? '', 10) || 10))
 })
 
 // POST /api/dictionary/explain

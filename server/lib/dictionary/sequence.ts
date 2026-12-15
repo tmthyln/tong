@@ -13,7 +13,7 @@ import { entryForm, matchTokens, matchedScript } from '../../../shared/dictionar
 import { plainPinyin } from '../../../shared/dictionary/pinyin'
 import {
   ENTRY_COLUMNS, ENTRY_FROM, ENTRY_ORDER, FREQ_TOTAL, candidateCondition, ftsDefinitionQuery,
-  definitionTier, isCrossReference, fetchDefinitions, type DictEntry, type EntryRow,
+  definitionTier, isCrossReference, fetchDefinitions, headwordKey, type DictEntry, type EntryRow,
 } from './entries'
 
 export interface SequenceSegment {
@@ -40,7 +40,9 @@ export interface SequenceResult {
 }
 
 const MAX_SPAN = 12          // positions one entry may cover
+const MAX_MIXED_SPAN = 6     // positions for spans mixing characters, pinyin and wildcards
 const SPAN_LIMIT = 60        // candidates per wildcard span
+const MIXED_BUDGET = 40      // wildcard/mixed-span queries per search (D1 caps queries per request)
 const GLOSS_LIMIT = 30       // candidates per English word slot
 const BEAM = 24              // partial paths kept per position
 const UNMATCHED_SCORE = -25  // below any real word (log(1/FREQ_TOTAL) ≈ -17.9)
@@ -71,9 +73,9 @@ export async function sequenceSearch(env: Env, rawQuery: string, limit = 10): Pr
   const topN = Math.max(1, Math.min(limit, 20))
 
   const all: Array<{ seq: Edge[]; score: number }> = []
-  const glossCache = new Map<string, Array<{ row: EntryRow; penalty: number }>>()
+  const cache = new Retrieval(env)
   for (const tokens of parsed.patterns) {
-    const edges = await buildEdges(env, tokens, glossCache)
+    const edges = await buildEdges(tokens, cache)
     all.push(...kBest(tokens, edges, topN))
   }
 
@@ -95,11 +97,11 @@ export async function sequenceSearch(env: Env, rawQuery: string, limit = 10): Pr
     score: Math.round(p.score * 100) / 100,
     segments: mergeGaps(p.seq.map((e) => ({
       kind: e.kind,
-      text: e.kind === 'word' ? e.text : rawQuery.slice(e.from, e.to),
+      text: e.kind === 'word' ? e.text : parsed.raw.slice(e.from, e.to),
       from: e.from,
       to: e.to,
       entries: rankEntries(e.rows.map((r) => ({ ...r, definitions: defs.get(r.id) ?? [] }))),
-    })), rawQuery),
+    })), parsed.raw),
   }))
   return result
 }
@@ -127,11 +129,69 @@ function rankEntries(entries: DictEntry[]): DictEntry[] {
 
 // ── Edges ─────────────────────────────────────────────────────────────────────
 
-async function buildEdges(env: Env, tokens: PosToken[], glossCache: Map<string, Array<{ row: EntryRow; penalty: number }>>): Promise<Edge[]> {
+/**
+ * Candidate entries, cached across the query's pinyin readings (they share most
+ * spans): exact headwords and toneless pinyin are looked up in one statement each
+ * per reading; mixed / wildcard spans get one statement each, within a budget.
+ */
+class Retrieval {
+  readonly lit = new Map<string, EntryRow[]>()
+  readonly plain = new Map<string, EntryRow[]>()
+  readonly mixed = new Map<string, EntryRow[]>()
+  readonly gloss = new Map<string, Array<{ row: EntryRow; penalty: number }>>()
+  private budget = MIXED_BUDGET
+  constructor(readonly env: Env) {}
+
+  async load(litKeys: string[], plainKeys: string[], mixed: Array<{ key: string; sql: string; binds: string[] }>): Promise<void> {
+    const db = this.env.DB
+    const stmts: D1PreparedStatement[] = []
+    const kinds: Array<'lit' | 'plain' | string> = []
+    const newLit = litKeys.filter((k) => !this.lit.has(k))
+    const newPlain = plainKeys.filter((k) => !this.plain.has(k))
+    if (newLit.length) {
+      stmts.push(db.prepare(
+        `SELECT ${ENTRY_COLUMNS} FROM ${ENTRY_FROM}
+         WHERE e.id IN (SELECT id FROM dictionary_entry WHERE simplified_key IN (SELECT value FROM json_each(?1))
+                        UNION SELECT id FROM dictionary_entry WHERE traditional_key IN (SELECT value FROM json_each(?1)))`,
+      ).bind(JSON.stringify(newLit)))
+      kinds.push('lit')
+      for (const k of newLit) this.lit.set(k, [])
+    }
+    if (newPlain.length) {
+      stmts.push(db.prepare(`SELECT ${ENTRY_COLUMNS} FROM ${ENTRY_FROM} WHERE e.pinyin_plain IN (SELECT value FROM json_each(?))`)
+        .bind(JSON.stringify(newPlain)))
+      kinds.push('plain')
+      for (const k of newPlain) this.plain.set(k, [])
+    }
+    for (const m of mixed) {
+      if (this.mixed.has(m.key) || this.budget <= 0) continue
+      this.budget--
+      this.mixed.set(m.key, [])
+      stmts.push(db.prepare(`SELECT ${ENTRY_COLUMNS} FROM ${ENTRY_FROM} WHERE ${m.sql} ${ENTRY_ORDER} LIMIT ${SPAN_LIMIT}`).bind(...m.binds))
+      kinds.push(m.key)
+    }
+    if (!stmts.length) return
+    const results = await db.batch<EntryRow>(stmts)
+    results.forEach((res, k) => {
+      const kind = kinds[k]!
+      for (const row of res.results) {
+        if (kind === 'lit') {
+          for (const key of new Set([headwordKey(row.simplified), headwordKey(row.traditional)])) this.lit.get(key)?.push(row)
+        } else if (kind === 'plain') {
+          this.plain.get(plainPinyin(row.pinyin))?.push(row)
+        } else {
+          this.mixed.get(kind)!.push(row)
+        }
+      }
+    })
+  }
+}
+
+async function buildEdges(tokens: PosToken[], cache: Retrieval): Promise<Edge[]> {
   const n = tokens.length
   const litSpans = new Map<string, Array<[number, number]>>()
   const plainSpans = new Map<string, Array<[number, number]>>()
-  const complex = new Map<string, { sql: string; binds: string[]; spans: Array<[number, number]> }>()
+  const mixed = new Map<string, { key: string; sql: string; binds: string[]; spans: Array<[number, number]> }>()
 
   for (let i = 0; i < n; i++) {
     let positions = 0
@@ -146,42 +206,24 @@ async function buildEdges(env: Env, tokens: PosToken[], glossCache: Map<string, 
         push(litSpans, span.map((x) => (x as { char: string }).char).join(''), [i, j])
       } else if (span.every((x) => x.kind === 'syl')) {
         push(plainSpans, span.map((x) => (x as { syl: string }).syl).join(''), [i, j])
-      } else {
+      } else if (positions <= MAX_MIXED_SPAN) {
         const c = candidateCondition(span)
         const key = c.sql + '\0' + c.binds.join('\0')
-        const entry = complex.get(key) ?? { ...c, spans: [] }
+        const entry = mixed.get(key) ?? { key, ...c, spans: [] }
         entry.spans.push([i, j])
-        complex.set(key, entry)
+        mixed.set(key, entry)
       }
     }
   }
-
-  const stmts: D1PreparedStatement[] = []
-  const kinds: Array<'lit' | 'plain' | { spans: Array<[number, number]> }> = []
-  if (litSpans.size) {
-    const json = JSON.stringify([...litSpans.keys()])
-    stmts.push(env.DB.prepare(
-      `SELECT ${ENTRY_COLUMNS} FROM ${ENTRY_FROM}
-       WHERE e.id IN (SELECT id FROM dictionary_entry WHERE simplified IN (SELECT value FROM json_each(?1))
-                      UNION SELECT id FROM dictionary_entry WHERE traditional IN (SELECT value FROM json_each(?1)))`,
-    ).bind(json))
-    kinds.push('lit')
-  }
-  if (plainSpans.size) {
-    stmts.push(env.DB.prepare(
-      `SELECT ${ENTRY_COLUMNS} FROM ${ENTRY_FROM} WHERE e.pinyin_plain IN (SELECT value FROM json_each(?))`,
-    ).bind(JSON.stringify([...plainSpans.keys()])))
-    kinds.push('plain')
-  }
-  for (const c of complex.values()) {
-    stmts.push(env.DB.prepare(`SELECT ${ENTRY_COLUMNS} FROM ${ENTRY_FROM} WHERE ${c.sql} ${ENTRY_ORDER} LIMIT ${SPAN_LIMIT}`).bind(...c.binds))
-    kinds.push({ spans: c.spans })
-  }
-  const results = stmts.length ? await env.DB.batch<EntryRow>(stmts) : []
+  // Shorter mixed spans first: they matter most when the budget runs out.
+  const mixedList = [...mixed.values()].sort((a, b) => Math.min(...a.spans.map(([i, j]) => j - i)) - Math.min(...b.spans.map(([i, j]) => j - i)))
+  await cache.load([...litSpans.keys()], [...plainSpans.keys()], mixedList)
 
   // (i, j, headword) → edge
   const edges = new Map<string, Edge>()
-  const addMatch = (i: number, j: number, row: EntryRow, form: ReturnType<typeof entryForm>, span: PosToken[]) => {
+  const addMatch = (i: number, j: number, row: EntryRow) => {
+    const span = tokens.slice(i, j)
+    const form = entryForm(row)
     if (!matchTokens(span, form)) return
     const text = matchedScript(span, form) === 'traditional' ? row.traditional : row.simplified
     const key = `${i}:${j}:${text}`
@@ -193,26 +235,18 @@ async function buildEdges(env: Env, tokens: PosToken[], glossCache: Map<string, 
       edges.set(key, { i, j, from: 0, to: 0, kind: 'word', text, score: logProb(row.freq), rows: [row] })
     }
   }
-  results.forEach((res, k) => {
-    const kind = kinds[k]!
-    for (const row of res.results) {
-      const form = entryForm(row)
-      let spans: Array<[number, number]>
-      if (kind === 'lit') spans = [...(litSpans.get(row.simplified) ?? []), ...(row.traditional !== row.simplified ? litSpans.get(row.traditional) ?? [] : [])]
-      else if (kind === 'plain') spans = plainSpans.get(plainPinyin(row.pinyin)) ?? []
-      else spans = kind.spans
-      for (const [i, j] of spans) addMatch(i, j, row, form, tokens.slice(i, j))
-    }
-  })
+  for (const [key, spans] of litSpans) for (const row of cache.lit.get(key) ?? []) for (const [i, j] of spans) addMatch(i, j, row)
+  for (const [key, spans] of plainSpans) for (const row of cache.plain.get(key) ?? []) for (const [i, j] of spans) addMatch(i, j, row)
+  for (const m of mixedList) for (const row of cache.mixed.get(m.key) ?? []) for (const [i, j] of m.spans) addMatch(i, j, row)
 
   // English word slots.
   for (let i = 0; i < n; i++) {
     const t = tokens[i]!
     if (t.kind !== 'gloss') continue
-    let cands = glossCache.get(t.text)
+    let cands = cache.gloss.get(t.text)
     if (!cands) {
-      cands = await glossCandidates(env, t.text)
-      glossCache.set(t.text, cands)
+      cands = await glossCandidates(cache.env, t.text)
+      cache.gloss.set(t.text, cands)
     }
     for (const { row, penalty } of cands) {
       const key = `${i}:${i + 1}:${row.simplified}`

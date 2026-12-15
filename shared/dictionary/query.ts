@@ -44,8 +44,8 @@ export interface ParsedQuery {
   patterns: PosToken[][]
   /** Basic mode: text to search in English definitions, or null. */
   english: string | null
-  /** Basic mode: `def:` words every result's definitions must contain. */
-  defFilter: string | null
+  /** Basic mode: `def:` filters — every one must occur in a result's definitions. */
+  defFilters: string[]
   hasHanzi: boolean
   hasPinyin: boolean
   hasWildcard: boolean
@@ -125,6 +125,11 @@ function scan(src: string, base: number, mode: QueryMode): Piece[] {
       k++
       continue
     }
+    if (c === '·' || c === '・' || c === '•') {
+      // Name dots (亚当·斯密) are not in the headword keys we match against.
+      k++
+      continue
+    }
     if (SEP_RE.test(c) || /\p{P}|\p{S}/u.test(c)) {
       pieces.push({ type: 'sep', text: c, from: offs[k]!, to: offs[k + 1]! })
       k++
@@ -155,9 +160,10 @@ function product<T>(lists: T[][][], cap: number): T[][] {
 }
 
 export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
-  const raw = rawInput ?? ''
+  // NFC: decomposed tone marks (n + U+030C) read like precomposed ones.
+  const raw = (rawInput ?? '').normalize('NFC')
   const result: ParsedQuery = {
-    raw, mode, patterns: [], english: null, defFilter: null,
+    raw, mode, patterns: [], english: null, defFilters: [],
     hasHanzi: false, hasPinyin: false, hasWildcard: false, parts: [], errors: [],
   }
   if (!raw.trim()) return result
@@ -175,10 +181,14 @@ export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
 
   const defs: Array<{ text: string } & Span> = []
   body = body.replace(/(^|\s)def:("([^"]*)"?|\S*)/gi, (m, lead: string, val: string, quoted: string | undefined, at: number) => {
-    const text = (quoted ?? val).trim()
+    const text = (quoted ?? val).trim().replace(/[[\]]/g, '')
     const from = base + at + lead.length
+    const width = m.length - lead.length
+    // Advanced: a word slot right where it was typed ("def:big 狗" = big dog) — the
+    // same width, so offsets stay put. Basic: a filter, blanked out of the query.
+    if (mode === 'advanced' && text) return lead + `[${text}]`.padEnd(width, ' ')
     if (text) defs.push({ text, from, to: base + at + m.length })
-    return lead + ' '.repeat(m.length - lead.length)
+    return lead + ' '.repeat(width)
   })
 
   if (force === 'english') {
@@ -223,12 +233,11 @@ export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
     } else if (result.english !== null) {
       result.parts.push({ kind: 'english', text: result.english, from: base, to: raw.length, detail: 'also searched as English' })
     }
-    finishDefs(result, defs, mode)
-    if (!result.patterns.length && !result.english && !result.defFilter) result.errors.push('Nothing to search for')
-    if (result.defFilter && !result.patterns.length && !result.english) {
-      // def: alone is an English search.
-      result.english = result.defFilter
-      result.defFilter = null
+    finishDefs(result, defs)
+    if (!result.patterns.length && !result.english && !result.defFilters.length) result.errors.push('Nothing to search for')
+    if (result.defFilters.length && !result.patterns.length && !result.english) {
+      // def: alone is an English search (the first one; the rest stay filters).
+      result.english = result.defFilters.shift()!
     }
     return result
   }
@@ -297,7 +306,7 @@ export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
     }
   }
   if (mode === 'basic' && glossBuffer.length) result.english = glossBuffer.join(' ')
-  finishDefs(result, defs, mode, perPiece)
+  finishDefs(result, defs)
 
   let patterns = product(perPiece, MAX_PATTERNS).filter((t) => t.length > 0)
   if (patterns.some((t) => countPositions(t) > MAX_POSITIONS)) {
@@ -316,17 +325,8 @@ export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
   return result
 }
 
-function finishDefs(result: ParsedQuery, defs: Array<{ text: string } & Span>, mode: QueryMode, perPiece?: PosToken[][][]) {
-  if (!defs.length) return
-  if (mode === 'advanced' && perPiece) {
-    // In a sequence query def:x is a word slot, like [x] (appended in input order).
-    for (const d of defs) {
-      perPiece.push([[{ kind: 'gloss', text: d.text, from: d.from, to: d.to }]])
-      result.parts.push({ kind: 'english', text: d.text, from: d.from, to: d.to, detail: 'one word meaning this' })
-    }
-    return
-  }
-  result.defFilter = defs.map((d) => d.text).join(' ')
+function finishDefs(result: ParsedQuery, defs: Array<{ text: string } & Span>) {
+  result.defFilters = defs.map((d) => d.text)
   for (const d of defs) result.parts.push({ kind: 'def', text: d.text, from: d.from, to: d.to, detail: 'definition contains' })
 }
 

@@ -88,6 +88,8 @@ let seq = 0
 
 async function run() {
   if (!hasQuery.value || patternError.value || strokeRange.value === 'invalid') {
+    seq++ // drop any response still in flight
+    loading.value = false
     results.value = null
     error.value = null
     return

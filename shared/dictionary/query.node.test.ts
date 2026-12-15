@@ -112,7 +112,7 @@ describe('parseQuery — basic', () => {
   it('supports def: filters, quotes and prefixes', () => {
     const q = parseQuery('shui def:river', 'basic')
     expect(q.patterns.map(pat)).toEqual(['shui'])
-    expect(q.defFilter).toBe('river')
+    expect(q.defFilters).toEqual(['river'])
     expect(q.english).toBeNull()
     expect(parseQuery('def:"fire truck"', 'basic').english).toBe('fire truck')
     expect(parseQuery('"long"', 'basic').patterns).toEqual([])
@@ -217,5 +217,28 @@ describe('ids patterns', async () => {
     expect(parseIdsPattern('⿰氵').error).toMatch(/ends early/)
     expect(parseIdsPattern('⿰氵可口').error).toMatch(/Unexpected/)
     expect(parseIdsPattern('').node).toBeNull()
+  })
+})
+
+describe('review regressions', () => {
+  it('conflicting tones in long unseparated pinyin stay fast', () => {
+    const t = Date.now()
+    expect(syllabify('xian'.repeat(20) + 'à3')).toEqual([])
+    parseQuery('xian'.repeat(30), 'basic')
+    expect(Date.now() - t).toBeLessThan(200)
+  })
+  it('an unmarked trailing m / r is an unfinished syllable', () => {
+    expect(sylls('nihaom', { allowPartial: true })[0]).toBe('ni hao m…')
+    expect(sylls('wom', { allowPartial: true })).toEqual(['wo m…'])
+  })
+  it('several def: filters stay separate; advanced def: is a slot where typed', () => {
+    expect(parseQuery('水 def:big def:red', 'basic').defFilters).toEqual(['big', 'red'])
+    expect(parseQuery('def:big 狗', 'advanced').patterns.map(pat)).toEqual(['[big] 狗'])
+  })
+  it('name dots are ignored; decomposed tone marks normalise', () => {
+    expect(parseQuery('亚当·斯密', 'basic').patterns.map(pat)).toEqual(['亚 当 斯 密'])
+    const q = parseQuery('nǐ'.normalize('NFD'), 'basic')
+    expect(q.hasHanzi).toBe(false)
+    expect(q.patterns.map(pat)).toEqual(['ni3'])
   })
 })

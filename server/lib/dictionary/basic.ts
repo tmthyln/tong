@@ -59,7 +59,7 @@ export async function basicSearch(env: Env, params: SearchParams): Promise<Basic
     })
   }
   if (parsed.english && !params.headwordsOnly) {
-    const results = await englishSearch(env, parsed.english, parsed.defFilter, limit + 1, tone)
+    const results = await englishSearch(env, parsed.english, parsed.defFilters, limit + 1, tone)
     out.groups.push({ kind: 'english', results: results.slice(0, limit), hasMore: results.length > limit })
   }
   // A pinyin reading that found nothing is noise next to English results.
@@ -89,7 +89,7 @@ async function patternSearch(env: Env, parsed: ParsedQuery, want: number, exactO
   const seen = new Set<number>()
   const collected: DictEntry[] = []
   const tiers: Tier[] = exactOnly ? ['exact'] : ['exact', 'prefix', 'contains']
-  const defFts = parsed.defFilter ? ftsDefinitionQuery(parsed.defFilter) : null
+  const defFts = parsed.defFilters.map((d) => ftsDefinitionQuery(d)).filter((x): x is string => !!x)
 
   for (const tier of tiers) {
     if (collected.length >= want) break
@@ -107,7 +107,7 @@ async function patternSearch(env: Env, parsed: ParsedQuery, want: number, exactO
     for (const c of conditions.values()) {
       const binds: (string | number)[] = [...c.binds]
       let where = c.sql
-      if (defFts) { where += ` AND e.id IN (SELECT rowid FROM dictionary_fts WHERE dictionary_fts MATCH ?)`; binds.push(defFts) }
+      for (const f of defFts) { where += ` AND e.id IN (SELECT rowid FROM dictionary_fts WHERE dictionary_fts MATCH ?)`; binds.push(f) }
       const { results } = await env.DB
         .prepare(`SELECT ${ENTRY_COLUMNS} FROM ${ENTRY_FROM} WHERE ${where} ${ENTRY_ORDER} LIMIT ?`)
         .bind(...binds, fetchN)
@@ -123,7 +123,7 @@ async function patternSearch(env: Env, parsed: ParsedQuery, want: number, exactO
     })
     matched.forEach((r) => seen.add(r.id))
     const entries = await withDefinitions(env, dedupeById(matched))
-    const kept = parsed.defFilter ? entries.filter((e) => definitionTier(e.definitions, parsed.defFilter!) !== null) : entries
+    const kept = entries.filter((e) => parsed.defFilters.every((d) => definitionTier(e.definitions, d) !== null))
     collected.push(...rank(kept).map((e) => ({ ...e, match: tier })))
   }
   return collected.slice(0, want)
@@ -147,14 +147,16 @@ function rank(entries: DictEntry[]): DictEntry[] {
 
 // ── English ───────────────────────────────────────────────────────────────────
 
-async function englishSearch(env: Env, english: string, defFilter: string | null, want: number, tone: number | null): Promise<DictEntry[]> {
+async function englishSearch(env: Env, english: string, defFilters: string[], want: number, tone: number | null): Promise<DictEntry[]> {
   const run = async (prefixLast: boolean) => {
     const fts = ftsDefinitionQuery(english, prefixLast)
     if (!fts) return []
     const binds: (string | number)[] = [fts]
     let where = `e.id IN (SELECT rowid FROM dictionary_fts WHERE dictionary_fts MATCH ?)`
-    const defFts = defFilter ? ftsDefinitionQuery(defFilter) : null
-    if (defFts) { where += ` AND e.id IN (SELECT rowid FROM dictionary_fts WHERE dictionary_fts MATCH ?)`; binds.push(defFts) }
+    for (const d of defFilters) {
+      const f = ftsDefinitionQuery(d)
+      if (f) { where += ` AND e.id IN (SELECT rowid FROM dictionary_fts WHERE dictionary_fts MATCH ?)`; binds.push(f) }
+    }
     // Rank a generous frequency-ordered slice: the best definition matches are
     // nearly always among the commoner words.
     const { results } = await env.DB

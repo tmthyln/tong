@@ -232,7 +232,7 @@ onMounted(async () => {
             <v-icon icon="mdi-magnify-remove-outline" size="44" class="mb-2 text-disabled" />
             <div class="text-body-1">No dictionary words found in this text.</div>
           </div>
-          <SequenceResults v-else :segmentations="advanced.segmentations" :query="query" @lookup="lookup" />
+          <SequenceResults v-else :segmentations="advanced.segmentations" :query="advanced.query" @lookup="lookup" />
         </template>
       </template>
 

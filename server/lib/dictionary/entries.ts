@@ -71,22 +71,29 @@ function globChar(c: string): string {
   return lo !== up ? `[${lo}${up}]` : c
 }
 
-/** Headword GLOB: literal chars kept, any one position → ?, star → *. */
+/** Headword without name dots / idiom commas, as in the simplified_key / traditional_key columns. */
+export function headwordKey(headword: string): string {
+  return headword.replace(/[·・，,]/g, '')
+}
+
+/** Headword GLOB (over the *_key columns): literal chars kept, any one position → ?, star → *. */
 export function headwordGlob(tokens: PosToken[]): string {
   return tokens.map((t) => (t.kind === 'lit' ? globChar(t.char) : t.kind === 'star' ? '*' : '?')).join('')
 }
 
-/** GLOB over pinyin_norm ("ni3 hao3"); a superset of what the tokens accept. */
+/**
+ * GLOB over ' ' || pinyin_norm || ' ' (" ni3 hao3 "), a superset of what the tokens
+ * accept. Every syllable starts after a space, so "*hao" cannot match "zhao3".
+ */
 export function pinyinGlob(tokens: PosToken[]): string {
   let out = ''
   for (const t of tokens) {
     if (t.kind === 'star') { out += '*'; continue }
-    if (out && !out.endsWith('*')) out += ' '
-    if (t.kind === 'syl') out += t.partial ? `${t.syl}*` : `${t.syl}${t.tone ?? '[1-5]'}`
-    else if (t.kind === 'any') out += t.tone ? `*${t.tone}` : '*'
-    else out += '*'
+    if (t.kind === 'syl') out += t.partial ? ` ${t.syl}*` : ` ${t.syl}${t.tone ?? '[1-5]'}`
+    else if (t.kind === 'any') out += t.tone ? ` *${t.tone}` : ' *'
+    else out += ' *'
   }
-  return out
+  return tokens.at(-1)?.kind === 'star' ? out : out + ' '
 }
 
 /** If tokens are only syllables (optionally a trailing star / partial syllable): the pinyin_plain lookup. */
@@ -117,9 +124,9 @@ export function candidateCondition(tokens: PosToken[]): { sql: string; binds: st
   }
   if (tokens.some((t) => t.kind === 'lit')) {
     const g = headwordGlob(tokens)
-    return { sql: `(e.simplified GLOB ? OR e.traditional GLOB ?)`, binds: [g, g] }
+    return { sql: `(e.simplified_key GLOB ? OR e.traditional_key GLOB ?)`, binds: [g, g] }
   }
-  return { sql: `e.pinyin_norm GLOB ?`, binds: [pinyinGlob(tokens)] }
+  return { sql: `(' ' || e.pinyin_norm || ' ') GLOB ?`, binds: [pinyinGlob(tokens)] }
 }
 
 // ── English ───────────────────────────────────────────────────────────────────

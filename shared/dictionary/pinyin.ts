@@ -159,19 +159,27 @@ function enumerate(norm: NormalizedRun, partialTail: boolean, cap: number): Syll
   // canFinish[i]: a valid parse exists from i to the end (prunes the DFS).
   const canFinish: boolean[] = new Array(n + 1).fill(false)
   canFinish[n] = true
+  // ok(i, j): letters i..j can be one syllable. Exact (tone conflicts included), so
+  // canFinish is exact and the DFS below never explores a dead end.
   const ok = (i: number, j: number): boolean => {
     for (let c = i + 1; c < j; c++) if (cuts.has(c)) return false // would swallow a forced cut
+    let tone = norm.digitTone.get(j) ?? 0
+    for (let c = i; c < j; c++) {
+      const m = norm.markTone[c]!
+      if (m && tone && m !== tone) return false // two different tones in one syllable
+      if (m) tone = m
+    }
     const s = letters.slice(i, j)
+    const partial = partialTail && j === n && SYLLABLE_PREFIXES.has(s)
     if (SYLLABLES.has(s)) {
-      if (EXPLICIT_ONLY.has(s)) {
-        // Must be marked off on both sides ("yi1dian3r5", "dian r"): an implicit
-        // erhua reading would turn English like "water" into wa·te·r.
-        const marked = cuts.has(j) && (i === 0 || cuts.has(i))
-        if (!marked) return false
-      }
+      // r / m / hm / hng must be marked off on both sides ("yi1dian3r5", "dian r"):
+      // an implicit erhua reading would turn English like "water" into wa·te·r.
+      // Unmarked at the end while typing, m is still a prefix ("wom" → women); r is
+      // not, or "water" would read as wa·te·r(an).
+      if (EXPLICIT_ONLY.has(s) && !(cuts.has(j) && (i === 0 || cuts.has(i)))) return partial && s !== 'r'
       return true
     }
-    return partialTail && j === n && SYLLABLE_PREFIXES.has(s)
+    return partial
   }
   for (let i = n - 1; i >= 0; i--) {
     for (let j = Math.min(n, i + MAX_SYLLABLE_LEN); j > i; j--) {
@@ -181,8 +189,9 @@ function enumerate(norm: NormalizedRun, partialTail: boolean, cap: number): Syll
   if (!canFinish[0]) return []
 
   const path: Array<[number, number]> = []
+  let visits = 0
   const dfs = (i: number): void => {
-    if (out.length >= cap * 4) return
+    if (out.length >= cap * 4 || ++visits > 5000) return
     if (i === n) {
       const sylls = toSyllables(norm, path, partialTail)
       if (sylls) out.push(sylls)
@@ -216,7 +225,8 @@ function toSyllables(norm: NormalizedRun, path: Array<[number, number]>, partial
       tone = m as Tone
     }
     const syl = norm.letters.slice(i, j)
-    const partial = partialTail && k === path.length - 1 && !SYLLABLES.has(syl)
+    const marked = norm.cuts.has(j) && (i === 0 || norm.cuts.has(i))
+    const partial = partialTail && k === path.length - 1 && (!SYLLABLES.has(syl) || (EXPLICIT_ONLY.has(syl) && !marked))
     const from = norm.offsets[i]!
     const to = j < norm.letters.length ? norm.offsets[j]! : norm.end
     res.push({ syl, tone, partial, from, to })
