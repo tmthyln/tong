@@ -18,6 +18,7 @@
 		"eval:extraction": "esbuild eval/extraction/cli.ts --bundle --platform=node --format=esm --packages=external --log-level=warning --outfile=eval/extraction/results/.cli.mjs && node eval/extraction/results/.cli.mjs",
 		"eval:topics": "esbuild eval/topics/cli.ts --bundle --platform=node --format=esm --packages=external --log-level=warning --outfile=eval/topics/results/.cli.mjs && node eval/topics/results/.cli.mjs",
 		"eval:translation": "esbuild eval/translation/cli.ts --bundle --platform=node --format=esm --packages=external --log-level=warning --outfile=eval/translation/results/.cli.mjs && node eval/translation/results/.cli.mjs",
+		"eval:wiki": "esbuild eval/wiki/cli.ts --bundle --platform=node --format=esm --packages=external --log-level=warning --outfile=eval/wiki/results/.cli.mjs && node eval/wiki/results/.cli.mjs",
 		"eval:resolution": "esbuild eval/resolution/cli.ts --bundle --platform=node --format=esm --packages=external --log-level=warning --outfile=eval/resolution/results/.cli.mjs && node eval/resolution/results/.cli.mjs"
 	},
 	"dependencies": {

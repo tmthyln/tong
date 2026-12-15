@@ -29,6 +29,8 @@ export interface GenerationRequest {
   previous?: string | null
   /** Headings of the sections to rewrite ('(lead)' for the lead); stale-sections mode. */
   rewriteSections?: string[]
+  /** Map-reduce: cited per-document notes shown instead of the passages (see mapreduce.ts). */
+  digest?: string
 }
 
 const LANGUAGE_RULE: Record<WikiLanguage, string> = {
@@ -77,7 +79,13 @@ export function userPrompt(req: GenerationRequest): string {
         .join('\n')}`,
     )
   }
-  parts.push(`SOURCE PASSAGES:\n${context.passages.map((p) => `[${p.id}] 《${p.documentTitle}》\n${p.text.trim()}`).join('\n\n')}`)
+  if (req.digest) {
+    parts.push(
+      `RESEARCH NOTES (taken from the source passages; the [E#] ids after each note are the passages that support it: cite those ids, and only for what the note says):\n${req.digest}`,
+    )
+  } else {
+    parts.push(`SOURCE PASSAGES:\n${context.passages.map((p) => `[${p.id}] 《${p.documentTitle}》\n${p.text.trim()}`).join('\n\n')}`)
+  }
   if (context.notes.length) {
     parts.push(
       `EDITOR NOTES (reader feedback on the previous revision):\n${context.notes

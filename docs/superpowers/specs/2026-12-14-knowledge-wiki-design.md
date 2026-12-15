@@ -183,9 +183,10 @@ neighbour. The check is lazy (run when the index or a page loads, cheap) and
 can also be triggered explicitly. *Regenerate stale sections* rewrites only the
 flagged sections, with the rest of the page as fixed context.
 
-Wikilink display text for an entity with a preferred translation is
-re-rendered from the current graph at view time, so a name change cascades to
-link text without any regeneration.
+A preferred-translation change is deliberately *not* patched into the prose
+(link display text is part of a sentence's grammar). It flags every
+section that links the entity, and *Rewrite stale sections* updates them.
+The infobox, built live from the graph, shows the new name at once.
 
 ### 3.7 Feedback and regeneration
 

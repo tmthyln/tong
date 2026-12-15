@@ -182,3 +182,20 @@ describe('normalizeCitations', () => {
     expect(normalizeCitations('father [[E9][E12]. smith [[E29][E30]. x [E4]]. [[唐三]]')).toBe('father [E9][E12]. smith [E29][E30]. x [E4]. [[唐三]]')
   })
 })
+
+describe('map-reduce context', () => {
+  it('takes one cited note call per document and feeds the notes, not passages, to the writer', async () => {
+    const f = buildWikiFixture()
+    const g = await loadScopeGraph(f.d1, f.scopeId)
+    const { assembleMapReduce } = await import('./mapreduce')
+    const seen: ChatRequest[] = []
+    const mr = await assembleMapReduce(f.d1, g, f.tangsan, fakeClient('- A disciple of 唐门 [E1]', seen))
+    expect(seen).toHaveLength(2) // two documents
+    expect(seen[0].messages[1].content).toContain('《第一章》')
+    expect(mr.context.passages.map((p) => p.chunkId)).toEqual([f.chunks.a0, f.chunks.a1, f.chunks.b0]) // every chunk mentioning 唐三 or evidencing his facts
+    expect(mr.digest).toContain('### 《第二章》')
+    const [, user] = buildMessages({ context: mr.context, digest: mr.digest })
+    expect(user.content).toContain('RESEARCH NOTES')
+    expect(user.content).not.toContain('SOURCE PASSAGES')
+  })
+})
