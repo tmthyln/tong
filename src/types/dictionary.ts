@@ -94,3 +94,20 @@ export interface SimilarResponse {
   indexed: boolean
   results: ScoredEntry[]
 }
+
+export type MeaningKind = 'any' | 'char' | 'word' | 'idiom'
+
+export interface MeaningResult extends DictEntry {
+  /** query: the word itself; ai: suggested by the AI and found in CC-CEDICT; related: vector neighbour. */
+  source: 'query' | 'ai' | 'related'
+  score?: number
+}
+
+export interface MeaningResponse {
+  query: string
+  mode: 'describe' | 'similar'
+  results: MeaningResult[]
+  degraded: boolean
+  indexed: boolean
+  error?: string
+}

@@ -8,6 +8,7 @@ import {
 } from '../lib/agent/explain'
 import { basicSearch, sequenceSearch } from '../lib/agent/dictionary-search'
 import { similarEntries } from '../lib/dictionary/vectors'
+import { meaningSearch, type MeaningKind } from '../lib/dictionary/meaning'
 
 const dictionaryRoutes = new Hono<{ Bindings: Env }>()
 
@@ -41,6 +42,26 @@ dictionaryRoutes.get('/search', async (c) => {
 // Returns { query, parts, errors, segmentations: [{ score, segments: [{ kind, text, from, to, entries }] }] }.
 dictionaryRoutes.get('/segment', async (c) => {
   return c.json(await sequenceSearch(c.env, c.req.query('q') ?? '', Number.parseInt(c.req.query('limit') ?? '', 10) || 10))
+})
+
+// GET /api/dictionary/meaning — search by meaning: words for a description, or near-synonyms
+// of a Chinese word (LLM proposals checked against CEDICT, then DICT_VECTORS neighbours).
+//
+// Query params:
+//   q      – description (English or Chinese) or a headword
+//   kind   – any | char | word | idiom (default any)
+//   names  – 1: include proper nouns
+//   limit  – default 30, max 60
+//
+// Returns { query, mode: describe|similar, results: [{ ...entry, source: query|ai|related, score? }],
+//           degraded, indexed, error? }.
+dictionaryRoutes.get('/meaning', async (c) => {
+  return c.json(await meaningSearch(c.env, {
+    q: c.req.query('q'),
+    kind: c.req.query('kind') as MeaningKind | undefined,
+    names: c.req.query('names') === '1',
+    limit: Number.parseInt(c.req.query('limit') ?? '', 10) || undefined,
+  }))
 })
 
 // POST /api/dictionary/explain

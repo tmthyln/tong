@@ -1,8 +1,9 @@
 <script setup lang="ts">
-// Dictionary: three ways to search CC-CEDICT.
+// Dictionary: four ways to search CC-CEDICT.
 //   Basic      single entries by Chinese, pinyin or English (with wildcards and filters)
 //   Advanced   ranked sequences of words covering a phrase or sentence
 //   Structure  single characters by parts, layout, strokes or radical
+//   Meaning    entries for a described meaning, or near-synonyms of a word (AI + meaning index)
 // The query lives in the URL (?mode=&q=…) so searches can be shared and revisited.
 import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import { useRoute, useRouter, type LocationQuery } from 'vue-router'
@@ -12,9 +13,17 @@ import SyntaxHelp from '../components/dictionary/SyntaxHelp.vue'
 import BasicResults from '../components/dictionary/BasicResults.vue'
 import SequenceResults from '../components/dictionary/SequenceResults.vue'
 import StructurePanel, { type StructureState } from '../components/dictionary/StructurePanel.vue'
-import type { BasicSearchResponse, SequenceResponse, DictionaryStats } from '../types/dictionary'
+import MeaningResults from '../components/dictionary/MeaningResults.vue'
+import type { BasicSearchResponse, SequenceResponse, DictionaryStats, MeaningResponse, MeaningKind } from '../types/dictionary'
 
-type Mode = 'basic' | 'advanced' | 'structure'
+type Mode = 'basic' | 'advanced' | 'structure' | 'meaning'
+const MODE_VALUES = ['basic', 'advanced', 'structure', 'meaning'] as const
+const MEANING_KINDS: Array<{ value: MeaningKind; label: string }> = [
+  { value: 'any', label: 'All' },
+  { value: 'char', label: 'Characters' },
+  { value: 'word', label: 'Words' },
+  { value: 'idiom', label: 'Idioms' },
+]
 
 const route = useRoute()
 const router = useRouter()
@@ -23,18 +32,23 @@ const MODES: Array<{ value: Mode; label: string; icon: string; blurb: string }> 
   { value: 'basic', label: 'Basic', icon: 'mdi-magnify', blurb: 'Look up a word by Chinese, pinyin or English.' },
   { value: 'advanced', label: 'Advanced', icon: 'mdi-text-search-variant', blurb: 'Split a phrase or sentence into dictionary words — Chinese, pinyin, English or a mix.' },
   { value: 'structure', label: 'Structure', icon: 'mdi-shape-outline', blurb: 'Find a single character by its parts, layout, strokes or radical.' },
+  { value: 'meaning', label: 'Meaning', icon: 'mdi-lightbulb-on-outline', blurb: 'Describe what you mean in English or Chinese — or enter a word to find similar ones.' },
 ]
 
-const PLACEHOLDER: Record<'basic' | 'advanced', string> = {
+const PLACEHOLDER: Record<'basic' | 'advanced' | 'meaning', string> = {
   basic: '水 · shui3 · water · 水* · ?3?4',
   advanced: '我去图书馆 · woaini · 喝[water]',
+  meaning: 'afraid of his wife · cheerful · 高兴',
 }
 
 // ── State (initialised from the URL) ─────────────────────────────────────────
 const q0 = route.query
 const str = (v: LocationQuery[string] | undefined) => (Array.isArray(v) ? v[0] : v) ?? ''
-const mode = ref<Mode>((['basic', 'advanced', 'structure'] as const).find((m) => m === str(q0.mode)) ?? 'basic')
+const mode = ref<Mode>(MODE_VALUES.find((m) => m === str(q0.mode)) ?? 'basic')
 const query = ref(str(q0.q))
+const parseKind = (v: string): MeaningKind => MEANING_KINDS.find((k) => k.value === v)?.value ?? 'any'
+const meaningKind = ref<MeaningKind>(parseKind(str(q0.k)))
+const meaningNames = ref(str(q0.n) === '1')
 const structure = ref<StructureState>({
   components: str(q0.c),
   pattern: str(q0.p),
@@ -46,7 +60,10 @@ const structure = ref<StructureState>({
 })
 const showHelp = ref(false)
 
-const textMode = computed<'basic' | 'advanced' | null>(() => (mode.value === 'structure' ? null : mode.value))
+/** Modes whose query is parsed by the shared query language. */
+const textMode = computed<'basic' | 'advanced' | null>(() => (mode.value === 'basic' || mode.value === 'advanced' ? mode.value : null))
+/** Modes with a search box. */
+const searchMode = computed<'basic' | 'advanced' | 'meaning' | null>(() => (mode.value === 'structure' ? null : mode.value))
 const parsed = computed(() => parseQuery(query.value, textMode.value ?? 'basic'))
 
 // Keep the URL in step: typing replaces the history entry; deliberate jumps
@@ -70,10 +87,14 @@ function urlQuery(): Record<string, string> {
     if (!s.variants) next.v = '0'
     if (s.all) next.all = '1'
   }
+  if (mode.value === 'meaning') {
+    if (meaningKind.value !== 'any') next.k = meaningKind.value
+    if (meaningNames.value) next.n = '1'
+  }
   return next
 }
 
-watch([mode, query, structure], () => {
+watch([mode, query, structure, meaningKind, meaningNames], () => {
   const next = urlQuery()
   if (JSON.stringify(next) === JSON.stringify(route.query)) return
   if (pushNext) router.push({ query: next })
@@ -84,8 +105,10 @@ watch([mode, query, structure], () => {
 // Back / forward: restore the state the URL describes.
 watch(() => route.query, (q) => {
   if (JSON.stringify(q) === JSON.stringify(urlQuery())) return
-  mode.value = (['basic', 'advanced', 'structure'] as const).find((m) => m === str(q.mode)) ?? 'basic'
+  mode.value = MODE_VALUES.find((m) => m === str(q.mode)) ?? 'basic'
   query.value = str(q.q)
+  meaningKind.value = parseKind(str(q.k))
+  meaningNames.value = str(q.n) === '1'
   structure.value = {
     components: str(q.c), pattern: str(q.p), mode: str(q.m) === 'contains' ? 'contains' : 'exact',
     strokes: str(q.s), radical: Number(str(q.r)) || null, variants: str(q.v) !== '0', all: str(q.all) === '1',
@@ -95,6 +118,7 @@ watch(() => route.query, (q) => {
 // ── Text search (basic / advanced) ────────────────────────────────────────────
 const basic = ref<BasicSearchResponse | null>(null)
 const advanced = ref<SequenceResponse | null>(null)
+const meaning = ref<MeaningResponse | null>(null)
 const loading = ref(false)
 const loadingMore = ref(false)
 const error = ref<string | null>(null)
@@ -108,13 +132,14 @@ function schedule(delay = 250) {
 }
 
 async function runText() {
-  const m = textMode.value
+  const m = searchMode.value
   const q = query.value.trim()
   if (!m) return
-  if (!q || parsed.value.errors.length) {
+  if (!q || (m !== 'meaning' && parsed.value.errors.length)) {
     seq++
     basic.value = null
     advanced.value = null
+    meaning.value = null
     error.value = null
     loading.value = false
     return
@@ -128,6 +153,14 @@ async function runText() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json() as BasicSearchResponse
       if (my === seq) basic.value = data
+    } else if (m === 'meaning') {
+      const params = new URLSearchParams({ q })
+      if (meaningKind.value !== 'any') params.set('kind', meaningKind.value)
+      if (meaningNames.value) params.set('names', '1')
+      const res = await fetch(`/api/dictionary/meaning?${params}`)
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = await res.json() as MeaningResponse
+      if (my === seq) meaning.value = data
     } else {
       const res = await fetch(`/api/dictionary/segment?limit=12&q=${encodeURIComponent(q)}`)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -141,10 +174,13 @@ async function runText() {
   }
 }
 
-watch(query, () => { basicLimit.value = 50; schedule() })
+// Meaning search calls an AI model: wait for a real pause in typing.
+watch(query, () => { basicLimit.value = 50; schedule(mode.value === 'meaning' ? 700 : 250) })
+watch([meaningKind, meaningNames], () => { if (mode.value === 'meaning') schedule(0) })
 watch(mode, (m) => {
   basic.value = null
   advanced.value = null
+  meaning.value = null
   error.value = null
   if (m !== 'structure') schedule(0)
 })
@@ -169,18 +205,20 @@ function setMode(m: Mode) {
   if (m !== mode.value) navigate(() => { mode.value = m })
 }
 
+
 // Focus the search box when switching to a text mode.
 const field = ref<{ focus: () => void } | null>(null)
 watch(mode, (m) => { if (m !== 'structure') nextTick(() => field.value?.focus()) })
 
 const basicEmpty = computed(() => !!basic.value && basic.value.groups.every((g) => !g.results.length))
 const advancedEmpty = computed(() => !!advanced.value && !advanced.value.segmentations.length)
+const meaningEmpty = computed(() => !!meaning.value && !meaning.value.results.length)
 const multiPosition = computed(() => (parsed.value.patterns[0]?.filter((t) => t.kind !== 'star').length ?? 0) > 1)
 
 // ── Data status ───────────────────────────────────────────────────────────────
 const stats = ref<DictionaryStats | null>(null)
 onMounted(async () => {
-  if (textMode.value && query.value.trim()) schedule(0)
+  if (searchMode.value && query.value.trim()) schedule(0)
   try {
     const res = await fetch('/api/dictionary/stats')
     if (res.ok) stats.value = await res.json() as DictionaryStats
@@ -206,14 +244,14 @@ onMounted(async () => {
       </v-tabs>
       <div class="text-body-2 text-medium-emphasis mb-3 pl-1">{{ MODES.find((m) => m.value === mode)?.blurb }}</div>
 
-      <!-- ── Basic / Advanced ─────────────────────────────────────────────── -->
-      <template v-if="textMode">
+      <!-- ── Basic / Advanced / Meaning ───────────────────────────────────── -->
+      <template v-if="searchMode">
         <v-text-field
           ref="field"
           v-model="query"
           variant="outlined"
           density="comfortable"
-          :placeholder="PLACEHOLDER[textMode]"
+          :placeholder="PLACEHOLDER[searchMode]"
           prepend-inner-icon="mdi-magnify"
           clearable
           autofocus
@@ -232,16 +270,41 @@ onMounted(async () => {
               variant="text"
               size="small"
               density="compact"
-              aria-label="Search syntax"
+              :aria-label="searchMode === 'meaning' ? 'Examples' : 'Search syntax'"
               @click="showHelp = !showHelp"
             />
           </template>
         </v-text-field>
 
-        <QueryUnderstanding v-if="query.trim()" :parsed="parsed" class="mb-3" />
+        <QueryUnderstanding v-if="textMode && query.trim()" :parsed="parsed" class="mb-3" />
+
+        <div v-if="searchMode === 'meaning'" class="d-flex flex-wrap align-center ga-2 mb-3">
+          <v-chip
+            v-for="k in MEANING_KINDS"
+            :key="k.value"
+            size="small"
+            label
+            :variant="meaningKind === k.value ? 'flat' : 'outlined'"
+            :color="meaningKind === k.value ? 'primary' : undefined"
+            @click="meaningKind = k.value"
+          >
+            {{ k.label }}
+          </v-chip>
+          <v-chip
+            v-if="meaningKind === 'any'"
+            size="small"
+            label
+            :variant="meaningNames ? 'flat' : 'outlined'"
+            :color="meaningNames ? 'primary' : undefined"
+            :prepend-icon="meaningNames ? 'mdi-check' : undefined"
+            @click="meaningNames = !meaningNames"
+          >
+            Include names
+          </v-chip>
+        </div>
 
         <v-expand-transition>
-          <SyntaxHelp v-if="showHelp || !query.trim()" :mode="textMode" @try="tryExample" />
+          <SyntaxHelp v-if="showHelp || !query.trim()" :mode="searchMode" @try="tryExample" />
         </v-expand-transition>
 
         <v-alert v-if="error" type="error" variant="tonal" class="mb-4" :text="error" />
@@ -267,6 +330,17 @@ onMounted(async () => {
             <div class="text-body-1">No dictionary words found in this text.</div>
           </div>
           <SequenceResults v-else :segmentations="advanced.segmentations" :query="advanced.query" @lookup="lookup" />
+        </template>
+
+        <!-- Meaning -->
+        <template v-else-if="searchMode === 'meaning' && meaning">
+          <v-alert v-if="meaning.error" type="warning" variant="tonal" class="mb-4" :text="meaning.error" />
+          <div v-else-if="meaningEmpty" class="text-center py-8 text-medium-emphasis">
+            <v-icon icon="mdi-magnify-remove-outline" size="44" class="mb-2 text-disabled" />
+            <div class="text-body-1 mb-2">No entries found for this meaning.</div>
+            <div class="text-body-2">Try describing it differently<template v-if="meaningKind !== 'any'">, or show <a class="link" @click="meaningKind = 'any'">all kinds</a></template>.</div>
+          </div>
+          <MeaningResults v-else :response="meaning" :query="query.trim()" @lookup="lookup" />
         </template>
       </template>
 

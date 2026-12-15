@@ -41,6 +41,11 @@ function accountId(): string {
   return id
 }
 
+/** Account id + token provider, for Cloudflare REST APIs other than Workers AI (e.g. Vectorize). */
+export function cloudflareAuth(): { accountId: string; token: () => string } {
+  return { accountId: accountId(), token: () => process.env.CLOUDFLARE_API_TOKEN ?? wranglerToken() }
+}
+
 let cached: { client: LlmClient; rawRun: (m: string, a: Record<string, unknown>) => Promise<unknown> } | null = null
 export function clients() {
   if (cached) return cached
