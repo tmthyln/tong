@@ -244,11 +244,11 @@ const LAYOUTS = Object.keys(IDS_OPERATOR_ARITY)
                 :disabled="!template"
                 @update:model-value="state = { ...state, mode: $event }"
               >
-                <v-btn value="exact" size="small">
+                <v-btn value="exact" size="small" class="px-2">
                   Whole character
                   <v-tooltip activator="parent" location="top">The character itself has this layout (⿰氵? → 河, 江)</v-tooltip>
                 </v-btn>
-                <v-btn value="contains" size="small">
+                <v-btn value="contains" size="small" class="px-2">
                   Anywhere
                   <v-tooltip activator="parent" location="top">The layout may be one part of a bigger character (⿰氵? → also 藻, which is 艹 over 澡)</v-tooltip>
                 </v-btn>
@@ -309,7 +309,8 @@ const LAYOUTS = Object.keys(IDS_OPERATOR_ARITY)
     <RadicalPicker v-model="radicalOpen" :selected="state.radical" @pick="state = { ...state, radical: $event }" />
 
     <!-- Results -->
-    <div v-if="!hasQuery" class="text-center py-8 text-medium-emphasis">
+    <v-alert v-if="patternError" type="warning" variant="tonal" density="compact" class="mb-2" :text="`Layout pattern: ${patternError}`" />
+    <div v-else-if="!hasQuery" class="text-center py-8 text-medium-emphasis">
       <v-icon icon="mdi-shape-outline" size="44" class="mb-2 text-disabled" />
       <div class="text-body-1 mb-1">Find a character you can see but can't type.</div>
       <div class="text-body-2">Enter parts it contains, pick a layout, or narrow by strokes and radical.</div>
@@ -426,6 +427,7 @@ const LAYOUTS = Object.keys(IDS_OPERATOR_ARITY)
 .min-w-0 { min-width: 0; }
 @media (max-width: 600px) {
   .field-row { flex-direction: column; gap: 4px; }
+  .field-row > div:not(.field-label) { width: 100%; }
   .field-label { width: auto; padding-top: 0; }
 }
 </style>

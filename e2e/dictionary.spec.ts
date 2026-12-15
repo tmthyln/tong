@@ -53,9 +53,25 @@ test.describe('dictionary search', () => {
 
     await page.goto('/dictionary?mode=structure')
     await page.getByRole('button', { name: 'Choose…' }).click()
-    await page.getByPlaceholder('水, 氵 or 85').fill('氵')
-    await page.getByPlaceholder('水, 氵 or 85').press('Enter')
+    await page.getByPlaceholder('水, 氵, water or 85').fill('氵')
+    await page.getByPlaceholder('水, 氵, water or 85').press('Enter')
     await expect(page).toHaveURL(/r=85/)
     await expect(page.locator('.char-cell').first()).toBeVisible()
+  })
+
+  test('Back returns from a followed cross-reference and a tab switch', async ({ page }) => {
+    await page.goto('/dictionary?mode=advanced&q=' + encodeURIComponent('图书馆'))
+    await page.locator('.v-card.best .tile.word').first().click()
+    await page.getByRole('button', { name: /Words with/ }).click()
+    await expect(page).toHaveURL(/mode=basic/)
+    await page.goBack()
+    await expect(page).toHaveURL(/mode=advanced/)
+    await expect(page.locator('.v-card.best .tile.word .tile-head').first()).toHaveText('图书馆')
+
+    await page.getByRole('tab', { name: /Structure/ }).click()
+    await expect(page).toHaveURL(/mode=structure/)
+    await page.goBack()
+    await expect(page).toHaveURL(/mode=advanced/)
+    await expect(page.getByPlaceholder(/woaini/)).toHaveValue('图书馆')
   })
 })

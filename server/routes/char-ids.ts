@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { structureSearch, charDetail } from '../lib/dictionary/structure'
+import { structureSearch, charDetail, radicalGlosses } from '../lib/dictionary/structure'
 
 const charIdsRoutes = new Hono<{ Bindings: Env }>()
 
@@ -25,7 +25,7 @@ charIdsRoutes.post('/search', async (c) => {
     mode: b.mode as 'exact' | 'contains' | undefined,
     components: Array.isArray(b.components) ? b.components.filter((x): x is string => typeof x === 'string') : [],
     strokes: typeof b.strokes === 'object' && b.strokes ? b.strokes as { min?: number; max?: number } : undefined,
-    radicals: Array.isArray(b.radicals) ? b.radicals.filter((x): x is number => typeof x === 'number') : [],
+    radicals: Array.isArray(b.radicals) ? b.radicals.map(Number) : [],
     variants: typeof b.variants === 'boolean' ? b.variants : undefined,
     dictionaryOnly: typeof b.dictionaryOnly === 'boolean' ? b.dictionaryOnly : undefined,
     limit: typeof b.limit === 'number' ? b.limit : undefined,
@@ -33,6 +33,9 @@ charIdsRoutes.post('/search', async (c) => {
   if (result.error) return c.json({ error: result.error }, 400)
   return c.json(result)
 })
+
+// GET /api/dictionary/components/radicals — English gloss per Kangxi radical number (for the picker).
+charIdsRoutes.get('/radicals', async (c) => c.json(await radicalGlosses(c.env)))
 
 // POST /api/dictionary/components/refresh
 // Starts a char IDS refresh workflow. Returns immediately with the job ID.

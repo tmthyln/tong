@@ -99,6 +99,13 @@ function scan(src: string, base: number, mode: QueryMode): Piece[] {
       let e = k + 1
       while (e < chars.length && chars[e] !== close) e++
       const text = chars.slice(k + 1, e).join('').trim()
+      if (HAN_RE.test(text)) {
+        // Quoted Chinese (他说“你好”) is dialogue, not an English phrase: the quote
+        // marks are punctuation and the inside is read as usual.
+        pieces.push({ type: 'sep', text: c, from: offs[k]!, to: offs[k + 1]! })
+        k++
+        continue
+      }
       if (text) pieces.push({ type: 'quote', text, from: offs[k]!, to: offs[Math.min(e + 1, chars.length)]! })
       k = e + 1
       continue
@@ -191,7 +198,7 @@ export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
     return lead + ' '.repeat(width)
   })
 
-  if (force === 'english') {
+  if (force === 'english' && mode === 'basic') {
     const text = [body.trim(), ...defs.map((d) => d.text)].filter(Boolean).join(' ').replace(/^\[|\]$/g, '').replace(/^"|"$/g, '')
     result.english = text || null
     result.parts.push({ kind: 'english', text: raw.slice(base).trim(), from: base, to: raw.length })
@@ -214,6 +221,9 @@ export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
     if (alts.length) readings.set(r, alts)
   }
   const allRunsPinyin = runs.length > 0 && runs.every((r) => readings.has(r))
+  // Advanced, no Chinese, some word that is not pinyin: an English sentence, so
+  // words that happen to be pinyin ("tea" → te·a) are English too.
+  const englishOnly = force === 'english' || (mode === 'advanced' && !result.hasHanzi && runs.some((r) => !readings.has(r) && /^[a-z]+$/i.test(r.text)))
   const hasToneInfo = runs.some((r) => /[0-5āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü]/i.test(r.text))
   const quotes = pieces.filter((p) => p.type === 'quote')
 
@@ -226,9 +236,17 @@ export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
     if (!quotes.length && allRunsPinyin) {
       result.patterns = product(runs.map((r) => readings.get(r)!.map((alt) => alt.map(sylToken))), MAX_PATTERNS)
       result.hasPinyin = true
+      if (result.patterns.some((t) => countPositions(t) > MAX_POSITIONS)) {
+        result.errors.push(`Query too long (max ${MAX_POSITIONS} syllables)`)
+        result.patterns = []
+      }
       for (const r of runs) result.parts.push({ kind: 'pinyin', text: r.text, from: r.from, to: r.to, detail: readings.get(r)!.map(formatSyllables).join(' | ') })
     }
-    if (result.english !== null && !result.patterns.length) {
+    // Headwords written in Latin letters / digits (PK, 110, 3C, ACG): also as literal characters.
+    if (!quotes.length && runs.length === 1 && /^[A-Za-z0-9]{1,12}$/.test(runs[0]!.text) && !allRunsPinyin && (/[A-Z0-9]/.test(runs[0]!.text) || runs[0]!.text.length <= 4)) {
+      result.patterns.push(literalTokens(runs[0]!))
+    }
+    if (result.english !== null && !result.hasPinyin) {
       result.parts.push({ kind: 'english', text: words, from: pieces[0]?.from ?? base, to: pieces.at(-1)?.to ?? raw.length })
     } else if (result.english !== null) {
       result.parts.push({ kind: 'english', text: result.english, from: base, to: raw.length, detail: 'also searched as English' })
@@ -276,7 +294,7 @@ export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
         break
       case 'run': {
         const alts = readings.get(p)
-        if (alts) {
+        if (alts && !englishOnly) {
           const readingsHere = alts.map((alt) => alt.map(sylToken))
           // Capitals next to Chinese are more likely headword letters ("AA制", "B超") than pinyin.
           if (result.hasHanzi && /[A-Z]/.test(p.text)) readingsHere.unshift(literalTokens(p))
@@ -286,7 +304,7 @@ export function parseQuery(rawInput: string, mode: QueryMode): ParsedQuery {
         } else if (mode === 'advanced' && !result.hasHanzi && /^[a-z]+$/i.test(p.text)) {
           // Bare English word in an advanced query: one entry meaning it ("to" etc. glue onto the next word).
           const word = p.text.toLowerCase()
-          if (ENGLISH_GLUE.has(word) && pieces[i + 1]?.type === 'run' && !readings.has(pieces[i + 1]!)) {
+          if (ENGLISH_GLUE.has(word) && pieces[i + 1]?.type === 'run' && (englishOnly || !readings.has(pieces[i + 1]!))) {
             glossBuffer.push(p.text)
             glueFrom ??= p.from
             break

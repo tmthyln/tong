@@ -37,7 +37,7 @@ function splitRefs(def: string): Array<{ text: string; ref?: string }> {
       :simplified="entry.simplified"
       :query-text="queryText"
     >
-      <div class="headword" @click="swap">
+      <div class="headword" :tabindex="secondary ? 0 : -1" role="button" @click="swap" @keydown.enter.prevent="swap">
         <span class="hw-primary" lang="zh">{{ primary }}</span>
         <span v-if="secondary" class="hw-secondary text-medium-emphasis" lang="zh">{{ secondary }}</span>
         <v-tooltip v-if="secondary" activator="parent" location="top">Click to switch simplified / traditional</v-tooltip>
@@ -55,7 +55,7 @@ function splitRefs(def: string): Array<{ text: string; ref?: string }> {
         <span v-for="(def, i) in entry.definitions" :key="i" class="sense">
           <span v-if="entry.definitions.length > 1" class="sense-n">{{ i + 1 }}</span>
           <template v-for="(part, k) in splitRefs(def)" :key="k">
-            <a v-if="part.ref" class="ref" lang="zh" @click.stop="emit('lookup', part.ref)">{{ part.text }}</a>
+            <a v-if="part.ref" class="ref" lang="zh" href="#" @click.prevent.stop="emit('lookup', part.ref)">{{ part.text }}</a>
             <template v-else>{{ part.text }}</template>
           </template>
         </span>
@@ -67,6 +67,7 @@ function splitRefs(def: string): Array<{ text: string; ref?: string }> {
 <style scoped>
 .entry-card {
   display: flex;
+  flex-wrap: wrap;
   gap: 16px;
   padding: 12px 14px;
   border-radius: 10px;
@@ -84,8 +85,8 @@ function splitRefs(def: string): Array<{ text: string; ref?: string }> {
 .hw-primary { font-size: 2rem; line-height: 1.1; font-weight: 300; white-space: nowrap; }
 .dense .hw-primary { font-size: 1.5rem; }
 .hw-secondary { font-size: 0.8rem; margin-top: 2px; white-space: nowrap; }
-.body { min-width: 0; flex: 1; }
-.pron { letter-spacing: 0.02em; }
+.body { min-width: min(240px, 100%); flex: 1; }
+.pron { letter-spacing: 0.02em; overflow-wrap: anywhere; }
 .senses { line-height: 1.55; }
 .sense { margin-right: 0.9em; }
 .sense-n {

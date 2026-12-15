@@ -4,7 +4,7 @@
 //   Advanced   ranked sequences of words covering a phrase or sentence
 //   Structure  single characters by parts, layout, strokes or radical
 // The query lives in the URL (?mode=&q=…) so searches can be shared and revisited.
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import { useRoute, useRouter, type LocationQuery } from 'vue-router'
 import { parseQuery } from '../../shared/dictionary/query'
 import QueryUnderstanding from '../components/dictionary/QueryUnderstanding.vue'
@@ -27,7 +27,7 @@ const MODES: Array<{ value: Mode; label: string; icon: string; blurb: string }> 
 
 const PLACEHOLDER: Record<'basic' | 'advanced', string> = {
   basic: '水 · shui3 · water · 水* · ?3?4',
-  advanced: '我们今天去图书馆 · woaini · 喝[water]',
+  advanced: '我去图书馆 · woaini · 喝[water]',
 }
 
 // ── State (initialised from the URL) ─────────────────────────────────────────
@@ -49,10 +49,17 @@ const showHelp = ref(false)
 const textMode = computed<'basic' | 'advanced' | null>(() => (mode.value === 'structure' ? null : mode.value))
 const parsed = computed(() => parseQuery(query.value, textMode.value ?? 'basic'))
 
-// Keep the URL in step (replace: typing should not flood history).
-watch([mode, query, structure], () => {
+// Keep the URL in step: typing replaces the history entry; deliberate jumps
+// (a tab, a cross-reference, "Words with …", an example) push one, so Back returns.
+let pushNext = false
+function navigate(fn: () => void) {
+  pushNext = true
+  fn()
+}
+
+function urlQuery(): Record<string, string> {
   const next: Record<string, string> = { mode: mode.value }
-  if (mode.value !== 'structure' && query.value.trim()) next.q = query.value
+  if (query.value.trim()) next.q = query.value
   if (mode.value === 'structure') {
     const s = structure.value
     if (s.components) next.c = s.components
@@ -63,8 +70,27 @@ watch([mode, query, structure], () => {
     if (!s.variants) next.v = '0'
     if (s.all) next.all = '1'
   }
-  router.replace({ query: next })
+  return next
+}
+
+watch([mode, query, structure], () => {
+  const next = urlQuery()
+  if (JSON.stringify(next) === JSON.stringify(route.query)) return
+  if (pushNext) router.push({ query: next })
+  else router.replace({ query: next })
+  pushNext = false
 }, { deep: true })
+
+// Back / forward: restore the state the URL describes.
+watch(() => route.query, (q) => {
+  if (JSON.stringify(q) === JSON.stringify(urlQuery())) return
+  mode.value = (['basic', 'advanced', 'structure'] as const).find((m) => m === str(q.mode)) ?? 'basic'
+  query.value = str(q.q)
+  structure.value = {
+    components: str(q.c), pattern: str(q.p), mode: str(q.m) === 'contains' ? 'contains' : 'exact',
+    strokes: str(q.s), radical: Number(str(q.r)) || null, variants: str(q.v) !== '0', all: str(q.all) === '1',
+  }
+})
 
 // ── Text search (basic / advanced) ────────────────────────────────────────────
 const basic = ref<BasicSearchResponse | null>(null)
@@ -130,15 +156,22 @@ function showMore() {
 }
 
 function lookup(text: string) {
-  mode.value = 'basic'
-  query.value = text
+  navigate(() => { mode.value = 'basic'; query.value = text })
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 function tryExample(q: string) {
-  query.value = q
+  navigate(() => { query.value = q })
   showHelp.value = false
 }
+
+function setMode(m: Mode) {
+  if (m !== mode.value) navigate(() => { mode.value = m })
+}
+
+// Focus the search box when switching to a text mode.
+const field = ref<{ focus: () => void } | null>(null)
+watch(mode, (m) => { if (m !== 'structure') nextTick(() => field.value?.focus()) })
 
 const basicEmpty = computed(() => !!basic.value && basic.value.groups.every((g) => !g.results.length))
 const advancedEmpty = computed(() => !!advanced.value && !advanced.value.segmentations.length)
@@ -168,7 +201,7 @@ onMounted(async () => {
         <router-link to="/settings">Settings → Character Structure</router-link>.
       </v-alert>
 
-      <v-tabs v-model="mode" density="compact" color="primary" class="mb-1">
+      <v-tabs :model-value="mode" density="compact" color="primary" class="mb-1" show-arrows @update:model-value="setMode($event as Mode)">
         <v-tab v-for="m in MODES" :key="m.value" :value="m.value" :prepend-icon="m.icon">{{ m.label }}</v-tab>
       </v-tabs>
       <div class="text-body-2 text-medium-emphasis mb-3 pl-1">{{ MODES.find((m) => m.value === mode)?.blurb }}</div>
@@ -176,6 +209,7 @@ onMounted(async () => {
       <!-- ── Basic / Advanced ─────────────────────────────────────────────── -->
       <template v-if="textMode">
         <v-text-field
+          ref="field"
           v-model="query"
           variant="outlined"
           density="comfortable"
@@ -219,7 +253,7 @@ onMounted(async () => {
             <div class="text-body-1 mb-2">No single entry matches.</div>
             <div v-if="multiPosition" class="text-body-2">
               It may be several words —
-              <v-btn variant="tonal" size="small" color="primary" class="ml-1" @click="mode = 'advanced'">split it with Advanced</v-btn>
+              <v-btn variant="tonal" size="small" color="primary" class="ml-1" @click="setMode('advanced')">split it with Advanced</v-btn>
             </div>
             <div v-else class="text-body-2">Check the spelling, or open the <a class="link" @click="showHelp = true">syntax guide</a>.</div>
           </div>
@@ -241,6 +275,13 @@ onMounted(async () => {
     </div>
   </div>
 </template>
+
+<style>
+/* A real CJK face where available (the browser fallback can mix weights). */
+.dict-page :lang(zh) {
+  font-family: 'Noto Sans SC', 'Noto Sans CJK SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif;
+}
+</style>
 
 <style scoped>
 .dict-page { width: 100%; max-width: 820px; }

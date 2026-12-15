@@ -114,26 +114,108 @@ export function plainLookup(tokens: PosToken[]): { plain: string; prefix: boolea
   return plain ? { plain, prefix } : null
 }
 
-/** SQL condition + binds for entries that may match `tokens` as a whole. */
+/** D1 caps LIKE / GLOB patterns at 50 bytes (SQLITE_LIMIT_LIKE_PATTERN_LENGTH); longer ones fail the query. */
+export const GLOB_MAX_BYTES = 50
+
+const utf8 = new TextEncoder()
+const fitsGlob = (pattern: string) => utf8.encode(pattern).length <= GLOB_MAX_BYTES
+
+/** Runs of consecutive literal characters, longest first. */
+function literalRuns(tokens: PosToken[]): string[] {
+  const runs: string[] = []
+  let cur = ''
+  for (const t of tokens) {
+    if (t.kind === 'lit') cur += t.char
+    else if (cur) { runs.push(cur); cur = '' }
+  }
+  if (cur) runs.push(cur)
+  return runs.sort((x, y) => y.length - x.length)
+}
+
+/**
+ * SQL condition + binds for entries that may match `tokens` as a whole: a superset,
+ * as precise as the indexes allow (equality / range where possible, GLOB within D1's
+ * pattern limit, instr() beyond it). Headword and pinyin constraints are ANDed so
+ * the frequency-ordered LIMIT is not spent on rows the matcher would reject.
+ */
 export function candidateCondition(tokens: PosToken[]): { sql: string; binds: string[] } {
-  const plain = plainLookup(tokens)
-  if (plain) {
-    return plain.prefix
-      ? { sql: `e.pinyin_plain >= ? AND e.pinyin_plain < ?`, binds: [plain.plain, plain.plain + '￿'] }
-      : { sql: `e.pinyin_plain = ?`, binds: [plain.plain] }
+  const parts: string[] = []
+  const binds: string[] = []
+  const lits = tokens.filter((t) => t.kind === 'lit') as Array<{ char: string }>
+
+  if (lits.length) {
+    const core = tokens.filter((t) => t.kind !== 'star')
+    const lead = tokens[0]?.kind === 'star'
+    const trail = tokens.at(-1)?.kind === 'star' && tokens.length > 1
+    const simpleShape = core.every((t) => t.kind === 'lit') && tokens.length - core.length === Number(lead) + Number(trail)
+    const text = lits.map((l) => l.char).join('')
+    if (simpleShape && !/[a-z]/i.test(text)) {
+      if (!lead && !trail) { parts.push(`(e.simplified_key = ? OR e.traditional_key = ?)`); binds.push(text, text) }
+      else if (!lead) {
+        parts.push(`((e.simplified_key >= ? AND e.simplified_key < ?) OR (e.traditional_key >= ? AND e.traditional_key < ?))`)
+        binds.push(text, text + '\uffff', text, text + '\uffff')
+      } else { parts.push(`(instr(e.simplified_key, ?) > 0 OR instr(e.traditional_key, ?) > 0)`); binds.push(text, text) }
+    } else {
+      const g = headwordGlob(tokens)
+      if (fitsGlob(g)) { parts.push(`(e.simplified_key GLOB ? OR e.traditional_key GLOB ?)`); binds.push(g, g) }
+      else {
+        const run = literalRuns(tokens)[0]!
+        parts.push(`(instr(lower(e.simplified_key), ?) > 0 OR instr(lower(e.traditional_key), ?) > 0)`)
+        binds.push(run.toLowerCase(), run.toLowerCase())
+        if (!tokens.some((t) => t.kind === 'star')) parts.push(`length(e.simplified_key) = ${core.length}`)
+      }
+    }
   }
-  if (tokens.some((t) => t.kind === 'lit')) {
-    const g = headwordGlob(tokens)
-    return { sql: `(e.simplified_key GLOB ? OR e.traditional_key GLOB ?)`, binds: [g, g] }
+
+  const pinyinTokens = tokens.filter((t) => t.kind === 'syl' || (t.kind === 'any' && t.tone !== null))
+  if (pinyinTokens.length) {
+    const plain = plainLookup(tokens)
+    if (plain) {
+      if (plain.prefix) { parts.push(`e.pinyin_plain >= ? AND e.pinyin_plain < ?`); binds.push(plain.plain, plain.plain + '\uffff') }
+      else { parts.push(`e.pinyin_plain = ?`); binds.push(plain.plain) }
+    }
+    const g = pinyinGlob(tokens)
+    if (fitsGlob(g)) { parts.push(`(' ' || e.pinyin_norm || ' ') GLOB ?`); binds.push(g) }
+    else {
+      // Too long for GLOB: require the most specific syllables as substrings.
+      const subs = pinyinTokens
+        .map((t) => (t.kind === 'syl' ? ` ${t.syl}${t.partial ? '' : t.tone ?? ''}` : null))
+        .filter((x): x is string => !!x)
+        .sort((x, y) => y.length - x.length)
+        .slice(0, 3)
+      for (const sub of new Set(subs)) { parts.push(`instr(' ' || e.pinyin_norm, ?) > 0`); binds.push(sub) }
+    }
   }
-  return { sql: `(' ' || e.pinyin_norm || ' ') GLOB ?`, binds: [pinyinGlob(tokens)] }
+
+  if (!parts.length) { parts.push(`(' ' || e.pinyin_norm || ' ') GLOB ?`); binds.push(fitsGlob(pinyinGlob(tokens)) ? pinyinGlob(tokens) : '*') }
+  return { sql: parts.join(' AND '), binds }
+}
+
+/**
+ * Simplified forms of traditional characters (學 → 学, 習 → 习), from single-character
+ * entries, so a query mixing scripts within a word (学習) can be looked up by its
+ * all-simplified key. The commonest mapping wins.
+ */
+export async function simplifications(env: Env, chars: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  const han = [...new Set(chars)].filter((c) => /\p{Script=Han}/u.test(c))
+  if (!han.length) return out
+  const { results } = await env.DB
+    .prepare(`SELECT e.traditional AS t, e.simplified AS s, coalesce(f.freq, 0) AS freq
+              FROM dictionary_entry e LEFT JOIN dictionary_word_freq f ON f.word = e.simplified
+              WHERE e.traditional IN (SELECT value FROM json_each(?)) AND e.simplified <> e.traditional
+              ORDER BY freq DESC`)
+    .bind(JSON.stringify(han))
+    .all<{ t: string; s: string }>()
+  for (const r of results) if (!out.has(r.t)) out.set(r.t, r.s)
+  return out
 }
 
 // ── English ───────────────────────────────────────────────────────────────────
 
 /** FTS5 expression for words in definitions: a phrase, with an optional prefix on the last word. */
 export function ftsDefinitionQuery(text: string, prefixLast = false): string | null {
-  const words = text.toLowerCase().match(/[\p{L}\p{N}']+/gu)?.map((w) => w.replace(/'/g, ' ').trim()).filter(Boolean)
+  const words = text.toLowerCase().replace(/[-‐–]/g, ' ').match(/[\p{L}\p{N}']+/gu)?.map((w) => w.replace(/'/g, ' ').trim()).filter(Boolean)
   if (!words?.length) return null
   const phrase = `"${words.join(' ')}"`
   return `{definitions_text} : ${phrase}${prefixLast ? ' *' : ''}`
@@ -142,6 +224,7 @@ export function ftsDefinitionQuery(text: string, prefixLast = false): string | n
 function normalizeGloss(s: string): string {
   return s
     .toLowerCase()
+    .replace(/[-‐–]/g, ' ')
     .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
     .replace(/^\s*(lit\.|fig\.|abbr\. for|abbr\.|esp\.|also|to)\s+/, '')
     .replace(/^\s*(to|a|an|the)\s+/, '')
@@ -168,7 +251,7 @@ export function definitionTier(defs: string[], english: string): [number, number
     if (n === q) tier = 0
     else if (d.split(/[;,]/).some((c) => normalizeGloss(c) === q)) tier = 1
     else if (starts.test(n)) tier = 2
-    else if (contains.test(d.toLowerCase())) tier = 3
+    else if (contains.test(d.toLowerCase().replace(/[-‐–]/g, ' '))) tier = 3
     if (tier !== null && (!best || tier < best[0])) best = [tier, i]
   })
   return best
@@ -177,4 +260,13 @@ export function definitionTier(defs: string[], english: string): [number, number
 /** Entries whose only senses are cross-references ("variant of X", "used in Y"). */
 export function isCrossReference(defs: string[]): boolean {
   return defs.length > 0 && defs.every((d) => /^(old |archaic |japanese |korean |erhua )?variant of |^used in |^see [^\s]|^surname [A-Z]/i.test(d))
+}
+
+/**
+ * Relevance of an entry to an English query: how commonly the word is used
+ * (log frequency) against how loosely its definitions match — a common word whose
+ * first sense is "big; large" beats a rare one defined as just "big".
+ */
+export function englishScore(freq: number, tier: number, sense: number, crossReference: boolean): number {
+  return Math.log10(freq + 1) - 1.5 * tier - 0.4 * Math.min(sense, 8) - (crossReference ? 2 : 0)
 }

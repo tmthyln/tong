@@ -37,7 +37,7 @@ export function parseIdsPattern(text: string): { node: TemplateNode; error: stri
   if (!chars.length) return { node: null, error: null }
   let pos = 0
   const read = (): TemplateNode => {
-    if (pos >= chars.length) throw new Error('Pattern ends early: a layout needs more parts')
+    if (pos >= chars.length) throw new Error('The layout needs more parts (type ? for an empty one)')
     const c = chars[pos++]!
     if (SLOT_CHARS.has(c)) return null
     const arity = IDS_OPERATOR_ARITY[c]
@@ -50,7 +50,10 @@ export function parseIdsPattern(text: string): { node: TemplateNode; error: stri
   }
   try {
     const node = read()
-    if (pos < chars.length) return { node, error: `Unexpected "${chars.slice(pos).join('')}" after a complete pattern` }
+    if (pos < chars.length) {
+      const extra = chars.slice(pos).join('')
+      return { node, error: node?.type === 'op' ? `"${extra}" is extra: ${node.operator} already has its parts` : `Start with a layout (⿰, ⿱ …) to combine parts, or put "${text.trim()}" in Contains` }
+    }
     return { node, error: null }
   } catch (e) {
     return { node: null, error: e instanceof Error ? e.message : 'Invalid pattern' }

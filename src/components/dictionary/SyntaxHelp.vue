@@ -10,15 +10,15 @@ const BASIC: Array<{ title: string; rows: Row[] }> = [
     title: 'Type anything',
     rows: [
       { example: '水', text: 'Chinese (simplified or traditional): the word, then words starting with it, then containing it' },
-      { example: 'shui', text: 'Pinyin in any tone — spaces optional (nihao), tones as numbers or marks (shui3, shuǐ), ü as v or u:' },
-      { example: 'water', text: 'English: entries whose meaning is exactly this come first' },
+      { example: 'shui', text: 'Pinyin in any tone — spaces optional (nihao), tones as numbers or marks (shui3, shuǐ); type ü as v (lv4)' },
+      { example: 'water', text: 'English: common words whose first meaning matches come first' },
       { example: 'fan', text: 'Valid pinyin that is also English shows both, in separate groups' },
     ],
   },
   {
     title: 'Be precise',
     rows: [
-      { example: '水*', text: '* any characters (here: starting with 水) — with a * only that pattern is shown' },
+      { example: '水*', text: '* any characters (here: starting with 水). With * or ? only that exact pattern is shown' },
       { example: '?水', text: '? exactly one character or syllable' },
       { example: '?3?4', text: 'Tones only: two-syllable words in tones 3 then 4' },
       { example: '一?一?', text: 'Patterns like 一…一… idioms' },

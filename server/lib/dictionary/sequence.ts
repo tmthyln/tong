@@ -13,7 +13,7 @@ import { entryForm, matchTokens, matchedScript } from '../../../shared/dictionar
 import { plainPinyin } from '../../../shared/dictionary/pinyin'
 import {
   ENTRY_COLUMNS, ENTRY_FROM, ENTRY_ORDER, FREQ_TOTAL, candidateCondition, ftsDefinitionQuery,
-  definitionTier, isCrossReference, fetchDefinitions, headwordKey, type DictEntry, type EntryRow,
+  definitionTier, isCrossReference, fetchDefinitions, headwordKey, simplifications, type DictEntry, type EntryRow,
 } from './entries'
 
 export interface SequenceSegment {
@@ -74,6 +74,8 @@ export async function sequenceSearch(env: Env, rawQuery: string, limit = 10): Pr
 
   const all: Array<{ seq: Edge[]; score: number }> = []
   const cache = new Retrieval(env)
+  const lits = parsed.patterns.flatMap((p) => p.filter((t) => t.kind === 'lit').map((t) => (t as { char: string }).char))
+  if (lits.length) cache.simplified = await simplifications(env, lits)
   for (const tokens of parsed.patterns) {
     const edges = await buildEdges(tokens, cache)
     all.push(...kBest(tokens, edges, topN))
@@ -139,6 +141,8 @@ class Retrieval {
   readonly plain = new Map<string, EntryRow[]>()
   readonly mixed = new Map<string, EntryRow[]>()
   readonly gloss = new Map<string, Array<{ row: EntryRow; penalty: number }>>()
+  /** Traditional → simplified characters of the query (学習 is looked up as 学习 too). */
+  simplified = new Map<string, string>()
   private budget = MIXED_BUDGET
   constructor(readonly env: Env) {}
 
@@ -201,9 +205,15 @@ async function buildEdges(tokens: PosToken[], cache: Retrieval): Promise<Edge[]>
       if (t.kind !== 'star') positions++
       if (positions > MAX_SPAN) break
       const span = tokens.slice(i, j)
-      if (!span.some((x) => x.kind === 'lit' || x.kind === 'syl')) continue
+      // Something to look for: a character, a syllable, or (tone-only words like ?3?4) toned wildcards only.
+      const anchored = span.some((x) => x.kind === 'lit' || x.kind === 'syl') ||
+        span.every((x) => x.kind === 'star' || (x.kind === 'any' && x.tone !== null))
+      if (!anchored || span.every((x) => x.kind === 'star')) continue
       if (span.every((x) => x.kind === 'lit')) {
-        push(litSpans, span.map((x) => (x as { char: string }).char).join(''), [i, j])
+        const text = span.map((x) => (x as { char: string }).char).join('')
+        push(litSpans, text, [i, j])
+        const simp = [...text].map((c) => cache.simplified.get(c) ?? c).join('')
+        if (simp !== text) push(litSpans, simp, [i, j])
       } else if (span.every((x) => x.kind === 'syl')) {
         push(plainSpans, span.map((x) => (x as { syl: string }).syl).join(''), [i, j])
       } else if (positions <= MAX_MIXED_SPAN) {

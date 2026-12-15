@@ -10,7 +10,7 @@ import { parseQuery, type ParsedQuery, type PosToken, type QueryPart } from '../
 import { entryForm, matchTokens } from '../../../shared/dictionary/match'
 import {
   ENTRY_COLUMNS, ENTRY_FROM, ENTRY_ORDER, candidateCondition, ftsDefinitionQuery,
-  definitionTier, isCrossReference, withDefinitions, type DictEntry, type EntryRow,
+  definitionTier, isCrossReference, withDefinitions, englishScore, simplifications, type DictEntry, type EntryRow,
 } from './entries'
 
 export type { DictEntry } from './entries'
@@ -53,9 +53,9 @@ export async function basicSearch(env: Env, params: SearchParams): Promise<Basic
   if (parsed.patterns.length) {
     const results = await patternSearch(env, parsed, limit + 1, params.headwordsOnly ?? false, tone)
     out.groups.push({
-      kind: parsed.hasHanzi ? 'hanzi' : 'pinyin',
-      results: results.slice(0, limit),
-      hasMore: results.length > limit,
+      kind: parsed.hasHanzi || (!parsed.hasPinyin && parsed.patterns.some((p) => p.some((t) => t.kind === 'lit'))) ? 'hanzi' : 'pinyin',
+      results: results.entries.slice(0, limit),
+      hasMore: results.entries.length > limit || results.truncated,
     })
   }
   if (parsed.english && !params.headwordsOnly) {
@@ -64,6 +64,11 @@ export async function basicSearch(env: Env, params: SearchParams): Promise<Basic
   }
   // A pinyin reading that found nothing is noise next to English results.
   if (out.groups.length > 1) out.groups = out.groups.filter((g) => g.results.length)
+  // English first when the other reading is a guess: unfinished pinyin ("big" → bi·g…)
+  // or Latin letters as headword characters ("I").
+  const strongPattern = parsed.hasHanzi ||
+    (parsed.hasPinyin && parsed.patterns.some((p) => p.some((t) => t.kind === 'syl') && !p.some((t) => t.kind === 'syl' && t.partial)))
+  if (!strongPattern && out.groups.length > 1) out.groups.sort((a, b) => Number(b.kind === 'english') - Number(a.kind === 'english'))
   return out
 }
 
@@ -76,24 +81,37 @@ export async function searchDictionary(env: Env, params: SearchParams): Promise<
 // ── Pattern (Chinese / pinyin / wildcards) ───────────────────────────────────
 
 function tierPatterns(tokens: PosToken[], tier: Tier): PosToken[] | null {
-  const explicit = tokens.some((t) => t.kind === 'star')
+  // With its own wildcards (? or *) a query means exactly that pattern.
+  const explicit = tokens.some((t) => t.kind === 'star' || t.kind === 'any')
   const star: PosToken = { kind: 'star', from: -1, to: -1 }
   if (tier === 'exact') return tokens
   if (explicit) return null
   if (tier === 'prefix') return [...tokens, star]
   // contains: only for patterns with Chinese characters ("好" → 你好); for pinyin it is noise.
-  return tokens.some((t) => t.kind === 'lit') ? [star, ...tokens, star] : null
+  return tokens.some((t) => t.kind === 'lit' && /\p{Script=Han}/u.test(t.char)) ? [star, ...tokens, star] : null
 }
 
-async function patternSearch(env: Env, parsed: ParsedQuery, want: number, exactOnly: boolean, tone: number | null): Promise<DictEntry[]> {
+async function patternSearch(env: Env, parsed: ParsedQuery, want: number, exactOnly: boolean, tone: number | null): Promise<{ entries: DictEntry[]; truncated: boolean }> {
   const seen = new Set<number>()
   const collected: DictEntry[] = []
+  let truncated = false
+
+  // Mixed scripts within a word (学習): also look the all-simplified form up.
+  const lits = parsed.patterns.flatMap((p) => p.filter((t) => t.kind === 'lit').map((t) => (t as { char: string }).char))
+  const simp = lits.length ? await simplifications(env, lits) : new Map<string, string>()
+  const patterns = [...parsed.patterns]
+  if (simp.size) {
+    for (const p of parsed.patterns) {
+      if (!p.some((t) => t.kind === 'lit' && simp.has(t.char))) continue
+      patterns.push(p.map((t) => (t.kind === 'lit' && simp.has(t.char) ? { ...t, char: simp.get(t.char)! } : t)))
+    }
+  }
   const tiers: Tier[] = exactOnly ? ['exact'] : ['exact', 'prefix', 'contains']
   const defFts = parsed.defFilters.map((d) => ftsDefinitionQuery(d)).filter((x): x is string => !!x)
 
   for (const tier of tiers) {
     if (collected.length >= want) break
-    const alternatives = parsed.patterns.map((p) => tierPatterns(p, tier)).filter((p): p is PosToken[] => !!p)
+    const alternatives = patterns.map((p) => tierPatterns(p, tier)).filter((p): p is PosToken[] => !!p)
     if (!alternatives.length) continue
 
     // One SQL query per distinct candidate condition (pinyin readings often share one).
@@ -112,21 +130,24 @@ async function patternSearch(env: Env, parsed: ParsedQuery, want: number, exactO
         .prepare(`SELECT ${ENTRY_COLUMNS} FROM ${ENTRY_FROM} WHERE ${where} ${ENTRY_ORDER} LIMIT ?`)
         .bind(...binds, fetchN)
         .all<EntryRow>()
+      if (results.length >= fetchN) truncated = true
       rows.push(...results)
     }
 
+    // The simplified-key alternative only finds candidates; each must still match the query as typed.
+    const verify = parsed.patterns.map((p) => tierPatterns(p, tier)).filter((p): p is PosToken[] => !!p)
     const matched = rows.filter((r) => {
       if (seen.has(r.id)) return false
       const form = entryForm(r)
       if (tone !== null && !form.syl?.some((s) => s.tone === tone)) return false
-      return alternatives.some((alt) => matchTokens(alt, form))
+      return verify.some((alt) => matchTokens(alt, form))
     })
     matched.forEach((r) => seen.add(r.id))
     const entries = await withDefinitions(env, dedupeById(matched))
     const kept = entries.filter((e) => parsed.defFilters.every((d) => definitionTier(e.definitions, d) !== null))
     collected.push(...rank(kept).map((e) => ({ ...e, match: tier })))
   }
-  return collected.slice(0, want)
+  return { entries: collected.slice(0, want), truncated }
 }
 
 function dedupeById<T extends { id: number }>(rows: T[]): T[] {
@@ -174,14 +195,11 @@ async function englishSearch(env: Env, english: string, defFilters: string[], wa
   const scored = entries
     .map((e, i) => {
       const t = definitionTier(e.definitions, english)
-      return { e, i, tier: t ? t[0] : prefix ? 3 : null, sense: t ? t[1] : 99, xref: isCrossReference(e.definitions) ? 1 : 0 }
+      const tier = t ? t[0] : prefix ? 3 : null
+      const score = tier === null ? 0 : englishScore(e.freq ?? 0, tier, t ? t[1] : 4, isCrossReference(e.definitions))
+      return { e, i, tier, score }
     })
     .filter((x) => x.tier !== null)
-    .sort((a, b) =>
-      a.tier! - b.tier! ||
-      a.xref - b.xref ||
-      Math.log10((b.e.freq ?? 0) + 1) - Math.log10((a.e.freq ?? 0) + 1) ||
-      a.sense - b.sense ||
-      a.i - b.i)
+    .sort((a, b) => b.score - a.score || a.i - b.i)
   return scored.slice(0, want).map((x) => ({ ...x.e, match: 'definition' as const }))
 }

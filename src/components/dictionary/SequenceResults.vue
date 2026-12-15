@@ -28,6 +28,12 @@ function source(s: SequenceSegment): string | null {
   return src && src !== s.text ? src : null
 }
 
+// Words of the best reading, so alternatives can highlight only what differs.
+const bestWords = computed(() => new Set((props.segmentations[0]?.segments ?? []).map((s) => `${s.from}:${s.to}:${s.text}`)))
+function differs(si: number, s: SequenceSegment): boolean {
+  return si > 0 && !bestWords.value.has(`${s.from}:${s.to}:${s.text}`)
+}
+
 function wordCount(seq: Sequence): number {
   return seq.segments.filter((s) => s.kind === 'word').length
 }
@@ -39,7 +45,7 @@ function wordCount(seq: Sequence): number {
       v-for="(seq, si) in visible"
       :key="si"
       variant="outlined"
-      class="mb-3"
+      class="mb-3 seq-card"
       :class="{ best: si === 0 }"
     >
       <v-card-text class="pa-3">
@@ -60,7 +66,7 @@ function wordCount(seq: Sequence): number {
               v-else
               type="button"
               class="tile word"
-              :class="{ active: selected?.row === si && selected?.seg === ti }"
+              :class="{ active: selected?.row === si && selected?.seg === ti, same: si > 0 && !differs(si, s), diff: differs(si, s) }"
               @click="toggle(si, ti)"
             >
               <div class="tile-head" lang="zh">{{ s.text }}</div>
@@ -105,7 +111,10 @@ function wordCount(seq: Sequence): number {
 </template>
 
 <style scoped>
-.best { border-color: rgba(var(--v-theme-primary), 0.5); }
+.seq-card { border-color: rgba(var(--v-border-color), var(--v-border-opacity)); }
+.best { border-color: rgba(var(--v-theme-primary), 0.6); border-width: 2px; }
+.tile.same { opacity: 0.55; }
+.tile.diff { border-color: rgba(var(--v-theme-primary), 0.45); }
 .tiles { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
 .tile {
   position: relative;

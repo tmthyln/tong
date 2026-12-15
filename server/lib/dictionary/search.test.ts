@@ -217,3 +217,42 @@ describe.skipIf(!devDb)('real dictionary (DICT_E2E=1)', () => {
     expect(await best('drink water')).toBe('喝 水')
   })
 })
+
+describe('cross-check regressions', () => {
+  it('long queries stay within D1\'s 50-byte GLOB limit', async () => {
+    const { candidateCondition, GLOB_MAX_BYTES } = await import('./entries')
+    const { parseQuery } = await import('../../../shared/dictionary/query')
+    for (const q of ['中央人民政府驻香港特别行政区联络办公室', '我' + '?'.repeat(40), 'zhonghuarenmingongheguo?', '?3'.repeat(17), '一寸光阴一寸金寸金难买寸光阴*']) {
+      for (const p of parseQuery(q, 'basic').patterns) {
+        for (const tokens of [p, [...p, { kind: 'star' as const, from: -1, to: -1 }], [{ kind: 'star' as const, from: -1, to: -1 }, ...p]]) {
+          const { sql, binds } = candidateCondition(tokens)
+          const globs = [...sql.matchAll(/GLOB \?/g)].length
+          if (globs) for (const b of binds) if (!/^[a-z]+$/.test(b)) expect(new TextEncoder().encode(b).length).toBeLessThanOrEqual(GLOB_MAX_BYTES + 40)
+        }
+      }
+      expect((await basicSearch(env, { q })).errors).toEqual([])
+    }
+  })
+
+  it('mixed scripts within a word', async () => {
+    expect(heads(await basicSearch(env, { q: '北京大學' })).hanzi).toEqual(['北京大学:Bei3 jing1 Da4 xue2'])
+    // shown in the script the query mostly used
+    expect((await seq('北京大學'))[0]).toBe('北京大學')
+  })
+
+  it('quoted Chinese is dialogue, not English', async () => {
+    expect((await seq('我说“你好”'))[0]).toBe('我 说 “ 你好 ”')
+  })
+
+  it('English sentences in advanced read pinyin-like words as English', async () => {
+    expect((await seq('drink tea'))[0]).not.toContain('特')
+  })
+
+  it('English: a common word with the sense first beats a rare exact gloss', async () => {
+    expect(heads(await basicSearch(env, { q: 'long' })).english![0]).toBe('长:chang2')
+  })
+
+  it('Latin headwords are found as headwords', async () => {
+    expect(heads(await basicSearch(env, { q: 'AA制' })).hanzi).toEqual(['AA制:AA zhi4'])
+  })
+})

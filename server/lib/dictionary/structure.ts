@@ -92,9 +92,11 @@ export async function structureSearch(env: Env, params: StructureParams): Promis
   const templateError = validateTemplate(template)
   if (templateError) return { ...out, error: templateError }
   const components = [...new Set((params.components ?? []).flatMap((c) => [...c]).filter((c) => !/\s/.test(c)))].slice(0, 8)
-  const min = params.strokes?.min ?? null
-  const max = params.strokes?.max ?? null
-  const radicals = (params.radicals ?? []).filter((n) => Number.isInteger(n) && n >= 1 && n <= 214)
+  const num = (v: unknown) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
+  const min = num(params.strokes?.min)
+  const max = num(params.strokes?.max)
+  const radicals = (params.radicals ?? []).map(Number)
+  if (radicals.some((n) => !Number.isInteger(n) || n < 1 || n > 214)) return { ...out, error: 'Radical numbers go from 1 to 214' }
   if (!template && !components.length && min === null && max === null && !radicals.length) {
     return { ...out, error: 'Add a component, a layout, a stroke count or a radical' }
   }
@@ -198,6 +200,29 @@ export async function structureSearch(env: Env, params: StructureParams): Promis
       gloss: main ? main.defs.slice(0, 3).join('; ') : null,
       variant: other && other !== r.character ? other : null,
     }
+  })
+  return out
+}
+
+/** Short English gloss per radical number, from each radical character's commonest entry (水 → "water"). */
+export async function radicalGlosses(env: Env): Promise<Record<number, string>> {
+  const { RADICALS } = await import('../../../shared/dictionary/radicals')
+  const chars = RADICALS.map((r) => r.char)
+  const { results } = await env.DB
+    .prepare(`SELECT e.simplified, e.traditional, e.pinyin, coalesce(f.freq, 0) AS freq,
+                     (SELECT group_concat(definition, '; ') FROM (SELECT definition FROM dictionary_definition d WHERE d.entry_id = e.id ORDER BY sort_order LIMIT 3)) AS defs
+              FROM dictionary_entry e LEFT JOIN dictionary_word_freq f ON f.word = e.simplified
+              WHERE e.traditional IN (SELECT value FROM json_each(?1)) OR e.simplified IN (SELECT value FROM json_each(?1))`)
+    .bind(JSON.stringify(chars))
+    .all<{ simplified: string; traditional: string; pinyin: string; freq: number; defs: string | null }>()
+  const out: Record<number, string> = {}
+  RADICALS.forEach((r) => {
+    const candidates = results
+      .filter((e) => (e.traditional === r.char || e.simplified === r.char) && e.defs && !/^(surname|variant of|old variant|used in)/i.test(e.defs))
+      .sort((a, b) => Number(/^[A-Z]/.test(a.pinyin)) - Number(/^[A-Z]/.test(b.pinyin)) || b.freq - a.freq)
+    // "radical in Chinese characters (Kangxi radical 85)" notes say nothing useful.
+    const defs = candidates[0]?.defs?.split('; ').filter((d) => !/radical/i.test(d)).slice(0, 2).join('; ')
+    if (defs) out[r.number] = defs
   })
   return out
 }
