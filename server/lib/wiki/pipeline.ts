@@ -25,7 +25,6 @@ import {
   getPage,
   getReview,
   getRevision,
-  listFeedback,
   listPages,
   rebindPage,
   saveRevision,
@@ -34,6 +33,7 @@ import {
   type WikiRevision,
 } from './store'
 import { verifyArticle, VERIFY_MODEL } from './verify'
+import { listThreads, syncVerifierThreads } from './talk'
 
 export interface DraftRequest {
   pageId: number
@@ -44,6 +44,8 @@ export interface DraftRequest {
   sections?: number[]
   /** The change review this generation applies (update mode, or full for a rewrite decision). */
   reviewId?: number | null
+  /** feedback mode: the talk threads to address (default: every open critique, question and discussion). */
+  threadIds?: number[]
 }
 
 export interface DraftDeps {
@@ -71,7 +73,8 @@ export interface PageDraft {
   strategy: ContextStrategy
   model: string
   steering: Steering
-  feedbackIds: number[]
+  /** Talk threads this revision addresses (feedback mode) or incorporates (talk mode). */
+  threadIds: number[]
   reviewId: number | null
   usage: ChatUsage & { latencyMs: number; verifyModel?: string; invalidCitations: string[]; unresolvedLinks: string[]; verifyErrors?: string[] }
 }
@@ -90,8 +93,8 @@ export async function draftPage(db: D1Database, req: DraftRequest, deps: DraftDe
   }
 
   const previous = page.currentRevisionId && req.mode !== 'full' ? await getRevision(db, page.currentRevisionId) : null
-  const feedback = req.mode === 'feedback' ? await listFeedback(db, page.id, 'open') : []
-  const notes: EditorNote[] = feedback.map((f, i) => ({ id: `U${i + 1}`, feedbackId: f.id, kind: f.kind, text: f.comment, quote: f.quote }))
+  const feedback = req.mode === 'feedback' ? await notesThreads(db, page.id, req.threadIds) : []
+  const notes: EditorNote[] = feedback.map((f, i) => ({ id: `U${i + 1}`, threadId: f.id, kind: f.kind, text: f.comment, quote: f.quote }))
   const review = req.reviewId ? await getReview(db, req.reviewId) : null
   const extraChunkIds = [
     ...(review?.delta.chunkIds ?? []),
@@ -166,7 +169,7 @@ export async function draftPage(db: D1Database, req: DraftRequest, deps: DraftDe
     strategy,
     model,
     steering,
-    feedbackIds: feedback.map((f) => f.id),
+    threadIds: feedback.map((f) => f.id),
     reviewId: req.reviewId ?? null,
     usage: { ...(researchUsage ? addUsage(res.usage, researchUsage) : res.usage), latencyMs: res.latencyMs, invalidCitations: parsed.invalidCitations, unresolvedLinks: parsed.unresolvedLinks },
   }
@@ -185,8 +188,9 @@ export async function verifyDraft(client: LlmClient, draft: PageDraft, opts: { m
   return out
 }
 
+/** Save the draft as the page's new revision, then sync the verifier's talk threads with it. */
 export async function saveDraft(db: D1Database, draft: PageDraft, createdBy: string | null): Promise<number> {
-  return saveRevision(db, {
+  const id = await saveRevision(db, {
     pageId: draft.pageId,
     mode: draft.mode,
     contentMd: draft.contentMd,
@@ -195,13 +199,36 @@ export async function saveDraft(db: D1Database, draft: PageDraft, createdBy: str
     strategy: draft.strategy,
     model: draft.model,
     steering: { wiki: draft.steering.wiki ?? null, page: draft.steering.page ?? null, once: draft.steering.once ?? null },
-    feedbackIds: draft.feedbackIds,
+    threadIds: draft.threadIds,
     notes: draft.notes,
     usage: draft.usage as unknown as Record<string, unknown>,
     createdBy,
     reviewId: draft.reviewId,
     sections: draft.sections,
   })
+  await syncVerifierThreads(db, draft.pageId, id, draft.sections)
+  return id
+}
+
+/**
+ * Open talk threads as editor notes: the thread's topic, its human posts and the
+ * agents' replies (so a critique the editor disagreed with arrives with the
+ * evidence). Proposal threads are incorporated by splicing instead.
+ */
+async function notesThreads(db: D1Database, pageId: number, ids?: number[]): Promise<Array<{ id: number; kind: string; comment: string; quote: string | null }>> {
+  const threads = (await listThreads(db, pageId, { status: ['open'] })).filter((t) => t.kind !== 'proposal' && (!ids || ids.includes(t.id)))
+  return threads
+    .sort((a, b) => a.id - b.id)
+    .map((t) => ({
+      id: t.id,
+      kind: t.kind,
+      quote: t.quote,
+      comment: t.posts
+        .filter((p) => p.kind === 'comment')
+        .map((p, i) => (i === 0 ? p.body : `(${p.author?.startsWith('agent:') ? p.author.slice(6) : 'reply'}${p.stance ? `, ${p.stance}s` : ''}) ${p.body}`))
+        .join(' ')
+        .slice(0, 1200),
+    }))
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────

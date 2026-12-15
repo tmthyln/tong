@@ -39,7 +39,7 @@ describe('wiki routes', () => {
     expect(again.pages.every((p) => p.status === 'pending' && !p.orphaned)).toBe(true)
   })
 
-  it('serves a page with a live infobox and accepts feedback', async () => {
+  it('serves a page with a live infobox and accepts feedback (as talk)', async () => {
     const { f, req, created } = setup()
     const { pageIds } = await (await req(`/scope/${f.scopeId}/pages`, { method: 'POST', body: JSON.stringify({ entityIds: [f.tangsan], generate: false }) })).json<{ pageIds: number[] }>()
     expect(created).toHaveLength(0)
@@ -81,5 +81,60 @@ describe('wiki review routes', () => {
 
     const page = await (await req(`/page/${pageIds[0]}`)).json<{ reviews: Array<{ status: string }> }>()
     expect(page.reviews[0].status).toBe('dismissed')
+  })
+})
+
+describe('wiki talk routes', () => {
+  it('opens threads (also via the feedback wrapper), starts agents, accepts and incorporates proposals', async () => {
+    const { f, created, req } = setup()
+    const { pageIds } = await (await req(`/scope/${f.scopeId}/pages`, { method: 'POST', body: JSON.stringify({ entityIds: [f.tangsan], generate: false }) })).json<{ pageIds: number[] }>()
+    const pageId = pageIds[0]
+    const { draftPage, saveDraft } = await import('../lib/wiki/pipeline')
+    const fake = { async chat(r: { model: string }) { return { model: r.model, content: 'Lead.[E1]\n\n## Skills\nHe trains.[E1]', finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, neurons: 0 }, latencyMs: 0 } } }
+    const revisionId = await saveDraft(f.d1, await draftPage(f.d1, { pageId, mode: 'full' }, { client: fake, strategy: 'kg-1hop' }), null)
+
+    expect((await req(`/page/${pageId}/talk`, { method: 'POST', body: JSON.stringify({ body: 'x' }) }, 'public')).status).toBe(401)
+    const opened = await req(`/page/${pageId}/talk`, { method: 'POST', body: JSON.stringify({ body: 'Say what he trains.\nDetails…', sectionOrdinal: 1, quote: 'He trains.' }) })
+    expect(opened.status).toBe(201)
+    const { thread } = await opened.json<{ thread: { id: number; topic: string; sectionHeading: string; author: string; revisionId: number } }>()
+    expect(thread).toMatchObject({ topic: 'Say what he trains.', sectionHeading: 'Skills', author: 'user:alice', revisionId })
+    expect((await req(`/page/${pageId}/feedback`, { method: 'POST', body: JSON.stringify({ comment: 'Mention his father', kind: 'question' }) })).status).toBe(201)
+    expect((await req(`/talk/${thread.id}/posts`, { method: 'POST', body: JSON.stringify({ body: 'Agreed.' }) })).status).toBe(201)
+
+    expect((await req(`/talk/${thread.id}/editor`, { method: 'POST' })).status).toBe(202)
+    expect(created.at(-1)).toMatchObject({ params: { pageIds: [], talk: { editor: [thread.id] } } })
+    expect((await req(`/page/${pageId}/critic`, { method: 'POST', body: JSON.stringify({ draft: true }) })).status).toBe(202)
+    expect(created.at(-1)).toMatchObject({ params: { talk: { critic: [pageId], draftCritiques: true } } })
+
+    // A comment is not a proposal; an editor proposal post is.
+    const talk1 = await (await req(`/page/${pageId}/talk`)).json<{ talk: Array<{ id: number; kind: string; posts: Array<{ id: number }> }> }>()
+    const t = talk1.talk.find((x) => x.id === thread.id)!
+    expect((await req(`/talk/post/${t.posts[0].id}/accept`, { method: 'POST' })).status).toBe(400)
+    const { addPost } = await import('../lib/wiki/talk')
+    const { sectionFp } = await import('../lib/wiki/talk-agents')
+    const rev = (await (await import('../lib/wiki/store')).getRevision(f.d1, revisionId))!
+    const post = await addPost(f.d1, {
+      threadId: thread.id,
+      author: 'agent:editor',
+      body: 'Proposal.',
+      stance: 'agree',
+      proposal: { baseRevisionId: revisionId, sections: [{ ordinal: 1, heading: 'Skills', baseFp: sectionFp(rev.sections[1].md), md: 'He trains in 玄天功.[E1]', sentences: [{ p: 0, md: 'He trains in 玄天功.[E1]', citations: ['E1'], links: [], verdict: 'supported' }] }], passages: [], support: 1, invalidCitations: [] },
+    })
+    // Nothing accepted yet.
+    expect((await req(`/page/${pageId}/incorporate`, { method: 'POST' })).status).toBe(409)
+    expect((await req(`/talk/post/${post.id}/accept`, { method: 'POST' })).status).toBe(200)
+    const inc = await (await req(`/page/${pageId}/incorporate`, { method: 'POST' })).json<{ revisionId: number; incorporated: number[]; talk: Array<{ id: number; status: string }> }>()
+    expect(inc.incorporated).toEqual([thread.id])
+    expect(inc.talk.find((x) => x.id === thread.id)?.status).toBe('incorporated')
+    const page = await (await req(`/page/${pageId}`)).json<{ revision: { mode: string; threadIds: number[]; sections: Array<{ md: string }> }; talk: unknown[] }>()
+    expect(page.revision).toMatchObject({ mode: 'talk', threadIds: [thread.id] })
+    expect(page.revision.sections[1].md).toBe('He trains in 玄天功.[E1]')
+
+    // Decline the other thread via the feedback wrapper, reopen it with PATCH.
+    const other = inc.talk.find((x) => x.id !== thread.id)!
+    expect((await req(`/feedback/${other.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'dismissed' }) })).status).toBe(200)
+    const reopened = await (await req(`/talk/${other.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'open', note: 'still relevant' }) })).json<{ thread: { status: string; posts: Array<{ body: string }> } }>()
+    expect(reopened.thread.status).toBe('open')
+    expect(reopened.thread.posts.at(-1)?.body).toBe('Reopened: still relevant')
   })
 })

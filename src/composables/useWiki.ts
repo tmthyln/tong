@@ -6,8 +6,11 @@ import type {
   PageCandidate,
   PageStaleness,
   RevisionSummary,
+  TalkKind,
+  TalkPost,
+  TalkStatus,
+  TalkThread,
   WikiConfig,
-  WikiFeedback,
   WikiPage,
   WikiReview,
   WikiRevision,
@@ -22,7 +25,7 @@ export interface ScopeSummary {
 
 export interface PageListItem extends WikiPage {
   preferredTranslation: string | null
-  openFeedback: number
+  openTalk: number
   orphaned: boolean
   staleSections?: number
 }
@@ -60,7 +63,7 @@ export interface PageResponse {
   infobox: InfoboxRow[]
   links: Record<string, LinkTarget>
   revisions: RevisionSummary[]
-  feedback: WikiFeedback[]
+  talk: TalkThread[]
   staleness?: PageStaleness | null
   reviews: WikiReview[]
 }
@@ -91,15 +94,24 @@ export function useWiki() {
     page: (id: number, revisionId?: number | null) => call<PageResponse>(`/api/wiki/page/${id}${revisionId ? `?revision=${revisionId}` : ''}`),
     updatePage: (id: number, patch: { steering?: string | null }) => call<{ page: WikiPage }>(`/api/wiki/page/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
     deletePage: (id: number) => call<void>(`/api/wiki/page/${id}`, { method: 'DELETE' }),
-    generate: (id: number, body: { mode: GenerationMode; instructions?: string; sections?: number[] }) =>
+    generate: (id: number, body: { mode: GenerationMode; instructions?: string; sections?: number[]; threadIds?: number[] }) =>
       call<{ workflowId: string }>(`/api/wiki/page/${id}/generate`, { method: 'POST', body: JSON.stringify(body) }),
-    addFeedback: (id: number, body: { revisionId?: number | null; sectionOrdinal?: number | null; quote?: string | null; kind: string; comment: string }) =>
-      call<{ feedback: WikiFeedback }>(`/api/wiki/page/${id}/feedback`, { method: 'POST', body: JSON.stringify(body) }).then((r) => r.feedback),
+    // talk pages
+    talk: (id: number) => call<{ talk: TalkThread[] }>(`/api/wiki/page/${id}/talk`).then((r) => r.talk),
+    startThread: (id: number, body: { kind: TalkKind; body: string; topic?: string; quote?: string | null; sectionOrdinal?: number | null; revisionId?: number | null }) =>
+      call<{ thread: TalkThread }>(`/api/wiki/page/${id}/talk`, { method: 'POST', body: JSON.stringify(body) }).then((r) => r.thread),
+    reply: (threadId: number, body: string) => call<{ post: TalkPost }>(`/api/wiki/talk/${threadId}/posts`, { method: 'POST', body: JSON.stringify({ body }) }).then((r) => r.post),
+    askEditor: (threadId: number) => call<{ workflowId: string }>(`/api/wiki/talk/${threadId}/editor`, { method: 'POST' }),
+    askCritic: (pageId: number, draft: boolean) => call<{ workflowId: string }>(`/api/wiki/page/${pageId}/critic`, { method: 'POST', body: JSON.stringify({ draft }) }),
+    acceptProposal: (postId: number) => call<{ thread: TalkThread }>(`/api/wiki/talk/post/${postId}/accept`, { method: 'POST' }).then((r) => r.thread),
+    setThreadStatus: (threadId: number, status: Extract<TalkStatus, 'open' | 'resolved' | 'declined'>, note?: string) =>
+      call<{ thread: TalkThread }>(`/api/wiki/talk/${threadId}`, { method: 'PATCH', body: JSON.stringify({ status, note }) }).then((r) => r.thread),
+    incorporate: (pageId: number, threadIds?: number[]) =>
+      call<{ revisionId: number | null; incorporated?: number[]; talk: TalkThread[] }>(`/api/wiki/page/${pageId}/incorporate`, { method: 'POST', body: JSON.stringify({ threadIds }) }),
     reviewNow: (scopeId: number) =>
       call<{ status: string; reviewIds: number[]; changes?: { added: number; removed: number; changed: number } }>(`/api/wiki/scope/${scopeId}/review`, { method: 'POST' }),
     applyReview: (id: number) => call<{ workflowId: string }>(`/api/wiki/review/${id}/apply`, { method: 'POST' }),
     dismissReview: (id: number) => call<{ ok: true }>(`/api/wiki/review/${id}/dismiss`, { method: 'POST' }),
-    setFeedbackStatus: (id: number, status: 'open' | 'dismissed') => call<{ ok: true }>(`/api/wiki/feedback/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
   }
 }
 
@@ -131,3 +143,20 @@ export const REVIEW_STATUS_COLOR: Record<string, string> = {
   failed: 'error',
 }
 export const DECISION_COLOR: Record<string, string> = { none: 'grey', revise: 'info', rewrite: 'deep-purple', suggest: 'teal' }
+
+export const TALK_STATUS_COLOR: Record<string, string> = {
+  open: 'primary',
+  accepted: 'success',
+  incorporated: 'success',
+  declined: 'grey',
+  resolved: 'grey',
+  outdated: 'warning',
+}
+export const STANCE_COLOR: Record<string, string> = { agree: 'success', disagree: 'error', unsure: 'warning' }
+
+/** "Tang San" for agents, the user id's name part for people. */
+export function authorName(author: string | null): string {
+  if (!author) return 'someone'
+  if (author.startsWith('agent:')) return `${author.slice(6)} agent`
+  return author.replace(/^user:/, '')
+}

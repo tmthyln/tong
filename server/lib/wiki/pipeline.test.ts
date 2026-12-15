@@ -6,7 +6,8 @@ import { loadScopeGraph } from './graph'
 import { parseArticle, plainText, splitNotes, splitSentences } from './parse'
 import { buildInfobox } from './infobox'
 import { draftPage, mergeContexts, saveDraft, verifyDraft } from './pipeline'
-import { addFeedback, ensurePage, getRevision, listFeedback } from './store'
+import { ensurePage, getRevision } from './store'
+import { addPost, createThread, getThread, listThreads } from './talk'
 import { citationMetrics, parseVerdicts } from './verify'
 import { buildMessages } from './generate'
 
@@ -100,7 +101,7 @@ describe('pipeline', () => {
     expect(rev?.context.passages.length).toBe(draft.context.passages.length)
   })
 
-  it('applies feedback as editor notes and keeps citation ids stable', async () => {
+  it('applies open talk threads as editor notes and keeps citation ids stable', async () => {
     const f = buildWikiFixture()
     const g = await loadScopeGraph(f.d1, f.scopeId)
     const ts = g.entities.get(f.tangsan)!
@@ -108,12 +109,16 @@ describe('pipeline', () => {
     const client = fakeClient('[[唐三|Tang San]] trains.[E1]')
     const first = await draftPage(f.d1, { pageId: page.id, mode: 'full' }, { client, strategy: 'mentions', budgetChars: 30 })
     const rev1 = await saveDraft(f.d1, first, null)
-    await addFeedback(f.d1, { pageId: page.id, revisionId: rev1, sectionOrdinal: 0, quote: 'trains', kind: 'correction', comment: '他住在诺丁城', createdBy: null })
+    const t = await createThread(f.d1, { pageId: page.id, revisionId: rev1, sectionOrdinal: 0, quote: 'trains', kind: 'critique', topic: 'where he lives', body: '他住在诺丁城', author: 'user:1' })
+    await addPost(f.d1, { threadId: t.id, author: 'agent:editor', body: 'The passages agree.', stance: 'agree' })
+    // A proposal thread is not a note: proposals are spliced, not regenerated around.
+    await createThread(f.d1, { pageId: page.id, revisionId: rev1, kind: 'proposal', topic: 'p', body: 'draft', author: 'user:1' })
 
     const seen: ChatRequest[] = []
     const second = await draftPage(f.d1, { pageId: page.id, mode: 'feedback', instructions: 'Be brief.' }, { client: fakeClient('Tang San lives in Nuoding.[E2][U1]', seen), strategy: 'mentions', budgetChars: 30 })
     const prompt = seen[0].messages[1].content
-    expect(prompt).toContain('[U1] (correction) on "trains": 他住在诺丁城')
+    expect(prompt).toContain('[U1] (critique) on "trains": 他住在诺丁城 (editor, agrees) The passages agree.')
+    expect(prompt).not.toContain('[U2]')
     expect(prompt).toContain('PREVIOUS REVISION')
     expect(prompt).toContain('- Be brief.')
     // E1 keeps its chunk; the feedback chunk (诺丁城) is appended.
@@ -121,7 +126,8 @@ describe('pipeline', () => {
     expect(second.context.passages.some((p) => p.chunkId === f.chunks.b0)).toBe(true)
     expect(second.sections[0].sentences[0].citations).toContain('U1')
     await saveDraft(f.d1, second, null)
-    expect((await listFeedback(f.d1, page.id))[0].status).toBe('applied')
+    expect(await getThread(f.d1, t.id)).toMatchObject({ status: 'incorporated' })
+    expect((await listThreads(f.d1, page.id, { status: ['open'] })).map((x) => x.kind)).toEqual(['proposal'])
   })
 
   it('rewrites only the requested sections in stale-sections mode', async () => {

@@ -53,7 +53,8 @@ export interface ContextPassage {
 
 export interface EditorNote {
   id: string
-  feedbackId: number
+  /** The talk thread it comes from. */
+  threadId: number
   kind: string
   text: string
   quote: string | null
@@ -128,8 +129,11 @@ export interface WikiConfig {
 
 export type PageStatus = 'pending' | 'generating' | 'ready' | 'failed'
 
-/** full: fresh; feedback: apply editor notes; stale-sections: rewrite flagged sections; update: integrate graph changes (review). */
-export type GenerationMode = 'full' | 'feedback' | 'stale-sections' | 'update'
+/**
+ * full: fresh; feedback: regenerate around open talk threads (editor notes); stale-sections: rewrite flagged
+ * sections; update: integrate graph changes (review); talk: splice accepted talk proposals in verbatim.
+ */
+export type GenerationMode = 'full' | 'feedback' | 'stale-sections' | 'update' | 'talk'
 
 export interface WikiPage {
   id: number
@@ -171,7 +175,8 @@ export interface WikiRevision {
   strategy: string
   model: string
   steering: Record<string, string | null>
-  feedbackIds: number[]
+  /** Talk threads this revision addressed (as notes) or incorporated (proposals). */
+  threadIds: number[]
   notes: string | null
   usage: Record<string, unknown>
   createdBy: string | null
@@ -181,20 +186,6 @@ export interface WikiRevision {
   sections: StoredSection[]
 }
 
-export interface WikiFeedback {
-  id: number
-  pageId: number
-  revisionId: number | null
-  sectionOrdinal: number | null
-  quote: string | null
-  kind: string
-  comment: string
-  status: 'open' | 'applied' | 'dismissed'
-  appliedRevisionId: number | null
-  createdBy: string | null
-  dateCreated: string
-}
-
 export interface RevisionSummary {
   id: number
   revisionNumber: number
@@ -202,10 +193,67 @@ export interface RevisionSummary {
   reviewId: number | null
   model: string
   strategy: string
-  feedbackIds: number[]
+  threadIds: number[]
   steering: Record<string, string | null>
   createdBy: string | null
   dateCreated: string
+}
+
+// ── talk pages (spec §7) ────────────────────────────────────────────────────
+
+export type TalkKind = 'critique' | 'question' | 'proposal' | 'discussion'
+export type TalkStatus = 'open' | 'accepted' | 'incorporated' | 'declined' | 'resolved' | 'outdated'
+export type TalkStance = 'agree' | 'disagree' | 'unsure'
+export const AGENT_AUTHORS = ['agent:verifier', 'agent:critic', 'agent:editor'] as const
+
+export interface TalkProposalSection {
+  /** The section it replaces, or null for a new section (appended). */
+  ordinal: number | null
+  heading: string | null
+  /** Fingerprint of the replaced section's Markdown when drafted: a mismatch means it changed since (outdated). */
+  baseFp: string | null
+  md: string
+  sentences: StoredSentence[]
+}
+
+export interface TalkProposal {
+  baseRevisionId: number
+  sections: TalkProposalSection[]
+  /** Passages the draft cites that the base revision's context did not have (merged in on incorporation). */
+  passages: ContextPassage[]
+  /** Share of cited sentences judged supported (NaN-free: null when nothing was judged). */
+  support: number | null
+  invalidCitations: string[]
+}
+
+export interface TalkPost {
+  id: number
+  threadId: number
+  author: string | null
+  kind: 'comment' | 'proposal' | 'status'
+  body: string
+  stance: TalkStance | null
+  proposal: TalkProposal | null
+  dateCreated: string
+}
+
+export interface TalkThread {
+  id: number
+  pageId: number
+  revisionId: number | null
+  sectionOrdinal: number | null
+  sectionHeading: string | null
+  quote: string | null
+  kind: TalkKind
+  topic: string
+  status: TalkStatus
+  author: string | null
+  fingerprint: string | null
+  acceptedPostId: number | null
+  incorporatedRevisionId: number | null
+  dateCreated: string
+  dateUpdated: string
+  posts: TalkPost[]
 }
 
 export type WikiLanguage = 'en' | 'zh'

@@ -7,6 +7,7 @@
  *   npm run eval:wiki -- snapshot                 copy the local D1 into eval/wiki/data
  *   npm run eval:wiki -- run [options]            generate + judge, write results/<name>.json
  *   npm run eval:wiki -- table <results.json>     summary table
+ *   npm run eval:wiki -- talk [--subjects=10]     talk-page experiment (talk.ts)
  *
  * Options: --scope=7 --subjects=10 --strategies=a,b --models=m1,m2 --judge=m
  *          --budget=9000 --reps=1 --concurrency=3 --name=<run name> --fresh
@@ -441,7 +442,7 @@ function table() {
   printTools(r.rows)
 }
 
-const commands: Record<string, () => unknown> = { snapshot, run, table }
+const commands: Record<string, () => unknown> = { snapshot, run, table, talk: () => import('./talk').then((m) => m.talk(flags)) }
 const fn = commands[cmd ?? '']
 if (!fn) {
   console.error('usage: npm run eval:wiki -- snapshot | run [--strategies=…] [--models=…] [--subjects=10] | table <results.json>')

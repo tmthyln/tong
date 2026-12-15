@@ -11,6 +11,7 @@ npm run eval:wiki -- run --subjects=10 --reps=2 --name=strategies
 npm run eval:wiki -- run --strategies=kg-cover,mentions --models=@cf/google/gemma-4-26b-a4b-it,@cf/deepseek-ai/deepseek-v4.1-flash-1017 --name=models
 npm run eval:wiki -- table eval/wiki/results/strategies.json
 npm run eval:wiki -- run --strategies=agentic-ablation --models=@cf/deepseek-ai/deepseek-v4.1-flash-1017 --reps=2 --name=agentic-ablation
+npm run eval:wiki -- talk --subjects=10 --name=talk  # talk pages: critic recall, splice vs regenerate (talk.ts)
 ```
 
 Data and results are gitignored, because they contain novel text. Calls go through the
@@ -211,3 +212,62 @@ Used alone, crawl passages are cited most (55%), text and semantic search about 
   subjects spread over many chapters. This corpus can't test that. Until it can, kg-cover
   stays the default, and an agentic default, if any, would offer graph tools only.
 
+## Talk pages (2026-12-15, `talk`)
+
+Design in spec §7. For each of the 10 subjects, the deepseek kg-cover page gets two planted
+defects:
+- a **swap**: an entity link replaced by another entity of the same type, giving a false claim
+  with a real citation (9 pages; one had no candidate);
+- an **omission**: the 1–3 sentences naming the subject's best-evidenced relation that the
+  page covers, deleted so that no trace of the entity's names remains (7 pages).
+
+Plus a **false alarm**: a correct, cited sentence that a reader calls wrong. The judge is glm-5.3.
+
+**Critic**: one call on the defective page, one on the clean page. *Found* = the judge matched
+a critique to the defect. On the clean page, the judge rated each critique valid or invalid
+against the passages.
+
+| critic | swaps found | omissions found | critiques/page | clean: critiques/page | clean: valid | clean: invalid | $/100 pages |
+|---|---|---|---|---|---|---|---|
+| deepseek + unmentioned-fact hints | **9/9** | **6/7** | 4.5 | 4.3 | 56% | 37% | 0.37 |
+| deepseek, no hints | 9/9 | 3/7 | 5.0 | 4.5 | 51% | 42% | 0.17 |
+| gemma-4-26b + hints | 7/9 | 6/7 | 2.6 | 2.2 | 36% | 59% | 0.17 |
+
+**Incorporation**: the reader's critique for each defect goes either to the editor agent,
+whose proposal is spliced in (**splice**), or to a regeneration with the critique as an editor
+note (**regenerate**). Columns:
+- *fixed*: swap, the false claim is gone (judge); omission, the entity is named again; false
+  alarm, the correct sentence is still there.
+- *corrected*: the original claim is stated again.
+- *changed outside*: the share of the page's other sentences (outside the anchored section)
+  that changed.
+- *new support*: the judge's support score over the new sentences only.
+
+| defect | method | fixed | corrected | editor agreed | changed outside | new sentences | new support | $/100 |
+|---|---|---|---|---|---|---|---|---|
+| swap | splice | 9/9 | 9/9 | 9/9 | **0.00** | 1.0 | **1.00** | 0.36 |
+| swap | regenerate | 9/9 | 9/9 | — | 0.04 | 2.3 | 0.94 | 0.33 |
+| omission | splice | 6/7 | — | 6/7 | **0.02** | 1.7 | 1.00 | 0.27 |
+| omission | regenerate | 7/7 | — | — | 0.10 | 4.3 | 1.00 | 0.38 |
+| false alarm | splice | 9/9 kept | — | 0/9 | **0.00** | 0.1 | 1.00 | 0.07 |
+| false alarm | regenerate | 9/9 kept | — | — | 0.12 | 3.6 | 0.99 | 0.22 |
+
+### Talk findings
+
+- **Splice is the default.** The editor's proposal fixes the same defects as regenerating,
+  with almost no collateral change. Regenerating rewrites 4–12% of the page's other sentences
+  per thread, adds 2–4 sentences, and lands without anyone seeing the change. This holds even
+  when there is nothing to fix: a false alarm leaves the spliced page untouched, while
+  regeneration still rewrites 12% of it. Regeneration stays available for many open threads at
+  once, or for threads nobody drafted.
+- **The editor resists wrong critiques.** It disagreed with all 9 false alarms, citing the
+  passages, and never removed the correct sentence. Its one missed omission was a judgement
+  call: it declined to add "born in Douluo Continent" for 唐昊.
+- **The critic finds planted errors but is noisy.** deepseek found every swap. Its
+  unmentioned-fact hints doubled omission recall, from 3/7 to 6/7. But only about half of its
+  critiques of a clean page were judged valid. Critiques are therefore talk threads to triage
+  (the editor's stance, or a person), never automatic edits. gemma misses more swaps and its
+  clean-page critiques are mostly invalid, so the critic uses the wiki's generator (deepseek).
+- Caveats: 9 + 7 + 9 planted cases, one judge. Omission defects vary in importance (the
+  harness picks the best-evidenced relation it can delete cleanly). Clean-page validity is
+  the judge's opinion, not a human's.

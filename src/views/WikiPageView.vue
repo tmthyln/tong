@@ -8,8 +8,9 @@ import WikiInline from '@/components/wiki/WikiInline.vue'
 import WikiInfobox from '@/components/wiki/WikiInfobox.vue'
 import EvidencePanel, { type EvidenceTarget } from '@/components/wiki/EvidencePanel.vue'
 import ReviewItem from '@/components/wiki/ReviewItem.vue'
+import TalkPanel from '@/components/wiki/TalkPanel.vue'
 import { plainText } from '../../shared/wiki/inline'
-import type { InfoboxValue, StoredSentence, WikiFeedback, WikiRevision } from '../../shared/wiki/types'
+import type { InfoboxValue, StoredSentence, TalkKind, TalkThread, WikiRevision } from '../../shared/wiki/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -140,7 +141,7 @@ function openCitation(id: string) {
   target.value = { kind: 'citation', id }
 }
 function openSentence(section: number, sentence: number) {
-  if (window.getSelection()?.toString()) return // selecting text for feedback, not inspecting
+  if (window.getSelection()?.toString()) return // selecting text to discuss, not inspecting
   target.value = { kind: 'sentence', section, sentence }
   focused.value = `${section}:${sentence}`
 }
@@ -167,9 +168,49 @@ const verdictCounts = computed(() => {
   return c
 })
 
-// ── feedback ──
-const openFeedback = computed(() => (data.value?.feedback ?? []).filter((f) => f.status === 'open'))
-const closedFeedback = computed(() => (data.value?.feedback ?? []).filter((f) => f.status !== 'open'))
+// ── talk ──
+const talk = computed(() => data.value?.talk ?? [])
+const openTalk = computed(() => talk.value.filter((t) => t.status === 'open' || t.status === 'accepted' || t.status === 'outdated'))
+const noteThreads = computed(() => talk.value.filter((t) => t.status === 'open' && t.kind !== 'proposal'))
+const talkOpen = computed({
+  get: () => route.query.talk !== undefined,
+  set: (on: boolean) => {
+    const { talk: _t, ...rest } = route.query
+    router.replace({ query: on ? { ...rest, talk: talkFocus.value ? String(talkFocus.value) : '' } : rest })
+  },
+})
+const talkFocus = ref<number | null>(route.query.talk ? Number(route.query.talk) || null : null)
+function openTalkPanel(threadId: number | null = null) {
+  talkFocus.value = threadId
+  target.value = null
+  talkOpen.value = true
+}
+const openBySection = computed(() => {
+  const m = new Map<number, number>()
+  for (const t of openTalk.value) if (t.sectionOrdinal !== null) m.set(t.sectionOrdinal, (m.get(t.sectionOrdinal) ?? 0) + 1)
+  return m
+})
+function onTalkUpdate(next: TalkThread[]) {
+  if (data.value) data.value = { ...data.value, talk: next }
+}
+async function onIncorporated() {
+  if (!isCurrent.value) await router.replace({ query: { talk: '' } })
+  await load(true)
+  showChanges.value = true
+}
+/** Scroll to the sentence a thread quotes. */
+function focusQuote(section: number | null, quote: string) {
+  const want = quote.replace(/\s+/g, '')
+  for (const [si, sec] of sections.value.entries()) {
+    if (section !== null && sec.ordinal !== section) continue
+    const ti = sec.sentences.findIndex((t) => {
+      const p = plainText(t.md).replace(/\s+/g, '')
+      return p.includes(want.slice(0, 40)) || want.includes(p)
+    })
+    if (ti >= 0) return focusSentence(si, ti)
+  }
+}
+
 const selection = ref<{ quote: string; section: number | null; x: number; y: number } | null>(null)
 function onMouseUp() {
   const sel = window.getSelection()
@@ -184,37 +225,38 @@ function onMouseUp() {
   const rect = range.getBoundingClientRect()
   selection.value = { quote: quote.slice(0, 500), section: host ? Number(host.getAttribute('data-section')) : null, x: rect.right, y: rect.top }
 }
-const feedbackDialog = ref(false)
-const feedbackDraft = ref<{ kind: string; comment: string; quote: string | null; section: number | null }>({ kind: 'correction', comment: '', quote: null, section: null })
-function startFeedback(section: number | null = null, quote: string | null = null) {
-  feedbackDraft.value = { kind: quote ? 'correction' : 'suggestion', comment: '', quote, section }
-  feedbackDialog.value = true
+const threadDialog = ref(false)
+const threadDraft = ref<{ kind: TalkKind; body: string; quote: string | null; section: number | null; askEditor: boolean }>({ kind: 'critique', body: '', quote: null, section: null, askEditor: true })
+function startThread(section: number | null = null, quote: string | null = null) {
+  threadDraft.value = { kind: 'critique', body: '', quote, section, askEditor: true }
+  threadDialog.value = true
   selection.value = null
 }
-const savingFeedback = ref(false)
-async function saveFeedback() {
-  if (!feedbackDraft.value.comment.trim()) return
-  savingFeedback.value = true
+const savingThread = ref(false)
+const talkPanel = ref<InstanceType<typeof TalkPanel> | null>(null)
+async function saveThread() {
+  if (!threadDraft.value.body.trim()) return
+  savingThread.value = true
   try {
-    await api.addFeedback(pageId.value, {
+    const thread = await api.startThread(pageId.value, {
       revisionId: revision.value?.id,
-      sectionOrdinal: feedbackDraft.value.section,
-      quote: feedbackDraft.value.quote,
-      kind: feedbackDraft.value.kind,
-      comment: feedbackDraft.value.comment,
+      sectionOrdinal: threadDraft.value.section,
+      quote: threadDraft.value.quote,
+      kind: threadDraft.value.kind,
+      body: threadDraft.value.body,
     })
-    feedbackDialog.value = false
-    target.value = null
+    threadDialog.value = false
     await load(true)
+    openTalkPanel(thread.id)
+    if (threadDraft.value.askEditor) {
+      await nextTick()
+      await talkPanel.value?.askEditorById(thread.id)
+    }
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
-    savingFeedback.value = false
+    savingThread.value = false
   }
-}
-async function setFeedback(f: WikiFeedback, status: 'open' | 'dismissed') {
-  await api.setFeedbackStatus(f.id, status)
-  await load(true)
 }
 const sectionName = (ordinal: number | null) => (ordinal === null ? null : ordinal === 0 ? 'Lead' : (sections.value.find((s) => s.ordinal === ordinal)?.heading ?? `Section ${ordinal}`))
 
@@ -276,15 +318,19 @@ async function dismissReview(id: number) {
 }
 const MODE_LABEL: Record<string, string> = {
   full: 'generated',
-  feedback: 'applied feedback',
+  feedback: 'addressed talk threads',
   'stale-sections': 'rewrote stale sections',
   update: 'integrated graph changes',
+  talk: 'incorporated talk proposals',
 }
-function revisionReason(r: { mode: string; reviewId: number | null; feedbackIds: number[]; steering: Record<string, string | null> }): string {
+function revisionReason(r: { mode: string; reviewId: number | null; threadIds: number[]; steering: Record<string, string | null> }): string {
   const parts = [r.reviewId && r.mode === 'full' ? 'rewritten after a graph change' : MODE_LABEL[r.mode] ?? r.mode]
   const review = r.reviewId ? reviewById.value.get(r.reviewId) : null
   if (review?.rationale) parts.push(review.rationale)
-  if (r.feedbackIds.length) parts.push(`${r.feedbackIds.length} feedback`)
+  if (r.threadIds.length) {
+    const topics = r.threadIds.map((id) => talk.value.find((t) => t.id === id)?.topic).filter(Boolean)
+    parts.push(topics.length ? `talk: ${topics.map((x) => `“${x}”`).join(', ')}` : `${r.threadIds.length} talk thread${r.threadIds.length === 1 ? '' : 's'}`)
+  }
   if (r.steering.once) parts.push(`“${r.steering.once}”`)
   return parts.join(' · ')
 }
@@ -345,7 +391,7 @@ async function showDiff(revId: number) {
   diffAgainst.value = { revisionNumber: old.revision.revisionNumber, parts: diffWords(old.revision.contentMd, cur.revision.contentMd) }
 }
 async function removePage() {
-  if (!window.confirm('Delete this page and all its revisions and feedback?')) return
+  if (!window.confirm('Delete this page with all its revisions and its talk page?')) return
   await api.deletePage(pageId.value)
   router.push({ name: 'wiki-scope', params: { scopeId: scopeId.value } })
 }
@@ -386,12 +432,14 @@ watch(
         <div class="d-flex ga-1 flex-wrap">
           <v-btn
             size="small"
-            variant="tonal"
-            prepend-icon="mdi-comment-text-outline"
-            :disabled="!canEdit || !revision"
-            @click="startFeedback()"
+            :variant="talkOpen ? 'flat' : 'tonal'"
+            :color="talkOpen ? 'primary' : undefined"
+            prepend-icon="mdi-forum-outline"
+            :disabled="!revision"
+            data-testid="wiki-talk-toggle"
+            @click="talkOpen ? (talkOpen = false) : openTalkPanel()"
           >
-            Feedback
+            Talk{{ openTalk.length ? ` (${openTalk.length})` : '' }}
           </v-btn>
           <v-btn size="small" variant="tonal" prepend-icon="mdi-autorenew" :disabled="!canEdit || busy" data-testid="wiki-regenerate" @click="startRegen('full')">
             Regenerate
@@ -492,9 +540,20 @@ watch(
                   size="x-small"
                   variant="text"
                   class="section-action"
-                  title="Feedback on this section"
-                  @click="startFeedback(sec.ordinal)"
+                  title="Discuss this section"
+                  @click="startThread(sec.ordinal)"
                 />
+                <v-chip
+                  v-if="openBySection.get(sec.ordinal)"
+                  size="x-small"
+                  variant="tonal"
+                  color="primary"
+                  prepend-icon="mdi-forum-outline"
+                  class="ml-1"
+                  :title="`${openBySection.get(sec.ordinal)} open talk thread(s) about this section`"
+                  @click="openTalkPanel()"
+                  >{{ openBySection.get(sec.ordinal) }}</v-chip
+                >
               </h2>
               <div v-if="staleByOrdinal.has(sec.ordinal) && isCurrent" class="stale-note">
                 <v-icon icon="mdi-update" size="x-small" class="mr-1" />
@@ -601,6 +660,26 @@ watch(
               @close="target = null"
               @focus="focusSentence"
             />
+            <TalkPanel
+              v-else-if="talkOpen"
+              ref="talkPanel"
+              :page-id="pageId"
+              :revision="isCurrent ? revision : null"
+              :talk="talk"
+              :can-edit="canEdit"
+              :busy="busy"
+              :cite-numbers="citeNumbers"
+              :resolve-link="resolveLink"
+              :focus-thread-id="talkFocus"
+              @close="talkOpen = false"
+              @update="onTalkUpdate"
+              @incorporated="onIncorporated"
+              @regenerate="startRegen('feedback')"
+              @cite="openCitation"
+              @quote="focusQuote"
+              @link="followLink"
+              @error="(m) => (error = m)"
+            />
             <template v-else>
               <v-card variant="outlined" class="pa-4 mb-3">
                 <div class="text-subtitle-2 mb-2">Checking this page</div>
@@ -613,49 +692,24 @@ watch(
                 </div>
                 <v-switch v-model="showMarks" label="Show verification marks" density="compact" hide-details color="primary" class="mt-1" />
               </v-card>
-              <v-card variant="outlined" class="pa-4">
+              <v-card variant="outlined" class="pa-4 mb-3">
                 <div class="d-flex align-center mb-2">
-                  <div class="text-subtitle-2">Feedback</div>
+                  <div class="text-subtitle-2">Talk</div>
+                  <span class="text-caption text-medium-emphasis ml-2">{{ openTalk.length }} open</span>
                   <v-spacer />
-                  <v-btn
-                    v-if="openFeedback.length"
-                    size="small"
-                    color="primary"
-                    variant="tonal"
-                    prepend-icon="mdi-autorenew"
-                    :disabled="!canEdit || busy"
-                    data-testid="wiki-regenerate-feedback"
-                    @click="startRegen('feedback')"
-                  >
-                    Apply {{ openFeedback.length }}
-                  </v-btn>
+                  <v-btn size="small" variant="tonal" prepend-icon="mdi-forum-outline" @click="openTalkPanel()">Open talk</v-btn>
                 </div>
-                <p v-if="!openFeedback.length" class="text-body-2 text-medium-emphasis">
-                  Select text in the article to comment on it, or use the section’s
-                  <v-icon icon="mdi-comment-plus-outline" size="x-small" /> button. Feedback is applied on the next regeneration.
+                <p v-if="!openTalk.length" class="text-body-2 text-medium-emphasis">
+                  Select text in the article to discuss it, or use a section’s
+                  <v-icon icon="mdi-comment-plus-outline" size="x-small" /> button. The editor agent answers with evidence and can propose a change.
                 </p>
-                <div v-for="f in openFeedback" :key="f.id" class="feedback-item">
-                  <div class="d-flex align-center ga-2">
-                    <v-chip size="x-small" label :color="f.kind === 'correction' ? 'error' : f.kind === 'question' ? 'info' : 'primary'">{{ f.kind }}</v-chip>
-                    <span v-if="sectionName(f.sectionOrdinal)" class="text-caption text-medium-emphasis">{{ sectionName(f.sectionOrdinal) }}</span>
-                    <v-spacer />
-                    <v-btn icon="mdi-close" size="x-small" variant="text" title="Dismiss" :disabled="!canEdit" @click="setFeedback(f, 'dismissed')" />
-                  </div>
-                  <div v-if="f.quote" class="quote">“{{ f.quote }}”</div>
-                  <div class="text-body-2">{{ f.comment }}</div>
-                </div>
-                <v-expansion-panels v-if="closedFeedback.length" variant="accordion" class="mt-2">
-                  <v-expansion-panel :title="`${closedFeedback.length} applied or dismissed`">
-                    <v-expansion-panel-text>
-                      <div v-for="f in closedFeedback" :key="f.id" class="feedback-item closed">
-                        <v-chip size="x-small" label class="mr-1">{{ f.status }}</v-chip>
-                        <span class="text-body-2">{{ f.comment }}</span>
-                        <a v-if="f.status === 'dismissed' && canEdit" href="#" class="ml-2 text-caption" @click.prevent="setFeedback(f, 'open')">reopen</a>
-                      </div>
-                    </v-expansion-panel-text>
-                  </v-expansion-panel>
-                </v-expansion-panels>
-                <div v-if="revision.context?.research?.length" class="mt-3">
+                <a v-for="t in openTalk.slice(0, 4)" :key="t.id" href="#" class="talk-peek text-body-2" @click.prevent="openTalkPanel(t.id)">
+                  <v-icon :icon="t.author?.startsWith('agent:') ? 'mdi-robot-outline' : 'mdi-account-outline'" size="x-small" class="mr-1" />{{ t.topic }}
+                  <v-chip v-if="t.status === 'accepted'" size="x-small" color="success" label class="ml-1">accepted</v-chip>
+                </a>
+              </v-card>
+              <v-card v-if="revision.context?.research?.length || revision.context?.crawl?.length || revision.notes" variant="outlined" class="pa-4">
+                <div v-if="revision.context?.research?.length">
                   <div class="text-caption text-medium-emphasis">How the writer researched this page</div>
                   <div v-for="(r, i) in revision.context.research" :key="i" class="research-step">
                     <span class="text-caption text-medium-emphasis">#{{ r.round }}</span>
@@ -697,44 +751,51 @@ watch(
       prepend-icon="mdi-comment-plus-outline"
       :style="{ left: `${selection.x + 6}px`, top: `${selection.y - 40}px` }"
       @mousedown.prevent
-      @click="startFeedback(selection.section, selection.quote)"
+      @click="startThread(selection.section, selection.quote)"
     >
-      Comment
+      Discuss
     </v-btn>
 
-    <v-dialog v-model="feedbackDialog" max-width="560">
-      <v-card title="Feedback on this page">
+    <v-dialog v-model="threadDialog" max-width="560">
+      <v-card title="Start a talk thread">
         <v-card-text>
-          <div v-if="feedbackDraft.quote" class="quote mb-3">“{{ feedbackDraft.quote }}”</div>
-          <v-btn-toggle v-model="feedbackDraft.kind" mandatory density="compact" color="primary" class="mb-3">
-            <v-btn value="correction">Correction</v-btn>
-            <v-btn value="suggestion">Suggestion</v-btn>
+          <div v-if="threadDraft.quote" class="quote mb-3">“{{ threadDraft.quote }}”</div>
+          <div v-else-if="threadDraft.section !== null" class="text-caption text-medium-emphasis mb-2">About section “{{ sectionName(threadDraft.section) }}”</div>
+          <v-btn-toggle v-model="threadDraft.kind" mandatory density="compact" color="primary" class="mb-3">
+            <v-btn value="critique">Critique</v-btn>
             <v-btn value="question">Question</v-btn>
+            <v-btn value="discussion">Discussion</v-btn>
           </v-btn-toggle>
           <v-textarea
-            v-model="feedbackDraft.comment"
-            :label="feedbackDraft.kind === 'correction' ? 'What is wrong, and what is right?' : feedbackDraft.kind === 'question' ? 'What should the page answer?' : 'What should change?'"
+            v-model="threadDraft.body"
+            :label="threadDraft.kind === 'critique' ? 'What is wrong or missing?' : threadDraft.kind === 'question' ? 'What should the page answer?' : 'What do you want to discuss?'"
             rows="3"
             auto-grow
             autofocus
+            data-testid="wiki-thread-body"
           />
+          <v-checkbox v-model="threadDraft.askEditor" label="Ask the editor agent to answer (and propose a change if needed)" density="compact" hide-details />
           <p class="text-caption text-medium-emphasis">
-            On regeneration the writer looks for passages that support your point (Chinese terms you mention help). A point no passage supports can still appear, cited as an editor note.
+            The editor checks your point against the source passages (Chinese terms you mention help it find them). Nothing changes on the page until a
+            proposal is accepted and incorporated, or the page is regenerated around open threads.
           </p>
         </v-card-text>
         <v-card-actions>
           <v-spacer />
-          <v-btn variant="text" @click="feedbackDialog = false">Cancel</v-btn>
-          <v-btn color="primary" :loading="savingFeedback" :disabled="!feedbackDraft.comment.trim()" @click="saveFeedback">Add</v-btn>
+          <v-btn variant="text" @click="threadDialog = false">Cancel</v-btn>
+          <v-btn color="primary" :loading="savingThread" :disabled="!threadDraft.body.trim()" data-testid="wiki-thread-save" @click="saveThread">Post</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
 
     <v-dialog v-model="regenDialog" max-width="560">
-      <v-card :title="regenMode === 'feedback' ? `Apply ${openFeedback.length} feedback item${openFeedback.length === 1 ? '' : 's'}` : 'Regenerate page'">
+      <v-card :title="regenMode === 'feedback' ? `Regenerate around ${noteThreads.length} open talk thread${noteThreads.length === 1 ? '' : 's'}` : 'Regenerate page'">
         <v-card-text>
           <p class="text-body-2 mb-3">
-            <template v-if="regenMode === 'feedback'">Revises the current text to address the open feedback, keeping citation numbers stable.</template>
+            <template v-if="regenMode === 'feedback'">
+              Revises the current text to address every open critique, question and discussion (with the replies) as editor notes, keeping citation
+              numbers stable. Unlike incorporating a proposal, you don’t see the change before it lands.
+            </template>
             <template v-else>Writes a fresh revision from the current graph and passages. The current revision stays in the history.</template>
           </p>
           <v-textarea v-model="regenInstructions" label="Instructions for this run (optional)" placeholder="e.g. Shorter lead; add a section on his training" rows="2" auto-grow persistent-placeholder />
@@ -949,17 +1010,22 @@ watch(
 .side {
   position: sticky;
   top: 76px;
+  /* Long panels (talk, evidence) scroll on their own instead of running off the screen. */
+  max-height: calc(100vh - 92px);
+  overflow-y: auto;
 }
 .legend > div {
   margin-bottom: 2px;
 }
-.feedback-item {
-  padding: 8px 0;
+.talk-peek {
+  display: block;
+  padding: 4px 0;
   border-top: 1px solid rgba(var(--v-theme-on-surface), 0.08);
+  color: inherit;
+  text-decoration: none;
 }
-.feedback-item.closed {
-  border: none;
-  padding: 2px 0;
+.talk-peek:hover {
+  color: rgb(var(--v-theme-primary));
 }
 .quote {
   font-size: 0.86rem;

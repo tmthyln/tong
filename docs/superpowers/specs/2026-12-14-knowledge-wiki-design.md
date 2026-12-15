@@ -370,3 +370,81 @@ history shows each revision's reason.
   treats them as leaves: it includes them but doesn't expand past them unless
   they are very similar to the subject. So pages may overlap at their edges
   without retelling each other.
+
+## 7. Talk pages (2026-12-15)
+
+Every wiki page gets a talk page: the place where critiques land, people and agents
+comment, and concrete changes are proposed, accepted and folded into the page over
+time. The page itself stays generated and not hand-editable: the talk page is how
+human judgement gets in.
+
+### 7.1 Model
+
+- **Thread** (`wiki_talk_thread`): one topic on one page, optionally anchored to a
+  section and a quote of the revision it was raised against. Kind: `critique`
+  (something is wrong or missing), `question`, `proposal` (starts from a draft), or
+  `discussion`. Status: `open` → `accepted` (a proposal approved) → `incorporated`
+  (in revision N), or `declined`, `resolved` (settled without a change) or
+  `outdated` (the text it was about is gone). Author: a user id or `agent:<role>`.
+  Agent threads carry a `fingerprint` so the same issue is not raised twice.
+- **Post** (`wiki_talk_post`): a comment in a thread. Agents' posts carry a `stance`
+  (agree / disagree / unsure) when they answer a critique. A post can carry a
+  **proposal**: replacement Markdown for one or more sections, in the article
+  dialect (`[E#]` citations, `[[label|display]]` links), plus the base revision,
+  each section's fingerprint at drafting time, any new passages it cites, and its
+  verification (each cited sentence judged like the page itself).
+- Existing feedback becomes threads: `0028` copies `wiki_feedback` rows in, and
+  `POST /page/:id/feedback` is kept as a wrapper that opens a critique thread.
+  Selecting text in the article now starts a thread.
+
+### 7.2 Who posts
+
+| author | when | what |
+|---|---|---|
+| people | any time | threads, replies, accept / decline / resolve |
+| `agent:verifier` | after every revision, no LLM call | one critique per *unsupported* sentence (partial ones are marked on the page already); auto-resolved when a later revision no longer has the sentence |
+| `agent:critic` | on demand (*Ask the critic*) | reads the article against its passages and graph facts; up to 6 critiques (missing / unsupported / contradiction / overreach / unclear / structure), each with section, quote, evidence ids and severity; told the open topics so it does not repeat them |
+| `agent:editor` | on demand per thread (*Ask the editor*) | reads the thread, the section and its sources (plus passages the thread points at); replies with a stance, and when a change is warranted, a proposal |
+| `agent:reviewer` | graph changes (§6.3) | reviews are listed in the talk page as threads (not copied) |
+
+### 7.3 Incorporation
+
+Two ways to turn talk into a revision, both kept:
+
+- **Splice** (`talk` mode): accepted proposals replace their sections verbatim. No
+  generation call, so what was approved is exactly what lands; citation ids stay
+  stable (new passages are merged into the context); section facts are recomputed
+  and the proposal's verdicts kept. A proposal whose section changed since it was
+  drafted (fingerprint mismatch) is refused as outdated and can be redrafted.
+- **Regenerate** (`feedback` mode, as before): open threads become `[U#]` editor
+  notes and the page is regenerated around them. For critiques nobody drafted.
+
+The benchmark (§7.5) made splice the default: it fixes what regeneration fixes, with
+almost no collateral change, and the editor's evidence check keeps false alarms out.
+
+### 7.4 Execution
+
+Critic, editor and incorporation run in `GenerateWikiWorkflow` (they take 10–60 s), as
+`talk` actions next to generation. Verifier threads are synced in `saveDraft`.
+
+### 7.5 Experiment (`npm run eval:wiki -- talk`)
+
+On the benchmark subjects (deepseek, kg-cover pages):
+
+1. **Critic recall on planted defects.** Each page gets two defects: a *swap* (an
+   entity link in a sentence replaced by another entity of the same type from the
+   context: a plausible but false claim with a real citation) and an *omission* (the
+   sentences carrying the subject's best-evidenced relation deleted). The judge
+   decides which critique, if any, addresses each defect. Also counted: critiques on
+   the clean page, judged valid or not against the passages.
+2. **Incorporation.** For each defect, a human-style critique naming it is given to
+   (a) editor proposal + splice and (b) regeneration with a note. Measured: fixed
+   (judge), collateral change (share of sentences outside the target section that
+   changed), whole-page support, cost.
+
+Results (eval/wiki/README.md, "Talk pages"):
+- The critic with hints found 9/9 swaps and 6/7 omissions (3/7 without the hints), but only
+  about half of its critiques of clean pages were valid, so critiques stay threads to triage.
+- Splice and regenerate both fixed every swap. Splice changed 0–2% of other sentences;
+  regeneration changed 4–12%, and 12% even for false alarms. The editor disagreed with all
+  9 false alarms.

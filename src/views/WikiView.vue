@@ -257,7 +257,7 @@ watch(
                 <div class="d-flex align-center ga-2">
                   <v-chip v-if="p.staleSections" size="x-small" color="warning" variant="tonal" prepend-icon="mdi-update">{{ p.staleSections }} stale</v-chip>
                   <v-chip v-if="queuedByPage.get(p.id)" size="x-small" color="warning" variant="tonal" prepend-icon="mdi-source-branch">review</v-chip>
-                  <v-chip v-if="p.openFeedback" size="x-small" color="info" variant="tonal" prepend-icon="mdi-comment-outline">{{ p.openFeedback }}</v-chip>
+                  <v-chip v-if="p.openTalk" size="x-small" color="info" variant="tonal" prepend-icon="mdi-forum-outline" :title="`${p.openTalk} open talk thread(s)`">{{ p.openTalk }}</v-chip>
                   <v-chip v-if="p.orphaned" size="x-small" color="error" variant="tonal">entity gone</v-chip>
                   <v-chip v-if="p.status !== 'ready'" size="x-small" :color="statusColor[p.status]" variant="tonal">
                     <v-progress-circular v-if="p.status === 'generating'" indeterminate size="10" width="1" class="mr-1" />{{ p.status }}

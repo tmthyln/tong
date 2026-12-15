@@ -7,6 +7,8 @@
  * - reviewIds: per change review, assess (none / revise / rewrite), then apply
  *   it when the scope's review policy allows (or `approved` says the user did):
  *   revise → an `update` revision, rewrite → a full one. Otherwise it is queued.
+ * - talk: the critic reviews pages (critiques become talk threads; with
+ *   draftCritiques the editor then answers each), the editor answers threads.
  */
 import { WorkflowEntrypoint, WorkflowStep, WorkflowEvent } from 'cloudflare:workers'
 import { workersAiClient, type LlmClient } from '../lib/extraction/llm'
@@ -14,6 +16,7 @@ import { embedText } from '../lib/embedding'
 import { draftPage, saveDraft, verifyDraft, type PageDraft } from '../lib/wiki/pipeline'
 import { assessReview, autoApplies, REVIEW_MODEL } from '../lib/wiki/review'
 import { getConfig, getPage, getRevision, getReview, setPageStatus, updateReview, type GenerationMode } from '../lib/wiki/store'
+import { respondToThread, runCritic } from '../lib/wiki/talk-agents'
 
 export interface GenerateWikiParams {
   scopeId: number
@@ -26,6 +29,10 @@ export interface GenerateWikiParams {
   reviewIds?: number[]
   /** The user approved these reviews' decisions: apply without re-assessing. */
   approved?: boolean
+  /** feedback mode: the talk threads to address (default: every open one). */
+  threadIds?: number[]
+  /** Talk agents: critic on pages, editor on threads. */
+  talk?: { critic?: number[]; editor?: number[]; draftCritiques?: boolean }
   userId: string | null
 }
 
@@ -33,13 +40,13 @@ const LLM_RETRIES = { retries: { limit: 3, delay: '10 seconds', backoff: 'expone
 
 export class GenerateWikiWorkflow extends WorkflowEntrypoint<Env, GenerateWikiParams> {
   async run(event: WorkflowEvent<GenerateWikiParams>, step: WorkflowStep) {
-    const { pageIds, mode, instructions, sections, userId, reviewIds = [], approved } = event.payload
+    const { pageIds, mode, instructions, sections, userId, reviewIds = [], approved, threadIds, talk } = event.payload
     const client = workersAiClient(this.env.AI)
     const results: Array<{ pageId?: number; reviewId?: number; revisionId?: number; decision?: string; error?: string }> = []
 
     for (const pageId of pageIds) {
       try {
-        const revisionId = await this.generate(step, client, `${pageId}`, { pageId, mode, instructions, sections: sections?.[String(pageId)] }, userId)
+        const revisionId = await this.generate(step, client, `${pageId}`, { pageId, mode, instructions, sections: sections?.[String(pageId)], threadIds }, userId)
         results.push({ pageId, revisionId })
       } catch (err) {
         results.push({ pageId, error: err instanceof Error ? err.message : String(err) })
@@ -90,6 +97,23 @@ export class GenerateWikiWorkflow extends WorkflowEntrypoint<Env, GenerateWikiPa
         results.push({ reviewId, error: msg })
       }
     }
+    const editorQueue = [...(talk?.editor ?? [])]
+    for (const pageId of talk?.critic ?? []) {
+      try {
+        const opened = await step.do(`critic-${pageId}`, LLM_RETRIES, async () => (await runCritic(this.env.DB, client, { pageId })).map((t) => t.id))
+        results.push({ pageId, decision: `critic: ${opened.length} threads` })
+        if (talk?.draftCritiques) editorQueue.push(...opened)
+      } catch (err) {
+        results.push({ pageId, error: err instanceof Error ? err.message : String(err) })
+      }
+    }
+    for (const threadId of editorQueue) {
+      try {
+        await step.do(`editor-${threadId}`, LLM_RETRIES, async () => (await respondToThread(this.env.DB, client, { threadId })).id)
+      } catch (err) {
+        results.push({ error: `thread ${threadId}: ${err instanceof Error ? err.message : String(err)}` })
+      }
+    }
     return { results }
   }
 
@@ -98,7 +122,7 @@ export class GenerateWikiWorkflow extends WorkflowEntrypoint<Env, GenerateWikiPa
     step: WorkflowStep,
     client: LlmClient,
     tag: string,
-    req: { pageId: number; mode: GenerationMode; instructions?: string | null; sections?: number[]; reviewId?: number },
+    req: { pageId: number; mode: GenerationMode; instructions?: string | null; sections?: number[]; reviewId?: number; threadIds?: number[] },
     userId: string | null,
   ): Promise<number> {
     const { pageId } = req

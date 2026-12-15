@@ -1,14 +1,14 @@
 /**
  * D1 persistence for the wiki: config, pages, immutable revisions + sections,
- * feedback. Pure SQL over a D1Database so routes, the workflow and the eval
+ * reviews (talk threads live in talk.ts). Pure SQL over a D1Database so routes, the workflow and the eval
  * share it.
  */
 import { DEFAULT_EXCLUDED_TYPES } from './selection'
 import { DEFAULT_STRATEGY, STRATEGIES, type ContextStrategy, type WikiContext } from './context'
 import type { InfoboxRow } from './infobox'
 import type { FactRef } from './facts'
-import type { WikiConfig, PageStatus, GenerationMode, WikiPage, StoredSentence, StoredSection, WikiRevision, WikiFeedback, RevisionSummary, WikiReview, PageDelta, ReviewDecision, ReviewStatus } from '../../../shared/wiki/types'
-export type { WikiConfig, PageStatus, GenerationMode, WikiPage, StoredSentence, StoredSection, WikiRevision, WikiFeedback, RevisionSummary, WikiReview, PageDelta, ReviewDecision, ReviewStatus }
+import type { WikiConfig, PageStatus, GenerationMode, WikiPage, StoredSentence, StoredSection, WikiRevision, RevisionSummary, WikiReview, PageDelta, ReviewDecision, ReviewStatus } from '../../../shared/wiki/types'
+export type { WikiConfig, PageStatus, GenerationMode, WikiPage, StoredSentence, StoredSection, WikiRevision, RevisionSummary, WikiReview, PageDelta, ReviewDecision, ReviewStatus }
 
 const now = () => new Date().toISOString()
 const json = <T>(s: string | null | undefined, fallback: T): T => {
@@ -156,7 +156,8 @@ export interface NewRevision {
   strategy: string
   model: string
   steering: Record<string, string | null>
-  feedbackIds: number[]
+  /** Talk threads addressed (notes) or incorporated (proposals): marked incorporated in this revision. */
+  threadIds: number[]
   notes: string | null
   usage: Record<string, unknown>
   createdBy: string | null
@@ -182,7 +183,7 @@ export async function saveRevision(db: D1Database, rev: NewRevision): Promise<nu
       rev.strategy,
       rev.model,
       JSON.stringify(rev.steering),
-      JSON.stringify(rev.feedbackIds),
+      JSON.stringify(rev.threadIds),
       rev.notes,
       JSON.stringify(rev.usage),
       rev.createdBy,
@@ -197,11 +198,14 @@ export async function saveRevision(db: D1Database, rev: NewRevision): Promise<nu
       .bind(id, s.ordinal, s.heading, s.md, JSON.stringify(s.sentences), JSON.stringify(s.facts)),
   )
   stmts.push(db.prepare(`UPDATE wiki_page SET current_revision_id = ?, status = 'ready', error = NULL, date_modified = ? WHERE id = ?`).bind(id, now(), rev.pageId))
-  if (rev.feedbackIds.length) {
+  if (rev.threadIds.length) {
     stmts.push(
       db
-        .prepare(`UPDATE wiki_feedback SET status = 'applied', applied_revision_id = ? WHERE status = 'open' AND id IN (${rev.feedbackIds.map(() => '?').join(', ')})`)
-        .bind(id, ...rev.feedbackIds),
+        .prepare(
+          `UPDATE wiki_talk_thread SET status = 'incorporated', incorporated_revision_id = ?, date_updated = ?
+           WHERE status IN ('open', 'accepted') AND id IN (${rev.threadIds.map(() => '?').join(', ')})`,
+        )
+        .bind(id, now(), ...rev.threadIds),
     )
   }
   await db.batch(stmts)
@@ -219,6 +223,7 @@ interface RevisionRow {
   strategy: string
   model: string
   steering_json: string
+  /** Talk thread ids (named for the feedback it replaced; migration 0028 kept the ids). */
   feedback_ids_json: string
   notes: string | null
   usage_json: string
@@ -245,7 +250,7 @@ export async function getRevision(db: D1Database, revisionId: number): Promise<W
     strategy: r.strategy,
     model: r.model,
     steering: json(r.steering_json, {}),
-    feedbackIds: json(r.feedback_ids_json, []),
+    threadIds: json(r.feedback_ids_json, []),
     notes: r.notes,
     usage: json(r.usage_json, {}),
     createdBy: r.created_by,
@@ -276,7 +281,7 @@ export async function listRevisions(db: D1Database, pageId: number): Promise<Rev
     reviewId: r.review_id ?? null,
     model: r.model,
     strategy: r.strategy,
-    feedbackIds: json(r.feedback_ids_json, []),
+    threadIds: json(r.feedback_ids_json, []),
     steering: json(r.steering_json, {}),
     createdBy: r.created_by,
     dateCreated: r.date_created,
@@ -294,62 +299,6 @@ export async function currentSectionFacts(db: D1Database, scopeId: number) {
     .bind(scopeId)
     .all<{ page_id: number; ordinal: number; heading: string | null; facts_json: string }>()
   return rows.results.map((r) => ({ pageId: r.page_id, ordinal: r.ordinal, heading: r.heading, facts: json<FactRef[]>(r.facts_json, []) }))
-}
-
-// ── feedback ────────────────────────────────────────────────────────────────
-
-interface FeedbackRow {
-  id: number
-  page_id: number
-  revision_id: number | null
-  section_ordinal: number | null
-  quote: string | null
-  kind: string
-  comment: string
-  status: string
-  applied_revision_id: number | null
-  created_by: string | null
-  date_created: string
-}
-
-const toFeedback = (r: FeedbackRow): WikiFeedback => ({
-  id: r.id,
-  pageId: r.page_id,
-  revisionId: r.revision_id,
-  sectionOrdinal: r.section_ordinal,
-  quote: r.quote,
-  kind: r.kind,
-  comment: r.comment,
-  status: r.status as WikiFeedback['status'],
-  appliedRevisionId: r.applied_revision_id,
-  createdBy: r.created_by,
-  dateCreated: r.date_created,
-})
-
-export async function addFeedback(
-  db: D1Database,
-  f: { pageId: number; revisionId: number | null; sectionOrdinal: number | null; quote: string | null; kind: string; comment: string; createdBy: string | null },
-): Promise<WikiFeedback> {
-  const r = await db
-    .prepare(
-      `INSERT INTO wiki_feedback (page_id, revision_id, section_ordinal, quote, kind, comment, status, created_by, date_created)
-       VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?) RETURNING *`,
-    )
-    .bind(f.pageId, f.revisionId, f.sectionOrdinal, f.quote, f.kind, f.comment, f.createdBy, now())
-    .first<FeedbackRow>()
-  return toFeedback(r!)
-}
-
-export async function listFeedback(db: D1Database, pageId: number, status?: WikiFeedback['status']): Promise<WikiFeedback[]> {
-  const rows = status
-    ? await db.prepare('SELECT * FROM wiki_feedback WHERE page_id = ? AND status = ? ORDER BY id').bind(pageId, status).all<FeedbackRow>()
-    : await db.prepare('SELECT * FROM wiki_feedback WHERE page_id = ? ORDER BY id DESC').bind(pageId).all<FeedbackRow>()
-  return rows.results.map(toFeedback)
-}
-
-export async function setFeedbackStatus(db: D1Database, id: number, status: WikiFeedback['status']): Promise<boolean> {
-  const r = await db.prepare('UPDATE wiki_feedback SET status = ? WHERE id = ?').bind(status, id).run()
-  return (r.meta.changes ?? 0) > 0
 }
 
 // ── change propagation: scope snapshots and reviews ─────────────────────────

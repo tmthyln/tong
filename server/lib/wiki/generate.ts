@@ -73,8 +73,8 @@ function entityLine(e: ContextEntity): string {
   return `- ${e.label} | ${e.type}${extra ? ` | ${extra}` : ''}${e.hasPage ? ' | OWN PAGE' : ''}`
 }
 
-export function userPrompt(req: GenerationRequest): string {
-  const { context } = req
+/** The source blocks every wiki prompt shares: subject, entities (link labels), graph facts, passages (or a digest). */
+export function sourceBlocks(context: WikiContext, opts: { digest?: string } = {}): string[] {
   const byId = new Map(context.entities.map((e) => [e.id, e]))
   const subject = byId.get(context.subjectId)!
   const parts: string[] = []
@@ -88,13 +88,20 @@ export function userPrompt(req: GenerationRequest): string {
         .join('\n')}`,
     )
   }
-  if (req.digest) {
+  if (opts.digest) {
     parts.push(
-      `RESEARCH NOTES (taken from the source passages; the [E#] ids after each note are the passages that support it: cite those ids, and only for what the note says):\n${req.digest}`,
+      `RESEARCH NOTES (taken from the source passages; the [E#] ids after each note are the passages that support it: cite those ids, and only for what the note says):\n${opts.digest}`,
     )
   } else {
     parts.push(`SOURCE PASSAGES:\n${context.passages.map((p) => `[${p.id}] 《${p.documentTitle}》\n${p.text.trim()}`).join('\n\n')}`)
   }
+  return parts
+}
+
+export function userPrompt(req: GenerationRequest): string {
+  const { context } = req
+  const subject = context.entities.find((e) => e.id === context.subjectId)!
+  const parts = sourceBlocks(context, { digest: req.digest })
   if (context.notes.length) {
     parts.push(
       `EDITOR NOTES (reader feedback on the previous revision):\n${context.notes
