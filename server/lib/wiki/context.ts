@@ -14,6 +14,7 @@
  * the located evidence quotes of the facts they support.
  */
 import { loadChunks, neighboursOf, relationsOf, type ChunkText, type ScopeGraph, type WikiRelation } from './graph'
+import { crawlGraph, type ChunkVectors, type CrawlResult } from './crawl'
 import { STRATEGIES } from '../../../shared/wiki/types'
 export { STRATEGIES }
 import type { ContextStrategy, ContextEntity, ContextFact, Span, ContextPassage, EditorNote, WikiContext } from '../../../shared/wiki/types'
@@ -30,7 +31,14 @@ export interface AssembleOptions {
   /** Chunks that must be included first (e.g. found from feedback terms). */
   extraChunkIds?: number[]
   notes?: EditorNote[]
+  /** Chunk embeddings (kg-crawl similarity; co-occurrence when absent). */
+  vectors?: ChunkVectors
+  /** Entities that have their own page: crawl boundaries, marked for the writer. */
+  pagedEntityIds?: Set<number>
+  excludedTypes?: string[]
 }
+
+const MAX_CRAWL_FACTS = 60
 
 const MAX_CONTEXT_ENTITIES = 80
 const MAX_TWO_HOP_FACTS = 30
@@ -54,8 +62,15 @@ export async function assembleContext(
       ? graph.relations.filter((r) => r.from !== subjectId && r.to !== subjectId && neighbours.has(r.from) && neighbours.has(r.to)).slice(0, MAX_TWO_HOP_FACTS)
       : []
 
+  const crawl: CrawlResult | null =
+    strategy === 'kg-crawl'
+      ? await crawlGraph(graph, subjectId, { vectors: opts.vectors, boundaries: opts.pagedEntityIds, excludedTypes: opts.excludedTypes })
+      : null
+  const crawlRelations = crawl?.relations.slice(0, MAX_CRAWL_FACTS) ?? []
+
   // Candidate chunk ids, by role.
   const mentionChunks = unique(subject.mentions.map((m) => m.chunkId))
+  const crawlChunks = unique(crawlRelations.flatMap((r) => r.evidence.flatMap((e) => e.chunkIds)))
   const factChunks = unique(oneHop.flatMap((r) => r.evidence.flatMap((e) => e.chunkIds)))
   const twoHopChunks = unique(twoHop.flatMap((r) => r.evidence.flatMap((e) => e.chunkIds)))
   const semanticChunks =
@@ -63,7 +78,7 @@ export async function assembleContext(
       ? (await opts.retrieve(semanticQuery(subject.label, subject.aliases.map((a) => a.text), subject.type), 50)).filter((id) => graph.chunks.has(id))
       : []
   const extra = (opts.extraChunkIds ?? []).filter((id) => graph.chunks.has(id))
-  const texts = await loadChunks(db, [...mentionChunks, ...factChunks, ...twoHopChunks, ...semanticChunks, ...extra])
+  const texts = await loadChunks(db, [...mentionChunks, ...factChunks, ...twoHopChunks, ...semanticChunks, ...crawlChunks, ...extra])
   const len = (id: number) => texts.get(id)?.content.length ?? 0
 
   const picked = new Map<number, string>()
@@ -97,8 +112,23 @@ export async function assembleContext(
       break
     }
     case 'kg-cover':
+    case 'agentic': // the agentic writer starts from a kg-cover context (research.ts adds to it)
       for (const id of greedyCover(subject.mentions, oneHop, texts, docOf, budget - used)) take(id, 'cover')
       break
+    case 'kg-crawl': {
+      // First appearance and one mention per document, then evidence by crawl score per character.
+      if (subject.mentions[0]) take(subject.mentions[0].chunkId, 'mention')
+      const seenDocs = new Set<number>()
+      for (const m of subject.mentions) if (!seenDocs.has(m.documentId) && seenDocs.add(m.documentId)) take(m.chunkId, 'mention')
+      const score = new Map<number, number>()
+      for (const r of crawlRelations) {
+        const chunks = unique([...r.evidence].sort((a, b) => a.chunkIds.length - b.chunkIds.length).flatMap((e) => e.chunkIds)).slice(0, 2)
+        for (const c of chunks) score.set(c, (score.get(c) ?? 0) + r.score)
+      }
+      for (const c of mentionChunks) score.set(c, (score.get(c) ?? 0) + 0.05)
+      for (const [id] of [...score].sort((a, b) => b[1] / (len(b[0]) + 80) - a[1] / (len(a[0]) + 80))) take(id, 'crawl')
+      break
+    }
   }
 
   // Entities: subject, neighbours (graph strategies), then whoever the passages mention.
@@ -108,7 +138,7 @@ export async function assembleContext(
     const n = e.mentions.filter((m) => pickedIds.has(m.chunkId)).length
     if (n > 0) mentionedIn.set(e.id, n)
   }
-  const graphStrategy = strategy.startsWith('kg-')
+  const graphStrategy = strategy.startsWith('kg-') || strategy === 'agentic'
   const tie = new Map<number, number>()
   for (const r of oneHop) {
     const other = r.from === subjectId ? r.to : r.from
@@ -117,13 +147,25 @@ export async function assembleContext(
   const entityIds = unique([
     subjectId,
     // Neighbours by how much evidence ties them to the subject.
-    ...(graphStrategy ? [...neighbours].sort((a, b) => (tie.get(b) ?? 0) - (tie.get(a) ?? 0) || a - b) : []),
+    ...(crawl
+      ? [...crawl.nodes.values()].sort((a, b) => b.priority - a.priority).map((n) => n.id)
+      : graphStrategy
+        ? [...neighbours].sort((a, b) => (tie.get(b) ?? 0) - (tie.get(a) ?? 0) || a - b)
+        : []),
     ...[...mentionedIn].sort((a, b) => b[1] - a[1]).map(([id]) => id),
   ]).slice(0, MAX_CONTEXT_ENTITIES)
   const inContext = new Set(entityIds)
   const entities: ContextEntity[] = entityIds.map((id) => {
     const e = graph.entities.get(id)!
-    return { id, label: e.label, type: e.type, preferredTranslation: e.preferredTranslation, aliases: e.aliases.slice(0, 6).map((a) => a.text), mentions: e.mentions.length }
+    return {
+      id,
+      label: e.label,
+      type: e.type,
+      preferredTranslation: e.preferredTranslation,
+      aliases: e.aliases.slice(0, 6).map((a) => a.text),
+      mentions: e.mentions.length,
+      ...(id !== subjectId && opts.pagedEntityIds?.has(id) ? { hasPage: true } : {}),
+    }
   })
 
   // Passages in reading order.
@@ -157,7 +199,10 @@ export async function assembleContext(
     passageIds: unique(r.evidence.flatMap((e) => e.chunkIds).map((id) => passageIdOf.get(id)).filter((x): x is string => !!x)),
     hop,
   })
-  const facts = graphStrategy ? [...oneHop.map((r) => toFact(r, 1)), ...twoHop.map((r) => toFact(r, 2))].filter((f) => inContext.has(f.from) && inContext.has(f.to)) : []
+  const shownRelations: Array<[WikiRelation, 1 | 2]> = crawl
+    ? crawlRelations.map((r) => [r, r.from === subjectId || r.to === subjectId ? 1 : 2])
+    : [...oneHop.map((r): [WikiRelation, 1 | 2] => [r, 1]), ...twoHop.map((r): [WikiRelation, 1 | 2] => [r, 2])]
+  const facts = graphStrategy ? shownRelations.map(([r, hop]) => toFact(r, hop)).filter((f) => inContext.has(f.from) && inContext.has(f.to)) : []
 
   const coveredDocs = new Set(subject.mentions.filter((m) => pickedIds.has(m.chunkId)).map((m) => m.documentId))
   const coveredFacts = oneHop.filter((r) => r.evidence.some((e) => e.chunkIds.some((id) => pickedIds.has(id)))).length
@@ -169,6 +214,9 @@ export async function assembleContext(
     passages,
     notes: opts.notes ?? [],
     subjectFactKeys: oneHop.map((r) => r.key),
+    ...(crawl
+      ? { crawl: [...crawl.nodes.values()].map((n) => ({ id: n.id, priority: +n.priority.toFixed(4), depth: n.depth, similarity: +n.similarity.toFixed(3), expanded: n.expanded })) }
+      : {}),
     stats: {
       chars: used,
       budgetChars: budget,

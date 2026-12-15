@@ -105,7 +105,7 @@ export class GenerateWikiWorkflow extends WorkflowEntrypoint<Env, GenerateWikiPa
     try {
       await step.do(`start-${tag}`, async () => setPageStatus(this.env.DB, pageId, 'generating'))
       const draft = await step.do(`draft-${tag}`, LLM_RETRIES, async () => {
-        const d = await draftPage(this.env.DB, req, { client, retrieve: (q, k) => this.retrieve(q, k) })
+        const d = await draftPage(this.env.DB, req, { client, retrieve: (q, k) => this.retrieve(q, k), vectors: (ids) => this.vectors(ids) })
         return JSON.parse(JSON.stringify(d)) as PageDraft
       })
       const verified = await step.do(`verify-${tag}`, LLM_RETRIES, async () => JSON.parse(JSON.stringify(await verifyDraft(client, draft))) as PageDraft)
@@ -115,6 +115,16 @@ export class GenerateWikiWorkflow extends WorkflowEntrypoint<Env, GenerateWikiPa
       await step.do(`fail-${tag}`, async () => setPageStatus(this.env.DB, pageId, 'failed', msg.slice(0, 500)))
       throw err
     }
+  }
+
+  /** Stored chunk embeddings (Vectorize getByIds, 20 per call). */
+  private async vectors(chunkIds: number[]): Promise<Map<number, number[]>> {
+    const out = new Map<number, number[]>()
+    for (let i = 0; i < chunkIds.length; i += 20) {
+      const got = await this.env.CHUNK_VECTORS.getByIds(chunkIds.slice(i, i + 20).map(String))
+      for (const v of got) if (v.values) out.set(Number(v.id), Array.from(v.values as ArrayLike<number>))
+    }
+    return out
   }
 
   /** Semantic strategy: nearest chunk vectors to the query (scope filtering happens in assembleContext). */

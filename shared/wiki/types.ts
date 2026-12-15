@@ -3,7 +3,7 @@
  * and the client (src/views/Wiki*.vue). Pure types + constants: no D1, no DOM.
  */
 
-export const STRATEGIES = ['mentions', 'semantic', 'kg-1hop', 'kg-2hop', 'kg-cover'] as const
+export const STRATEGIES = ['mentions', 'semantic', 'kg-1hop', 'kg-2hop', 'kg-cover', 'kg-crawl', 'agentic'] as const
 export type ContextStrategy = (typeof STRATEGIES)[number]
 
 export interface ContextEntity {
@@ -13,6 +13,8 @@ export interface ContextEntity {
   preferredTranslation: string | null
   aliases: string[]
   mentions: number
+  /** Has its own wiki page: the writer keeps it to a sentence or two plus a link. */
+  hasPage?: boolean
 }
 
 export interface ContextFact {
@@ -67,6 +69,10 @@ export interface WikiContext {
   notes: EditorNote[]
   /** Keys of every relation of the subject in the graph at assembly time (shown or not), for "new facts". */
   subjectFactKeys?: string[]
+  /** kg-crawl: visited nodes with their crawl priority and depth (inspector / debugging). */
+  crawl?: Array<{ id: number; priority: number; depth: number; similarity: number; expanded: boolean }>
+  /** agentic: the writer's research requests and what each returned. */
+  research?: Array<{ round: number; tool: string; args: Record<string, string>; reason?: string; passageIds: string[]; note?: string }>
   stats: {
     chars: number
     budgetChars: number

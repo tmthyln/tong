@@ -655,6 +655,28 @@ watch(
                     </v-expansion-panel-text>
                   </v-expansion-panel>
                 </v-expansion-panels>
+                <div v-if="revision.context?.research?.length" class="mt-3">
+                  <div class="text-caption text-medium-emphasis">How the writer researched this page</div>
+                  <div v-for="(r, i) in revision.context.research" :key="i" class="research-step">
+                    <span class="text-caption text-medium-emphasis">#{{ r.round }}</span>
+                    <code>{{ r.tool }}</code>
+                    <span class="zh">{{ Object.values(r.args).join(' · ') }}</span>
+                    <span v-if="r.passageIds.length">
+                      →
+                      <a v-for="id in r.passageIds" :key="id" href="#" class="mr-1" @click.prevent="openCitation(id)">{{ citeNumbers[id] ? `[${citeNumbers[id]}]` : id }}</a>
+                    </span>
+                    <span v-else class="text-caption text-medium-emphasis"> → {{ r.note ?? 'nothing new' }}</span>
+                    <div v-if="r.reason" class="text-caption text-medium-emphasis">{{ r.reason }}</div>
+                  </div>
+                </div>
+                <div v-if="revision.context?.crawl?.length" class="mt-3">
+                  <div class="text-caption text-medium-emphasis">Graph crawl ({{ revision.context.crawl.length }} entities; ○ = boundary, has its own page)</div>
+                  <div class="crawl">
+                    <span v-for="n in [...revision.context.crawl].sort((a, b) => b.priority - a.priority).slice(0, 24)" :key="n.id" class="zh" :title="`depth ${n.depth} · similarity ${n.similarity}`">
+                      {{ n.expanded ? '' : '○' }}{{ data?.links[n.id]?.label ?? n.id }}<sub>{{ n.depth }}</sub>
+                    </span>
+                  </div>
+                </div>
                 <div v-if="revision.notes" class="mt-3">
                   <div class="text-caption text-medium-emphasis">Generator’s notes on this revision</div>
                   <div class="text-body-2 notes">{{ revision.notes }}</div>
@@ -948,6 +970,16 @@ watch(
 }
 .notes {
   white-space: pre-wrap;
+}
+.research-step {
+  font-size: 0.82rem;
+  padding: 3px 0;
+}
+.crawl {
+  font-size: 0.82rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
 }
 .selection-btn {
   position: fixed;

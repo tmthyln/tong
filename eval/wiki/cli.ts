@@ -30,8 +30,12 @@ import { citationMetrics, verifyArticle } from '../../server/lib/wiki/verify'
 import { embedTexts } from '../../server/lib/embedding'
 import { addUsage, neuronsToUsd, type LlmClient } from '../../server/lib/extraction/llm'
 import { assembleMapReduce } from '../../server/lib/wiki/mapreduce'
+import { researchContext } from '../../server/lib/wiki/research'
+import { AGENTIC_START_CHARS } from '../../server/lib/wiki/pipeline'
+import type { ChunkVectors } from '../../server/lib/wiki/crawl'
 
 const ROOT = 'eval/wiki'
+const EXCLUDED = ['STATE', 'TIME.ABSOLUTE', 'TIME.INTERVAL']
 const DATA = join(ROOT, 'data')
 const RESULTS = join(ROOT, 'results')
 const DB_PATH = join(DATA, 'd1.sqlite')
@@ -86,7 +90,7 @@ function fileD1(path: string): D1Database {
 
 // ── semantic retriever: in-memory cosine over embeddinggemma vectors (cached) ─
 
-async function semanticRetriever(db: D1Database, graph: ScopeGraph, rawRun: (m: string, a: Record<string, unknown>) => Promise<unknown>) {
+async function embeddingTools(db: D1Database, graph: ScopeGraph, rawRun: (m: string, a: Record<string, unknown>) => Promise<unknown>) {
   const env = { AI: { run: rawRun } } as unknown as Env
   const ids = [...graph.chunks.keys()].sort((a, b) => a - b)
   const texts = new Map<number, string>()
@@ -105,7 +109,8 @@ async function semanticRetriever(db: D1Database, graph: ScopeGraph, rawRun: (m: 
     batch.forEach((id, j) => vs[j] && vectors.set(id, vs[j]))
   }
   const norm = (v: number[]) => Math.sqrt(v.reduce((s, x) => s + x * x, 0)) || 1
-  return async (query: string, topK: number) => {
+  const chunkVectors = async (ids: number[]) => new Map(ids.filter((id) => vectors.has(id)).map((id) => [id, vectors.get(id)!]))
+  const retrieve = async (query: string, topK: number) => {
     const [q] = await embedTexts(env, [query], 'query')
     if (!q) return []
     const qn = norm(q)
@@ -115,6 +120,7 @@ async function semanticRetriever(db: D1Database, graph: ScopeGraph, rawRun: (m: 
       .slice(0, topK)
       .map(([id]) => id)
   }
+  return { retrieve, chunkVectors }
 }
 
 // ── metrics ─────────────────────────────────────────────────────────────────
@@ -146,6 +152,8 @@ interface Row {
   completionTokens?: number
   usd?: number
   latencyMs?: number
+  /** agentic: research requests made. */
+  research?: number
   words?: number
   sections?: number
   links?: number
@@ -169,6 +177,8 @@ async function runOne(
   gen: LlmClient,
   judgeClient: LlmClient,
   retrieve: (q: string, k: number) => Promise<number[]>,
+  vectors: ChunkVectors | undefined,
+  paged: Set<number> | undefined,
 ): Promise<Omit<Row, 'subject' | 'subjectId' | 'strategy' | 'model' | 'rep'>> {
   let context: WikiContext
   let digest: string | undefined
@@ -177,14 +187,19 @@ async function runOne(
     const mr = await assembleMapReduce(db, graph, subjectId, gen, { model })
     ;({ context, digest } = mr)
     mapUsage = mr.usage
+  } else if (strategy === 'agentic') {
+    const start = await assembleContext(db, graph, subjectId, { strategy, budgetChars: AGENTIC_START_CHARS, retrieve, pagedEntityIds: paged })
+    const r = await researchContext(db, graph, start, gen, { model, retrieve, maxChars: budget + AGENTIC_START_CHARS })
+    context = r.context
+    mapUsage = r.usage
   } else {
-    context = await assembleContext(db, graph, subjectId, { strategy, budgetChars: budget, retrieve })
+    context = await assembleContext(db, graph, subjectId, { strategy, budgetChars: budget, retrieve, vectors, pagedEntityIds: paged, excludedTypes: EXCLUDED })
   }
   const gres = await generateArticle(gen, { context, language: 'en', digest }, { model })
   const res = mapUsage ? { ...gres, usage: addUsage(gres.usage, mapUsage) } : gres
   const parsed = parseArticle(res.content!, {
     validCitations: new Set(context.passages.map((p) => p.id)),
-    resolveLink: linkResolver(graph, context, ['STATE', 'TIME.ABSOLUTE', 'TIME.INTERVAL']),
+    resolveLink: linkResolver(graph, context, EXCLUDED),
   })
   const v = await verifyArticle(judgeClient, parsed.sections, context.passages, [], { model: judge })
   const metrics = citationMetrics(parsed.sections, v.verdicts)
@@ -209,6 +224,7 @@ async function runOne(
     coverage: factCoverage(graph, subjectId, parsed.sections),
     judgeErrors: v.errors.length ? v.errors : undefined,
     unsupported,
+    research: context.research?.length,
   }
 }
 
@@ -333,7 +349,11 @@ async function run() {
 
   const cacheDir = join(DATA, 'cache')
   const base = cachedClients({ dir: cacheDir, fresh })
-  const retrieve = strategies.includes('semantic') ? await semanticRetriever(db, graph, base.rawRun) : async () => []
+  const needsEmbeddings = strategies.some((x) => x === 'semantic' || x === 'kg-crawl' || x === 'agentic')
+  const tools = needsEmbeddings ? await embeddingTools(db, graph, base.rawRun) : null
+  const retrieve = tools?.retrieve ?? (async () => [])
+  // --boundaries: pretend every subject already has a page (tests the page-boundary rule).
+  const paged = flags.has('boundaries') ? new Set(subjects.map((s) => s.entityId)) : undefined
 
   const jobs = []
   for (let rep = 0; rep < reps; rep++) for (const model of models) for (const strategy of strategies) for (const s of subjects) jobs.push({ rep, model, strategy, s })
@@ -344,7 +364,7 @@ async function run() {
     const judgeClient = cachedClients({ dir: cacheDir, fresh }).client // judge verdicts are not replicated
     const row: Row = { subject: s.label, subjectId: s.entityId, strategy, model, rep }
     try {
-      Object.assign(row, await runOne(db, graph, s.entityId, strategy, model, judge, budget, c.client, judgeClient, retrieve))
+      Object.assign(row, await runOne(db, graph, s.entityId, strategy, model, judge, budget, c.client, judgeClient, retrieve, tools?.chunkVectors, paged))
     } catch (err) {
       row.error = err instanceof Error ? err.message : String(err)
     }

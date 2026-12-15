@@ -10,6 +10,11 @@
  */
 import { addUsage, type ChatUsage, type LlmClient } from '../extraction/llm'
 import { assembleContext, type ContextPassage, type ContextStrategy, type EditorNote, type WikiContext } from './context'
+import type { ChunkVectors } from './crawl'
+import { researchContext } from './research'
+
+/** Starting context of the agentic writer, before research. */
+export const AGENTIC_START_CHARS = 5000
 import { entityFp, chunkFp, indexGraph, relationFp, subjectKey, type FactRef } from './facts'
 import { entityKey, loadScopeGraph, resolvePageEntity, type ScopeGraph, type WikiEntity } from './graph'
 import { generateArticle, WIKI_MODEL, type Steering, type WikiLanguage } from './generate'
@@ -21,6 +26,7 @@ import {
   getReview,
   getRevision,
   listFeedback,
+  listPages,
   rebindPage,
   saveRevision,
   type GenerationMode,
@@ -44,6 +50,8 @@ export interface DraftDeps {
   client: LlmClient
   /** Ranked chunk ids for a query (semantic strategy). */
   retrieve?: (query: string, topK: number) => Promise<number[]>
+  /** Chunk embeddings by id (kg-crawl similarity, agentic semantic search). */
+  vectors?: ChunkVectors
   /** Overrides (eval). */
   strategy?: ContextStrategy
   model?: string
@@ -91,13 +99,24 @@ export async function draftPage(db: D1Database, req: DraftRequest, deps: DraftDe
   ]
 
   const strategy = deps.strategy ?? config.strategy
+  const pagedEntityIds = await pagedEntities(db, graph, page.knowledgeScopeId)
   let context = await assembleContext(db, graph, entity.id, {
     strategy,
-    budgetChars: deps.budgetChars,
+    // The agentic writer starts small and researches the rest.
+    budgetChars: deps.budgetChars ?? (strategy === 'agentic' ? AGENTIC_START_CHARS : undefined),
     retrieve: deps.retrieve,
+    vectors: deps.vectors,
+    pagedEntityIds,
+    excludedTypes: config.excludedTypes,
     extraChunkIds,
     notes,
   })
+  let researchUsage: ChatUsage | null = null
+  if (strategy === 'agentic') {
+    const r = await researchContext(db, graph, context, deps.client, { model: deps.model ?? config.model ?? WIKI_MODEL, retrieve: deps.retrieve })
+    context = r.context
+    researchUsage = r.usage
+  }
   if (previous?.context) context = mergeContexts(previous.context, context)
 
   const rewriteSections =
@@ -149,7 +168,7 @@ export async function draftPage(db: D1Database, req: DraftRequest, deps: DraftDe
     steering,
     feedbackIds: feedback.map((f) => f.id),
     reviewId: req.reviewId ?? null,
-    usage: { ...res.usage, latencyMs: res.latencyMs, invalidCitations: parsed.invalidCitations, unresolvedLinks: parsed.unresolvedLinks },
+    usage: { ...(researchUsage ? addUsage(res.usage, researchUsage) : res.usage), latencyMs: res.latencyMs, invalidCitations: parsed.invalidCitations, unresolvedLinks: parsed.unresolvedLinks },
   }
 }
 
@@ -186,6 +205,16 @@ export async function saveDraft(db: D1Database, draft: PageDraft, createdBy: str
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────
+
+/** Entity ids (graph representatives) that have a wiki page in the scope. */
+export async function pagedEntities(db: D1Database, graph: ScopeGraph, scopeId: number): Promise<Set<number>> {
+  const out = new Set<number>()
+  for (const p of await listPages(db, scopeId)) {
+    const e = resolvePageEntity(graph, { entityId: p.entityId, label: p.entityLabel, type: p.entityType, aliases: p.entityAliases })
+    if (e) out.add(e.id)
+  }
+  return out
+}
 
 export async function loadEdgeTypes(db: D1Database): Promise<EdgeTypeName[]> {
   const rows = await db.prepare('SELECT name, reverse_name FROM edge_type WHERE is_current = 1').all<{ name: string; reverse_name: string | null }>()

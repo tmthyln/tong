@@ -59,6 +59,7 @@ FORMAT:
 - Plain Markdown. No title line, no infobox, no references section, no tables, no images.
 - Start with a lead paragraph (no heading) that says who or what the subject is.
 - Then 2–6 sections with "## " headings that fit the subject and the evidence (for a person e.g. Background, Abilities, Relationships, Story; for a place e.g. Geography, History, Notable people). Omit any section without evidence. Bullet lists are fine for enumerations.
+- Entities marked OWN PAGE have their own article: say at most two sentences about them, in relation to the subject, and link them; don't retell their story.
 - Link entities with [[label]] or [[label|display text]], using labels from ENTITIES exactly. Link an entity at its first mention in each section; never link the subject to itself; never invent link labels.
 - Length follows the evidence: a minor subject gets one short paragraph; a major one up to ~800 words.
 - ${LANGUAGE_RULE[language]}
@@ -69,7 +70,7 @@ function entityLine(e: ContextEntity): string {
   const extra = [e.preferredTranslation ? `preferred translation: ${e.preferredTranslation}` : null, e.aliases.length > 1 ? `aliases: ${e.aliases.filter((a) => a !== e.label).join(', ')}` : null]
     .filter(Boolean)
     .join('; ')
-  return `- ${e.label} | ${e.type}${extra ? ` | ${extra}` : ''}`
+  return `- ${e.label} | ${e.type}${extra ? ` | ${extra}` : ''}${e.hasPage ? ' | OWN PAGE' : ''}`
 }
 
 export function userPrompt(req: GenerationRequest): string {

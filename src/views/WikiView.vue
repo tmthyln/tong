@@ -161,6 +161,8 @@ const strategyHelp: Record<ContextStrategy, string> = {
   'kg-1hop': 'Graph: the subject’s relations and their evidence passages first',
   'kg-2hop': 'Graph: also relations among the subject’s neighbours',
   'kg-cover': 'Graph: the passages that cover the most facts and documents per character (default)',
+  'kg-crawl': 'Graph: crawl outward, going deeper in directions that stay semantically close to the subject',
+  agentic: 'Agentic: start small, then the writer requests text/semantic searches and graph crawls',
 }
 const strategyItems = STRATEGIES.map((s) => ({ title: s, value: s, subtitle: strategyHelp[s] }))
 const typeItems = computed(() => [...new Set((overview.value?.candidates ?? []).map((c) => c.type))].sort())
