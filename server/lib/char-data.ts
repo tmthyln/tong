@@ -86,12 +86,14 @@ export const INSERT_CHAR_INFO_SQL = `INSERT OR REPLACE INTO char_info (character
   FROM json_each(?)`
 
 // Traditional characters are rare in jieba's (simplified) corpus: give each the
-// frequency of its simplified counterpart when that is higher.
+// frequency of its simplified counterpart when that is higher — but not archaic
+// or variant forms (灋, 㳒 for 法), whose entries say "variant of".
 export const TRADITIONAL_FREQ_SQL = `UPDATE char_info SET freq = sub.f
   FROM (
     SELECT e.traditional AS t, max(ci.freq) AS f
     FROM dictionary_entry e JOIN char_info ci ON ci.character = e.simplified
     WHERE length(e.traditional) = 1 AND e.simplified <> e.traditional
+      AND NOT EXISTS (SELECT 1 FROM dictionary_definition d WHERE d.entry_id = e.id AND d.definition LIKE '%variant of%')
     GROUP BY e.traditional
   ) AS sub
   WHERE char_info.character = sub.t AND sub.f > char_info.freq`

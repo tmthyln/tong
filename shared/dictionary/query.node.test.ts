@@ -205,3 +205,17 @@ describe('radicals', async () => {
     expect(componentVariants('口')).toEqual(['口'])
   })
 })
+
+describe('ids patterns', async () => {
+  const { parseIdsPattern, formatIdsPattern } = await import('./ids-pattern')
+  it('round-trips and reports errors', () => {
+    const p = parseIdsPattern('⿰氵?')
+    expect(p.error).toBeNull()
+    expect(p.node).toEqual({ type: 'op', operator: '⿰', children: [{ type: 'char', character: '氵' }, null] })
+    expect(formatIdsPattern(p.node)).toBe('⿰氵?')
+    expect(formatIdsPattern(parseIdsPattern('⿱艹 ⿰ ? ？').node)).toBe('⿱艹⿰??')
+    expect(parseIdsPattern('⿰氵').error).toMatch(/ends early/)
+    expect(parseIdsPattern('⿰氵可口').error).toMatch(/Unexpected/)
+    expect(parseIdsPattern('').node).toBeNull()
+  })
+})

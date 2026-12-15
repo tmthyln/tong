@@ -73,3 +73,39 @@ export function insertEntries(db: DatabaseSync, entries: Array<{ t: string; s: s
     if (e.freq) freq.run(e.s, e.freq)
   }
 }
+
+/**
+ * Insert IDS decompositions (character → IDS string, null = atomic) as the
+ * refresh-char-ids workflow stores them: one root node per character, nested
+ * layout nodes per decomposition, leaves linked to the component's root node.
+ */
+export function insertIds(db: DatabaseSync, chars: Record<string, string | null>): void {
+  const node = db.prepare(`INSERT INTO char_ids_node (node_type, operator, character) VALUES (?, ?, ?) RETURNING id`)
+  const row = db.prepare(`INSERT INTO char_ids (codepoint, character, ids_string, tags, obsolete, root_node_id) VALUES (?, ?, ?, NULL, 0, ?)`)
+  const link = db.prepare(`INSERT OR IGNORE INTO char_ids_node_link (parent_id, child_id, position) VALUES (?, ?, ?)`)
+  const arity: Record<string, number> = { '⿰': 2, '⿱': 2, '⿴': 2, '⿵': 2, '⿶': 2, '⿷': 2, '⿸': 2, '⿹': 2, '⿺': 2, '⿻': 2, '⿲': 3, '⿳': 3 }
+  const root = new Map<string, number>()
+  for (const [ch, ids] of Object.entries(chars)) {
+    const { id } = (ids ? node.get('op', [...ids][0]!, null) : node.get('char', null, ch)) as { id: number }
+    root.set(ch, id)
+    row.run(`U+${ch.codePointAt(0)!.toString(16).toUpperCase()}`, ch, ids, id)
+  }
+  for (const [ch, ids] of Object.entries(chars)) {
+    if (!ids) continue
+    const cs = [...ids]
+    let pos = 1
+    const build = (parent: number, n: number) => {
+      for (let i = 0; i < n; i++) {
+        const c = cs[pos++]!
+        if (arity[c]) {
+          const { id } = node.get('op', c, null) as { id: number }
+          link.run(parent, id, i)
+          build(id, arity[c]!)
+        } else {
+          link.run(parent, root.get(c)!, i)
+        }
+      }
+    }
+    build(root.get(ch)!, arity[cs[0]!]!)
+  }
+}

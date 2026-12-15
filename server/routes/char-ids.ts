@@ -1,129 +1,37 @@
 import { Hono } from 'hono'
+import { structureSearch, charDetail } from '../lib/dictionary/structure'
 
 const charIdsRoutes = new Hono<{ Bindings: Env }>()
 
-// ── IDS structural search types ──────────────────────────────────────────────
-
-type TemplateNode =
-  | { type: 'op'; operator: string; children: Array<TemplateNode | null> }
-  | { type: 'char'; character: string }
-  | null
-
-const IDS_OPERATORS: Record<string, number> = {
-  '⿰': 2, '⿱': 2, '⿴': 2, '⿵': 2, '⿶': 2, '⿷': 2, '⿸': 2, '⿹': 2, '⿺': 2, '⿻': 2,
-  '⿲': 3, '⿳': 3,
-}
-
-interface PatternQuery {
-  joins: string[]
-  conditions: string[]
-  params: (string | number)[]
-}
-
-function validateTemplateNode(node: unknown, depth: number, count: { n: number }): string | null {
-  if (node === null) return null
-  if (depth > 6) return 'Template too deep (max 6)'
-  if (count.n > 25) return 'Template too large (max 25 nodes)'
-  if (typeof node !== 'object') return 'Invalid node'
-  const n = node as Record<string, unknown>
-  if (n.type === 'char') {
-    if (typeof n.character !== 'string') return 'char node missing character'
-    // Must be exactly one Unicode codepoint
-    if ([...n.character].length !== 1) return 'character must be a single Unicode codepoint'
-    count.n++
-    return null
-  }
-  if (n.type === 'op') {
-    if (typeof n.operator !== 'string' || !(n.operator in IDS_OPERATORS))
-      return `Unknown operator: ${n.operator}`
-    if (!Array.isArray(n.children)) return 'op node missing children array'
-    count.n++
-    for (const child of n.children) {
-      const err = validateTemplateNode(child, depth + 1, count)
-      if (err) return err
-    }
-    return null
-  }
-  return 'Invalid node type'
-}
-
-function buildPatternQuery(node: TemplateNode, alias: string, q: PatternQuery): void {
-  if (node === null) return
-  if (node.type === 'char') {
-    q.conditions.push(`${alias}.node_type = 'char'`, `${alias}.character = ?`)
-    q.params.push(node.character)
-    return
-  }
-  // type === 'op'
-  q.conditions.push(`${alias}.node_type = 'op'`, `${alias}.operator = ?`)
-  q.params.push(node.operator)
-  for (let i = 0; i < node.children.length; i++) {
-    const child = node.children[i]
-    if (child === null) continue
-    const linkAlias = `l${alias.slice(1)}_${i}`
-    const childAlias = `${alias}_${i}`
-    q.joins.push(
-      `JOIN char_ids_node_link ${linkAlias} ON ${linkAlias}.parent_id = ${alias}.id AND ${linkAlias}.position = ${i}`,
-      `JOIN char_ids_node ${childAlias} ON ${childAlias}.id = ${linkAlias}.child_id`
-    )
-    buildPatternQuery(child, childAlias, q)
-  }
-}
-
 // POST /api/dictionary/components/search
-// Searches for characters matching a structural IDS template.
+// Structural character search (logic: server/lib/dictionary/structure.ts).
+// Body (all optional, ANDed; at least one constraint):
+//   template    IDS template { type: 'op', operator, children } | { type: 'char', character } | null slots
+//   mode        'contains' (template anywhere in the decomposition, default) | 'exact' (top-level layout)
+//   components  string[] — characters that must appear anywhere
+//   strokes     { min?, max? } — total stroke count
+//   radicals    number[] — Kangxi radical numbers
+//   variants    match positional forms of radical components (水 → 氵 氺), default true
+//   dictionaryOnly  only characters with a dictionary entry, default true
+//   limit       default 300, max 1000
+// Returns { chars: [{ character, codepoint, strokes, radical, freq, pinyin[], gloss, variant }], total, expanded, notes }.
 charIdsRoutes.post('/search', async (c) => {
   const body = await c.req.json().catch(() => null)
   if (!body || typeof body !== 'object') return c.json({ error: 'Invalid request body' }, 400)
-  const { template, mode } = body as { template: unknown; mode: unknown }
-
-  if (template === null || template === undefined) return c.json({ error: 'Template required' }, 400)
-  if (mode !== 'exact' && mode !== 'contains') return c.json({ error: 'mode must be exact or contains' }, 400)
-
-  const count = { n: 0 }
-  const validationErr = validateTemplateNode(template, 0, count)
-  if (validationErr) return c.json({ error: validationErr }, 400)
-
-  const q: PatternQuery = { joins: [], conditions: [], params: [] }
-  buildPatternQuery(template as TemplateNode, 'n0', q)
-
-  const joinsSql = q.joins.join('\n  ')
-  const whereSql = q.conditions.join(' AND ')
-
-  let sql: string
-  if (mode === 'exact') {
-    sql = `
-      SELECT DISTINCT c.codepoint, c.character
-      FROM char_ids c
-      WHERE c.root_node_id IN (
-        SELECT DISTINCT n0.id FROM char_ids_node n0
-        ${joinsSql}
-        WHERE ${whereSql}
-      ) AND c.obsolete = 0
-      ORDER BY c.character LIMIT 500`
-  } else {
-    sql = `
-      WITH RECURSIVE pattern_roots AS (
-        SELECT DISTINCT n0.id as match_id FROM char_ids_node n0
-        ${joinsSql}
-        WHERE ${whereSql}
-      ),
-      ancestors(node_id) AS (
-        SELECT match_id FROM pattern_roots
-        UNION ALL
-        SELECT l.parent_id FROM char_ids_node_link l JOIN ancestors a ON l.child_id = a.node_id
-      )
-      SELECT DISTINCT c.codepoint, c.character
-      FROM ancestors a
-      JOIN char_ids c ON c.root_node_id = a.node_id AND c.obsolete = 0
-      ORDER BY c.character LIMIT 500`
-  }
-
-  const { results } = await c.env.DB.prepare(sql)
-    .bind(...q.params)
-    .all<{ codepoint: string; character: string }>()
-
-  return c.json({ chars: results })
+  const b = body as Record<string, unknown>
+  if (b.mode !== undefined && b.mode !== 'exact' && b.mode !== 'contains') return c.json({ error: 'mode must be exact or contains' }, 400)
+  const result = await structureSearch(c.env, {
+    template: b.template ?? null,
+    mode: b.mode as 'exact' | 'contains' | undefined,
+    components: Array.isArray(b.components) ? b.components.filter((x): x is string => typeof x === 'string') : [],
+    strokes: typeof b.strokes === 'object' && b.strokes ? b.strokes as { min?: number; max?: number } : undefined,
+    radicals: Array.isArray(b.radicals) ? b.radicals.filter((x): x is number => typeof x === 'number') : [],
+    variants: typeof b.variants === 'boolean' ? b.variants : undefined,
+    dictionaryOnly: typeof b.dictionaryOnly === 'boolean' ? b.dictionaryOnly : undefined,
+    limit: typeof b.limit === 'number' ? b.limit : undefined,
+  })
+  if (result.error) return c.json({ error: result.error }, 400)
+  return c.json(result)
 })
 
 // POST /api/dictionary/components/refresh
@@ -182,10 +90,9 @@ charIdsRoutes.get('/refresh/:jobId', async (c) => {
 })
 
 // GET /api/dictionary/components/:char
-// Returns all IDS decomposition variants for a character.
+// IDS decompositions of a character, plus its strokes, radical, frequency and direct components.
 charIdsRoutes.get('/:char', async (c) => {
   const char = c.req.param('char')
-
   const rows = await c.env.DB.prepare(
     `SELECT id, codepoint, ids_string, tags, root_node_id
      FROM char_ids
@@ -200,13 +107,17 @@ charIdsRoutes.get('/:char', async (c) => {
       tags: string | null
       root_node_id: number | null
     }>()
+  const detail = await charDetail(c.env, char)
+  if (rows.results.length === 0 && !detail) return c.json({ error: 'Character not found' }, 404)
 
-  if (rows.results.length === 0) return c.json({ error: 'Character not found' }, 404)
-
-  const first = rows.results[0]
   return c.json({
-    codepoint: first.codepoint,
+    codepoint: detail?.codepoint ?? rows.results[0]?.codepoint,
     character: char,
+    strokes: detail?.strokes ?? null,
+    radical: detail?.radical ?? null,
+    radicalStrokes: detail?.radicalStrokes ?? null,
+    freq: detail?.freq ?? 0,
+    components: detail?.components ?? [],
     entries: rows.results.map((r) => ({
       id: r.id,
       idsString: r.ids_string,
