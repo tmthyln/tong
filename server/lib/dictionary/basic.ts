@@ -1,0 +1,185 @@
+// Basic dictionary search: single entries matching a query.
+//
+// Chinese / pinyin / wildcard patterns match in tiers — exact, then entries
+// starting with the query, then (Chinese only) entries containing it — unless
+// the query has its own * (then it means exactly what it says). Latin input
+// that is valid pinyin is also searched as English; the two come back as
+// separate groups. Results are ranked by word frequency within each tier.
+
+import { parseQuery, type ParsedQuery, type PosToken, type QueryPart } from '../../../shared/dictionary/query'
+import { entryForm, matchTokens } from '../../../shared/dictionary/match'
+import {
+  ENTRY_COLUMNS, ENTRY_FROM, ENTRY_ORDER, candidateCondition, ftsDefinitionQuery,
+  definitionTier, isCrossReference, withDefinitions, type DictEntry, type EntryRow,
+} from './entries'
+
+export type { DictEntry } from './entries'
+
+export interface SearchParams {
+  q?: string
+  /** Legacy filter: some syllable has this tone (1–5). */
+  tone?: string
+  /** Legacy filter: definition contains these words (same as def: in q). */
+  def?: string
+  /** Exact headword / pinyin matches only, no English (the reader's lookup popup). */
+  headwordsOnly?: boolean
+  /** Results per group (default 50, max 200). */
+  limit?: number
+}
+
+export interface SearchGroup {
+  kind: 'hanzi' | 'pinyin' | 'english'
+  results: DictEntry[]
+  hasMore: boolean
+}
+
+export interface BasicSearchResult {
+  groups: SearchGroup[]
+  parts: QueryPart[]
+  errors: string[]
+}
+
+type Tier = 'exact' | 'prefix' | 'contains'
+
+export async function basicSearch(env: Env, params: SearchParams): Promise<BasicSearchResult> {
+  const limit = Math.max(1, Math.min(params.limit ?? 50, 200))
+  let raw = params.q?.trim() ?? ''
+  if (params.def?.trim()) raw += ` def:"${params.def.trim().replace(/"/g, '')}"`
+  const parsed = parseQuery(raw, 'basic')
+  const out: BasicSearchResult = { groups: [], parts: parsed.parts, errors: parsed.errors }
+  if (parsed.errors.length) return out
+  const tone = /^[1-5]$/.test(params.tone ?? '') ? Number(params.tone) : null
+
+  if (parsed.patterns.length) {
+    const results = await patternSearch(env, parsed, limit + 1, params.headwordsOnly ?? false, tone)
+    out.groups.push({
+      kind: parsed.hasHanzi ? 'hanzi' : 'pinyin',
+      results: results.slice(0, limit),
+      hasMore: results.length > limit,
+    })
+  }
+  if (parsed.english && !params.headwordsOnly) {
+    const results = await englishSearch(env, parsed.english, parsed.defFilter, limit + 1, tone)
+    out.groups.push({ kind: 'english', results: results.slice(0, limit), hasMore: results.length > limit })
+  }
+  // A pinyin reading that found nothing is noise next to English results.
+  if (out.groups.length > 1) out.groups = out.groups.filter((g) => g.results.length)
+  return out
+}
+
+/** Flat result list (the agent's dictionarySearch tool and older callers). */
+export async function searchDictionary(env: Env, params: SearchParams): Promise<DictEntry[]> {
+  const { groups } = await basicSearch(env, params)
+  return groups.flatMap((g) => g.results)
+}
+
+// ── Pattern (Chinese / pinyin / wildcards) ───────────────────────────────────
+
+function tierPatterns(tokens: PosToken[], tier: Tier): PosToken[] | null {
+  const explicit = tokens.some((t) => t.kind === 'star')
+  const star: PosToken = { kind: 'star', from: -1, to: -1 }
+  if (tier === 'exact') return tokens
+  if (explicit) return null
+  if (tier === 'prefix') return [...tokens, star]
+  // contains: only for patterns with Chinese characters ("好" → 你好); for pinyin it is noise.
+  return tokens.some((t) => t.kind === 'lit') ? [star, ...tokens, star] : null
+}
+
+async function patternSearch(env: Env, parsed: ParsedQuery, want: number, exactOnly: boolean, tone: number | null): Promise<DictEntry[]> {
+  const seen = new Set<number>()
+  const collected: DictEntry[] = []
+  const tiers: Tier[] = exactOnly ? ['exact'] : ['exact', 'prefix', 'contains']
+  const defFts = parsed.defFilter ? ftsDefinitionQuery(parsed.defFilter) : null
+
+  for (const tier of tiers) {
+    if (collected.length >= want) break
+    const alternatives = parsed.patterns.map((p) => tierPatterns(p, tier)).filter((p): p is PosToken[] => !!p)
+    if (!alternatives.length) continue
+
+    // One SQL query per distinct candidate condition (pinyin readings often share one).
+    const conditions = new Map<string, { sql: string; binds: string[] }>()
+    for (const alt of alternatives) {
+      const c = candidateCondition(alt)
+      conditions.set(c.sql + '\0' + c.binds.join('\0'), c)
+    }
+    const fetchN = Math.min(Math.max((want - collected.length) * 4, 80), 800)
+    const rows: EntryRow[] = []
+    for (const c of conditions.values()) {
+      const binds: (string | number)[] = [...c.binds]
+      let where = c.sql
+      if (defFts) { where += ` AND e.id IN (SELECT rowid FROM dictionary_fts WHERE dictionary_fts MATCH ?)`; binds.push(defFts) }
+      const { results } = await env.DB
+        .prepare(`SELECT ${ENTRY_COLUMNS} FROM ${ENTRY_FROM} WHERE ${where} ${ENTRY_ORDER} LIMIT ?`)
+        .bind(...binds, fetchN)
+        .all<EntryRow>()
+      rows.push(...results)
+    }
+
+    const matched = rows.filter((r) => {
+      if (seen.has(r.id)) return false
+      const form = entryForm(r)
+      if (tone !== null && !form.syl?.some((s) => s.tone === tone)) return false
+      return alternatives.some((alt) => matchTokens(alt, form))
+    })
+    matched.forEach((r) => seen.add(r.id))
+    const entries = await withDefinitions(env, dedupeById(matched))
+    const kept = parsed.defFilter ? entries.filter((e) => definitionTier(e.definitions, parsed.defFilter!) !== null) : entries
+    collected.push(...rank(kept).map((e) => ({ ...e, match: tier })))
+  }
+  return collected.slice(0, want)
+}
+
+function dedupeById<T extends { id: number }>(rows: T[]): T[] {
+  const seen = new Set<number>()
+  return rows.filter((r) => (seen.has(r.id) ? false : (seen.add(r.id), true)))
+}
+
+/** Frequency first; within a headword, real senses before cross-references and proper nouns. */
+function rank(entries: DictEntry[]): DictEntry[] {
+  return entries
+    .map((e, i) => ({ e, i, xref: isCrossReference(e.definitions) ? 1 : 0, proper: /^[A-Z]/.test(e.pinyin) ? 1 : 0 }))
+    .sort((a, b) =>
+      (b.e.freq ?? 0) - (a.e.freq ?? 0) ||
+      [...a.e.simplified].length - [...b.e.simplified].length ||
+      a.xref - b.xref || a.proper - b.proper || a.i - b.i)
+    .map((x) => x.e)
+}
+
+// ── English ───────────────────────────────────────────────────────────────────
+
+async function englishSearch(env: Env, english: string, defFilter: string | null, want: number, tone: number | null): Promise<DictEntry[]> {
+  const run = async (prefixLast: boolean) => {
+    const fts = ftsDefinitionQuery(english, prefixLast)
+    if (!fts) return []
+    const binds: (string | number)[] = [fts]
+    let where = `e.id IN (SELECT rowid FROM dictionary_fts WHERE dictionary_fts MATCH ?)`
+    const defFts = defFilter ? ftsDefinitionQuery(defFilter) : null
+    if (defFts) { where += ` AND e.id IN (SELECT rowid FROM dictionary_fts WHERE dictionary_fts MATCH ?)`; binds.push(defFts) }
+    // Rank a generous frequency-ordered slice: the best definition matches are
+    // nearly always among the commoner words.
+    const { results } = await env.DB
+      .prepare(`SELECT ${ENTRY_COLUMNS} FROM ${ENTRY_FROM} WHERE ${where} ${ENTRY_ORDER} LIMIT 600`)
+      .bind(...binds)
+      .all<EntryRow>()
+    return results
+  }
+  let rows = await run(false)
+  let prefix = false
+  if (!rows.length && /[a-z]$/i.test(english)) { rows = await run(true); prefix = true }
+  if (tone !== null) rows = rows.filter((r) => entryForm(r).syl?.some((s) => s.tone === tone))
+
+  const entries = await withDefinitions(env, rows)
+  const scored = entries
+    .map((e, i) => {
+      const t = definitionTier(e.definitions, english)
+      return { e, i, tier: t ? t[0] : prefix ? 3 : null, sense: t ? t[1] : 99, xref: isCrossReference(e.definitions) ? 1 : 0 }
+    })
+    .filter((x) => x.tier !== null)
+    .sort((a, b) =>
+      a.tier! - b.tier! ||
+      a.xref - b.xref ||
+      Math.log10((b.e.freq ?? 0) + 1) - Math.log10((a.e.freq ?? 0) + 1) ||
+      a.sense - b.sense ||
+      a.i - b.i)
+  return scored.slice(0, want).map((x) => ({ ...x.e, match: 'definition' as const }))
+}

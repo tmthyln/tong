@@ -1,13 +1,14 @@
 import { WorkflowEntrypoint, WorkflowStep, WorkflowEvent } from 'cloudflare:workers'
 import {
   JIEBA_DICT_URL, UNIHAN_ZIP_URL, JSON_INSERT_ROWS,
-  INSERT_WORD_FREQ_SQL, INSERT_CHAR_INFO_SQL, TRADITIONAL_FREQ_SQL,
-  parseJiebaDict, parseUnihanIrg, extractUnihanIrg, type CharRow,
+  INSERT_WORD_FREQ_SQL, INSERT_CHAR_INFO_SQL, TRADITIONAL_FREQ_SQL, INSERT_CHAR_READING_SQL,
+  parseJiebaDict, parseUnihanIrg, extractUnihanIrg, computeReadingShares, type CharRow,
 } from '../lib/char-data'
 
 // Loads the ranking and character data dictionary search uses:
 //   dictionary_word_freq  ← jieba dict.txt (~350k words)
 //   char_info             ← Unihan strokes / radicals (~100k chars) + summed char frequency
+//   char_reading          ← reading shares per character, from CEDICT entries × word frequency
 // Parsed data is staged in R2 so each insert step stays small and retryable.
 
 const WORDS_PER_STEP = 40_000
@@ -26,10 +27,11 @@ export class RefreshCharDataWorkflow extends WorkflowEntrypoint<Env, Params> {
       const { wordSteps, totalWords } = await step.do('fetch-frequencies', async () => {
         const res = await fetch(JIEBA_DICT_URL)
         if (!res.ok) throw new Error(`jieba dict fetch failed: ${res.status}`)
-        const { words, charFreq } = parseJiebaDict(await res.text())
+        const { words, charFreq, particles } = parseJiebaDict(await res.text())
         const wordSteps = Math.ceil(words.length / WORDS_PER_STEP)
         await Promise.all([
           this.env.DOCUMENTS.put(`${prefix}/char-freq.json`, JSON.stringify(charFreq)),
+          this.env.DOCUMENTS.put(`${prefix}/particles.json`, JSON.stringify(particles)),
           ...Array.from({ length: wordSteps }, (_, i) =>
             this.env.DOCUMENTS.put(`${prefix}/words-${i}.json`, JSON.stringify(words.slice(i * WORDS_PER_STEP, (i + 1) * WORDS_PER_STEP)))),
         ])
@@ -83,9 +85,32 @@ export class RefreshCharDataWorkflow extends WorkflowEntrypoint<Env, Params> {
         await this.env.DB.prepare(TRADITIONAL_FREQ_SQL).run()
       })
 
+      // Needs CEDICT entries (and the frequencies just loaded) in D1.
+      await step.do('reading-shares', async () => {
+        const entries: Array<{ simplified: string; traditional: string; pinyin: string; freq: number }> = []
+        let lastId = 0
+        for (;;) {
+          const { results } = await this.env.DB
+            .prepare(
+              `SELECT e.id, e.simplified, e.traditional, e.pinyin, coalesce(f.freq, 0) AS freq
+               FROM dictionary_entry e LEFT JOIN dictionary_word_freq f ON f.word = e.simplified
+               WHERE e.id > ? ORDER BY e.id LIMIT 20000`,
+            )
+            .bind(lastId)
+            .all<{ id: number; simplified: string; traditional: string; pinyin: string; freq: number }>()
+          if (!results.length) break
+          entries.push(...results)
+          lastId = results[results.length - 1]!.id
+        }
+        const particlesObj = await this.env.DOCUMENTS.get(`${prefix}/particles.json`)
+        const particles: string[] = particlesObj ? await particlesObj.json() : []
+        await this.env.DB.prepare(`DELETE FROM char_reading`).run()
+        await this.insertJsonRows(INSERT_CHAR_READING_SQL, computeReadingShares(entries, particles))
+      })
+
       await step.do('finalize', async () => {
         await setJob(`status = 'completed', completed_at = datetime('now')`)
-        const keys = [`${prefix}/char-freq.json`]
+        const keys = [`${prefix}/char-freq.json`, `${prefix}/particles.json`]
         for (let i = 0; i < wordSteps; i++) keys.push(`${prefix}/words-${i}.json`)
         for (let i = 0; i < charSteps; i++) keys.push(`${prefix}/chars-${i}.json`)
         await this.env.DOCUMENTS.delete(keys)

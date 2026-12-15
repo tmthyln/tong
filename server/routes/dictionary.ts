@@ -6,43 +6,41 @@ import {
   type ExplainEntry,
   type DisambiguateEntry,
 } from '../lib/agent/explain'
-import { searchDictionary, segmentText } from '../lib/agent/dictionary-search'
+import { basicSearch, sequenceSearch } from '../lib/agent/dictionary-search'
 
 const dictionaryRoutes = new Hono<{ Bindings: Env }>()
 
-// GET /api/dictionary/search
+// GET /api/dictionary/search — basic search: single entries.
 //
-// Query params (all optional, all ANDed together):
-//   q          – text search: Chinese chars, pinyin, or English; supports * (prefix) and _ (single-char) wildcards
-//   tone       – 1|2|3|4|5  filter entries whose pinyin contains this tone digit
-//   def        – definition keyword (full-text search on definitions)
-//   headwords  – 1 restricts text search to simplified/traditional/pinyin columns
-//   limit      – default 50, max 200
+// Query params:
+//   q          – query (syntax: shared/dictionary/query.ts): Chinese, pinyin (tones as digits or
+//                marks, spaces optional), English, ? / * wildcards, def:word filters, py: / en: prefixes
+//   headwords  – 1: exact headword/pinyin matches only, no English (the reader's lookup popup)
+//   limit      – results per group (default 50, max 200)
+//   tone, def  – legacy filters (a syllable has this tone / definitions contain these words)
 //
-// Core logic lives in lib/agent/dictionary-search.ts so it is shared with the agent.
+// Returns { results (all groups, flattened), groups: [{ kind, results, hasMore }], parts, errors }.
 dictionaryRoutes.get('/search', async (c) => {
-  const results = await searchDictionary(c.env, {
+  const res = await basicSearch(c.env, {
     q: c.req.query('q'),
     tone: c.req.query('tone'),
     def: c.req.query('def'),
     headwordsOnly: c.req.query('headwords') === '1',
     limit: c.req.query('limit') ? parseInt(c.req.query('limit')!, 10) : undefined,
   })
-  return c.json({ results })
+  return c.json({ results: res.groups.flatMap((g) => g.results), ...res })
 })
 
-// GET /api/dictionary/segment
-//
-// Segments an input string (typically Chinese characters) into the best-ranked
-// sequence(s) of dictionary entries using beam-search dynamic programming.
+// GET /api/dictionary/segment — advanced search: ranked sequences of entries covering the query.
 //
 // Query params:
-//   q      – input string (max 20 characters)
-//   limit  – number of segmentations to return (default 5, max 10)
+//   q      – query (same syntax; [english] / bare English words are one-word slots)
+//   limit  – number of sequences (default 10, max 20)
+//
+// Returns { query, parts, errors, segmentations: [{ score, segments: [{ kind, text, from, to, entries }] }] }.
 dictionaryRoutes.get('/segment', async (c) => {
   const limitParam = c.req.query('limit')
-  const result = await segmentText(c.env, c.req.query('q') ?? '', limitParam ? parseInt(limitParam, 10) : 5)
-  return c.json(result)
+  return c.json(await sequenceSearch(c.env, c.req.query('q') ?? '', limitParam ? parseInt(limitParam, 10) : 10))
 })
 
 // POST /api/dictionary/explain

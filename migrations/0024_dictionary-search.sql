@@ -51,3 +51,15 @@ CREATE TABLE char_data_refresh_job (
   completed_at TEXT,
   error        TEXT
 );
+
+-- How often each reading of a character is used, so a polyphonic character's
+-- word frequency can be split between its dictionary entries (说 shuo1 vs shui4).
+-- weight = summed frequency (+1) of the dictionary words using that reading;
+-- share  = weight / total weight of the character. Filled by refresh-char-data.
+CREATE TABLE char_reading (
+  character TEXT NOT NULL,
+  reading   TEXT NOT NULL,   -- toned syllable as in pinyin_norm: 'shui4', 'lv4'
+  weight    REAL NOT NULL,
+  share     REAL NOT NULL,
+  PRIMARY KEY (character, reading)
+) WITHOUT ROWID;

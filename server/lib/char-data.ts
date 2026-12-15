@@ -17,19 +17,27 @@ export interface FrequencyData {
   words: Array<[string, number]>
   /** Character → summed frequency of every word containing it. */
   charFreq: Record<string, number>
+  /** Single characters jieba tags as particles / interjections (吗 y, 了 ul, 的 uj …). */
+  particles: string[]
 }
+
+// jieba POS tags of function words that are mostly used on their own, in their
+// neutral-tone reading: modal particles, structural/aspect auxiliaries, interjections.
+const PARTICLE_TAGS = new Set(['y', 'e', 'o', 'u', 'ul', 'uj', 'uz', 'uv', 'ud', 'ug'])
 
 export function parseJiebaDict(text: string): FrequencyData {
   const words: Array<[string, number]> = []
   const charFreq: Record<string, number> = {}
+  const particles: string[] = []
   for (const line of text.split('\n')) {
-    const [word, f] = line.trim().split(/\s+/)
+    const [word, f, pos] = line.trim().split(/\s+/)
     const freq = Number(f)
     if (!word || !Number.isFinite(freq) || freq <= 0) continue
     words.push([word, freq])
     for (const ch of new Set(word)) if (HAN_RE.test(ch)) charFreq[ch] = (charFreq[ch] ?? 0) + freq
+    if ([...word].length === 1 && pos && PARTICLE_TAGS.has(pos)) particles.push(word)
   }
-  return { words, charFreq }
+  return { words, charFreq, particles }
 }
 
 /** [character, codepoint, strokes, radical, residual strokes] */
@@ -87,3 +95,58 @@ export const TRADITIONAL_FREQ_SQL = `UPDATE char_info SET freq = sub.f
     GROUP BY e.traditional
   ) AS sub
   WHERE char_info.character = sub.t AND sub.f > char_info.freq`
+
+// ── Reading shares ────────────────────────────────────────────────────────────
+
+/** [character, reading, weight, share] */
+export type ReadingRow = [string, string, number, number]
+
+/**
+ * Per-character reading shares from the dictionary words that use each reading,
+ * each word weighted by 1 + ln(1 + freq) (so many words beat one very common one):
+ * 说 appears as shuo1 in 说话, 小说 … and as shui4 only in 游说, so shui4 gets a
+ * tiny share. Particles (吗, 了, 的 — used mostly on their own, which the words
+ * cannot show) get their neutral-tone reading boosted. Headword and pinyin must
+ * align position by position.
+ */
+export function computeReadingShares(
+  entries: Array<{ simplified: string; traditional: string; pinyin: string; freq: number }>,
+  particles: Iterable<string> = [],
+): ReadingRow[] {
+  const weights = new Map<string, Map<string, number>>()
+  const add = (ch: string, reading: string, w: number) => {
+    let m = weights.get(ch)
+    if (!m) weights.set(ch, (m = new Map()))
+    m.set(reading, (m.get(reading) ?? 0) + w)
+  }
+  for (const e of entries) {
+    const s = [...e.simplified]
+    const t = [...e.traditional]
+    const syl = e.pinyin.toLowerCase().replace(/u:/g, 'v').split(/\s+/)
+    if (syl.length !== s.length || !syl.every((x) => /^[a-z]+[1-5]$/.test(x))) continue
+    // A single character's own frequency covers all its readings, so it says
+    // nothing about which one is common; proper nouns say little about everyday use.
+    const w = s.length === 1 ? 0.5 : (/^[A-Z]/.test(e.pinyin) ? 0.3 : 1) * (1 + Math.log1p(e.freq))
+    s.forEach((ch, k) => {
+      if (!HAN_RE.test(ch)) return
+      add(ch, syl[k]!, w)
+      if (t.length === s.length && t[k] !== ch) add(t[k]!, syl[k]!, w)
+    })
+  }
+  for (const ch of particles) {
+    const m = weights.get(ch)
+    if (!m) continue
+    const total = [...m.values()].reduce((a, b) => a + b, 0)
+    for (const reading of m.keys()) if (reading.endsWith('5')) m.set(reading, m.get(reading)! + total * 3)
+  }
+  const rows: ReadingRow[] = []
+  for (const [ch, m] of weights) {
+    const total = [...m.values()].reduce((a, b) => a + b, 0)
+    for (const [reading, w] of m) rows.push([ch, reading, w, w / total])
+  }
+  return rows
+}
+
+export const INSERT_CHAR_READING_SQL = `INSERT OR REPLACE INTO char_reading (character, reading, weight, share)
+  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), json_extract(value, '$[3]')
+  FROM json_each(?)`
