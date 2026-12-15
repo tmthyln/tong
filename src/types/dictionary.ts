@@ -9,11 +9,11 @@ export interface DictEntry {
   pinyin: string
   definitions: string[]
   freq?: number
-  match?: 'exact' | 'prefix' | 'contains' | 'definition'
+  match?: 'exact' | 'prefix' | 'contains' | 'definition' | 'meaning'
 }
 
 export interface SearchGroup {
-  kind: 'hanzi' | 'pinyin' | 'english'
+  kind: 'hanzi' | 'pinyin' | 'english' | 'meaning'
   results: DictEntry[]
   hasMore: boolean
 }

@@ -205,6 +205,12 @@ function setMode(m: Mode) {
   if (m !== mode.value) navigate(() => { mode.value = m })
 }
 
+/** Basic → Meaning, carrying the English reading over (without en:, quotes or def: syntax). */
+function searchByMeaning() {
+  const text = parsed.value.english ?? query.value.replace(/^\s*(en|py):/i, '').replace(/["“”\[\]［］]/g, '').trim()
+  navigate(() => { mode.value = 'meaning'; query.value = text })
+}
+const hasEnglishReading = computed(() => textMode.value === 'basic' && !!parsed.value.english)
 
 // Focus the search box when switching to a text mode.
 const field = ref<{ focus: () => void } | null>(null)
@@ -314,13 +320,17 @@ onMounted(async () => {
           <div v-if="basicEmpty" class="text-center py-8 text-medium-emphasis">
             <v-icon icon="mdi-magnify-remove-outline" size="44" class="mb-2 text-disabled" />
             <div class="text-body-1 mb-2">No single entry matches.</div>
+            <div v-if="hasEnglishReading" class="text-body-2 mb-2">
+              Describe it in other words —
+              <v-btn variant="tonal" size="small" color="primary" class="ml-1" prepend-icon="mdi-lightbulb-on-outline" @click="searchByMeaning">search by meaning</v-btn>
+            </div>
             <div v-if="multiPosition" class="text-body-2">
               It may be several words —
               <v-btn variant="tonal" size="small" color="primary" class="ml-1" @click="setMode('advanced')">split it with Advanced</v-btn>
             </div>
-            <div v-else class="text-body-2">Check the spelling, or open the <a class="link" @click="showHelp = true">syntax guide</a>.</div>
+            <div v-else-if="!hasEnglishReading" class="text-body-2">Check the spelling, or open the <a class="link" @click="showHelp = true">syntax guide</a>.</div>
           </div>
-          <BasicResults v-else :groups="basic.groups" :query="query" :loading-more="loadingMore" @lookup="lookup" @more="showMore" />
+          <BasicResults v-else :groups="basic.groups" :query="query" :loading-more="loadingMore" @lookup="lookup" @more="showMore" @meaning="searchByMeaning" />
         </template>
 
         <!-- Advanced -->

@@ -10,8 +10,8 @@ export interface DictEntry {
   definitions: string[]
   /** Word frequency (jieba count of the simplified form; 0 = unknown). */
   freq?: number
-  /** How the entry matched a basic search. */
-  match?: 'exact' | 'prefix' | 'contains' | 'definition'
+  /** How the entry matched a basic search ('meaning': close in meaning, from the vector index). */
+  match?: 'exact' | 'prefix' | 'contains' | 'definition' | 'meaning'
 }
 
 export interface EntryRow {

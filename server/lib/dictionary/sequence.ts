@@ -15,6 +15,8 @@ import {
   ENTRY_COLUMNS, ENTRY_FROM, ENTRY_ORDER, FREQ_TOTAL, candidateCondition, ftsDefinitionQuery,
   definitionTier, isCrossReference, fetchDefinitions, headwordKey, simplifications, type DictEntry, type EntryRow,
 } from './entries'
+import { vectorSearchMany, vectorsAvailable, type VectorMatch } from './vectors'
+import { meaningSearch, type MeaningResult } from './meaning'
 
 export interface SequenceSegment {
   kind: 'word' | 'unmatched' | 'separator'
@@ -49,6 +51,19 @@ const UNMATCHED_SCORE = -25  // below any real word (log(1/FREQ_TOTAL) ≈ -17.9
 // English word slots: how far a definition match sits from "this word means X".
 const GLOSS_TIER_PENALTY = [0, -2, -4, -6]
 const GLOSS_SENSE_PENALTY = 0.6   // per definition before the matching one
+// Entries close in meaning from the vector index ("[fridge]" → 冰箱): ranked by
+// closeness to the slot's best neighbour, with frequency capped (a frequency prior
+// promotes common words that are merely nearby: 冷 over 冰箱), and always below the
+// slot's best definition match.
+const GLOSS_VECTOR_PENALTY = -7
+const GLOSS_VECTOR_SLOPE = 20
+const GLOSS_VECTOR_TOP_K = 20
+const GLOSS_MEANING_FREQ_CAP = 1000
+// Slots of this many words or more are descriptions ("[afraid of his wife]"): the
+// Meaning search (LLM proposals checked against CEDICT) fills them.
+const DESCRIPTION_WORDS = 3
+const GLOSS_MEANING_PENALTY = -1
+const GLOSS_MEANING_RANK_PENALTY = 0.5
 
 interface Edge {
   i: number
@@ -76,6 +91,8 @@ export async function sequenceSearch(env: Env, rawQuery: string, limit = 10): Pr
   const cache = new Retrieval(env)
   const lits = parsed.patterns.flatMap((p) => p.filter((t) => t.kind === 'lit').map((t) => (t as { char: string }).char))
   if (lits.length) cache.simplified = await simplifications(env, lits)
+  const glossTexts = [...new Set(parsed.patterns.flatMap((p) => p.filter((t) => t.kind === 'gloss').map((t) => (t as { text: string }).text)))]
+  await prefetchGloss(cache, glossTexts)
   for (const tokens of parsed.patterns) {
     const edges = await buildEdges(tokens, cache)
     all.push(...kBest(tokens, edges, topN))
@@ -140,7 +157,8 @@ class Retrieval {
   readonly lit = new Map<string, EntryRow[]>()
   readonly plain = new Map<string, EntryRow[]>()
   readonly mixed = new Map<string, EntryRow[]>()
-  readonly gloss = new Map<string, Array<{ row: EntryRow; penalty: number }>>()
+  /** Scored candidates per English slot text (prefetchGloss). */
+  readonly gloss = new Map<string, Array<{ row: EntryRow; score: number }>>()
   /** Traditional → simplified characters of the query (学習 is looked up as 学习 too). */
   simplified = new Map<string, string>()
   private budget = MIXED_BUDGET
@@ -255,12 +273,11 @@ async function buildEdges(tokens: PosToken[], cache: Retrieval): Promise<Edge[]>
     if (t.kind !== 'gloss') continue
     let cands = cache.gloss.get(t.text)
     if (!cands) {
-      cands = await glossCandidates(cache.env, t.text)
+      cands = (await glossCandidates(cache.env, t.text)).map((c) => ({ row: c.row, score: logProb(c.row.freq) + c.penalty }))
       cache.gloss.set(t.text, cands)
     }
-    for (const { row, penalty } of cands) {
+    for (const { row, score } of cands) {
       const key = `${i}:${i + 1}:${row.simplified}`
-      const score = logProb(row.freq) + penalty
       const e = edges.get(key)
       if (e) { e.rows.push(row); e.score = Math.max(e.score, score) }
       else edges.set(key, { i, j: i + 1, from: 0, to: 0, kind: 'word', text: row.simplified, score, rows: [row] })
@@ -288,7 +305,50 @@ function push<K, V>(m: Map<K, V[]>, k: K, v: V) {
   else m.set(k, [v])
 }
 
-async function glossCandidates(env: Env, text: string): Promise<Array<{ row: EntryRow; penalty: number }>> {
+type GlossCandidate = { row: EntryRow; penalty: number }
+
+const toRow = (e: DictEntry): EntryRow => ({ id: e.id, traditional: e.traditional, simplified: e.simplified, pinyin: e.pinyin, freq: e.freq ?? 0 })
+
+/**
+ * Candidates for every English word slot at once: definition matches (FTS), plus
+ * entries close in meaning — vector neighbours for words and short phrases (one
+ * embedding call for all slots), the Meaning search for descriptions.
+ */
+async function prefetchGloss(cache: Retrieval, texts: string[]): Promise<void> {
+  if (!texts.length) return
+  const env = cache.env
+  const isDescription = (t: string) => t.trim().split(/\s+/).length >= DESCRIPTION_WORDS
+  const indexed = await vectorsAvailable(env).catch(() => false)
+  const short = indexed ? texts.filter((t) => !isDescription(t)) : []
+  const [lexical, vectors, meanings] = await Promise.all([
+    Promise.all(texts.map((t) => glossCandidates(env, t))),
+    short.length ? vectorSearchMany(env, short, { topK: GLOSS_VECTOR_TOP_K, filter: { excludeNames: true } }).catch(() => short.map(() => [] as VectorMatch[])) : Promise.resolve([] as VectorMatch[][]),
+    Promise.all(texts.map((t) => (isDescription(t) ? meaningSearch(env, { q: t, limit: 20 }).then((r) => r.results).catch(() => [] as MeaningResult[]) : Promise.resolve([] as MeaningResult[])))),
+  ])
+  const meaningScore = (row: EntryRow, penalty: number) => logProb(Math.min(row.freq, GLOSS_MEANING_FREQ_CAP)) + penalty
+  texts.forEach((t, i) => {
+    const cands = new Map<number, { row: EntryRow; score: number }>()
+    const offer = (row: EntryRow, score: number) => {
+      const prev = cands.get(row.id)
+      if (!prev || score > prev.score) cands.set(row.id, { row, score })
+    }
+    for (const c of lexical[i]!) offer(c.row, logProb(c.row.freq) + c.penalty)
+    // Meaning-based candidates stay below the best definition match.
+    const ceiling = cands.size ? Math.max(...[...cands.values()].map((c) => c.score)) - 1 : Infinity
+    const offerNear = (row: EntryRow, score: number) => offer(row, Math.min(score, ceiling))
+    const near = vectors[short.indexOf(t)] ?? []
+    const top = near[0]?.score ?? 0
+    for (const m of near) offerNear(toRow(m.entry), meaningScore(toRow(m.entry), GLOSS_VECTOR_PENALTY - GLOSS_VECTOR_SLOPE * (top - m.score)))
+    const relatedTop = meanings[i]!.find((r) => r.source === 'related')?.score ?? 0
+    meanings[i]!.filter((r) => r.source === 'ai').forEach((r, rank) => offerNear(toRow(r), meaningScore(toRow(r), GLOSS_MEANING_PENALTY - GLOSS_MEANING_RANK_PENALTY * rank)))
+    for (const r of meanings[i]!) {
+      if (r.source === 'related') offerNear(toRow(r), meaningScore(toRow(r), GLOSS_VECTOR_PENALTY - GLOSS_VECTOR_SLOPE * (relatedTop - (r.score ?? 0))))
+    }
+    cache.gloss.set(t, [...cands.values()].sort((a, b) => b.score - a.score).slice(0, GLOSS_LIMIT))
+  })
+}
+
+async function glossCandidates(env: Env, text: string): Promise<GlossCandidate[]> {
   const fts = ftsDefinitionQuery(text)
   if (!fts) return []
   const { results } = await env.DB

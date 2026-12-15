@@ -1,17 +1,20 @@
 <script setup lang="ts">
 // Basic search results: one section per reading of the query (Chinese / pinyin /
-// English), each split into match tiers (exact, starts with, contains).
+// English), each split into match tiers (exact, starts with, contains). English
+// readings offer a jump to the Meaning tab; when nothing matched, the server's
+// "close in meaning" group stands in.
 import { computed, ref, watch } from 'vue'
 import DictEntryCard from './DictEntryCard.vue'
 import type { DictEntry, SearchGroup } from '../../types/dictionary'
 
 const props = defineProps<{ groups: SearchGroup[]; query: string; loadingMore: boolean }>()
-const emit = defineEmits<{ lookup: [text: string]; more: [] }>()
+const emit = defineEmits<{ lookup: [text: string]; more: []; meaning: [] }>()
 
 const GROUP_LABEL: Record<SearchGroup['kind'], string> = {
   hanzi: 'Chinese',
   pinyin: 'Pinyin',
   english: 'English meaning',
+  meaning: 'Similar meaning',
 }
 
 const TIER_LABEL: Record<NonNullable<DictEntry['match']>, string> = {
@@ -19,7 +22,12 @@ const TIER_LABEL: Record<NonNullable<DictEntry['match']>, string> = {
   prefix: 'Starting with',
   contains: 'Containing',
   definition: '',
+  meaning: '',
 }
+
+const english = computed(() => props.groups.find((g) => g.kind === 'english' || g.kind === 'meaning'))
+/** Few English matches, or only "close in meaning" ones: make the Meaning tab prominent. */
+const meaningProminent = computed(() => !!english.value && (english.value.kind === 'meaning' || english.value.results.length < 3))
 
 const sections = computed(() =>
   props.groups.map((g) => {
@@ -60,6 +68,9 @@ const visibleSections = computed(() => sections.value.filter((g) => !only.value 
         {{ GROUP_LABEL[g.kind] }} <span class="ml-1 opacity-70">{{ g.results.length }}{{ g.hasMore ? '+' : '' }}</span>
       </v-chip>
     </div>
+    <div v-if="english && english.kind === 'meaning'" class="text-body-2 text-medium-emphasis mb-3">
+      No definition contains “{{ query.trim() }}”. Entries close in meaning:
+    </div>
     <section v-for="g in visibleSections" :key="g.kind" class="mb-6">
       <div v-if="showGroupHeaders && !only" class="d-flex align-center ga-2 mb-2">
         <span class="text-subtitle-2">{{ GROUP_LABEL[g.kind] }}</span>
@@ -79,6 +90,18 @@ const visibleSections = computed(() => sections.value.filter((g) => !only.value 
           @lookup="emit('lookup', $event)"
         />
       </template>
+      <div v-if="g.kind === 'english' || g.kind === 'meaning'" class="mt-2">
+        <v-btn
+          :variant="meaningProminent ? 'tonal' : 'text'"
+          :color="meaningProminent ? 'primary' : undefined"
+          size="small"
+          prepend-icon="mdi-lightbulb-on-outline"
+          append-icon="mdi-arrow-right"
+          @click="emit('meaning')"
+        >
+          Search by meaning
+        </v-btn>
+      </div>
     </section>
     <div v-if="anyMore" class="d-flex justify-center mb-6">
       <v-btn variant="tonal" :loading="loadingMore" prepend-icon="mdi-chevron-down" @click="emit('more')">Show more</v-btn>

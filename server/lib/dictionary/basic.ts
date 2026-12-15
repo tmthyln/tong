@@ -5,6 +5,8 @@
 // the query has its own * (then it means exactly what it says). Latin input
 // that is valid pinyin is also searched as English; the two come back as
 // separate groups. Results are ranked by word frequency within each tier.
+// When nothing matches an English reading ("fridge" — CEDICT says "refrigerator"),
+// entries close in meaning come from the vector index instead (a 'meaning' group).
 
 import { parseQuery, type ParsedQuery, type PosToken, type QueryPart } from '../../../shared/dictionary/query'
 import { entryForm, matchTokens } from '../../../shared/dictionary/match'
@@ -12,8 +14,12 @@ import {
   ENTRY_COLUMNS, ENTRY_FROM, ENTRY_ORDER, candidateCondition, ftsDefinitionQuery,
   definitionTier, isCrossReference, withDefinitions, englishScore, simplifications, type DictEntry, type EntryRow,
 } from './entries'
+import { vectorSearch, vectorsAvailable } from './vectors'
 
 export type { DictEntry } from './entries'
+
+/** Entries in the "close in meaning" fallback group. */
+const MEANING_FALLBACK = 8
 
 export interface SearchParams {
   q?: string
@@ -25,10 +31,12 @@ export interface SearchParams {
   headwordsOnly?: boolean
   /** Results per group (default 50, max 200). */
   limit?: number
+  /** Fall back to entries close in meaning when an English reading finds nothing (default true). */
+  semantic?: boolean
 }
 
 export interface SearchGroup {
-  kind: 'hanzi' | 'pinyin' | 'english'
+  kind: 'hanzi' | 'pinyin' | 'english' | 'meaning'
   results: DictEntry[]
   hasMore: boolean
 }
@@ -69,7 +77,25 @@ export async function basicSearch(env: Env, params: SearchParams): Promise<Basic
   const strongPattern = parsed.hasHanzi ||
     (parsed.hasPinyin && parsed.patterns.some((p) => p.some((t) => t.kind === 'syl') && !p.some((t) => t.kind === 'syl' && t.partial)))
   if (!strongPattern && out.groups.length > 1) out.groups.sort((a, b) => Number(b.kind === 'english') - Number(a.kind === 'english'))
+
+  // Nothing at all matched, and the query has an English reading: entries close in
+  // meaning instead. Only then — vector neighbours' scores can't be thresholded, so
+  // they never sit next to real lexical matches.
+  if (parsed.english && !params.headwordsOnly && params.semantic !== false && !parsed.defFilters.length && out.groups.every((g) => !g.results.length)) {
+    const near = await meaningFallback(env, parsed.english)
+    if (near.length) out.groups = [{ kind: 'meaning', results: near, hasMore: false }]
+  }
   return out
+}
+
+async function meaningFallback(env: Env, english: string): Promise<DictEntry[]> {
+  try {
+    if (!(await vectorsAvailable(env))) return []
+    const matches = await vectorSearch(env, english, { topK: MEANING_FALLBACK * 2, filter: { excludeNames: true } })
+    return matches.slice(0, MEANING_FALLBACK).map((m) => ({ ...m.entry, match: 'meaning' as const }))
+  } catch {
+    return []
+  }
 }
 
 /** Flat result list (the agent's dictionarySearch tool and older callers). */
