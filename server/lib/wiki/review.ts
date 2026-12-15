@@ -42,7 +42,8 @@ export async function sweepScope(
   opts: { force?: boolean; trigger?: 'graph-change' | 'manual'; graph?: ScopeGraph } = {},
 ): Promise<SweepResult> {
   const graph = opts.graph ?? (await loadScopeGraph(db, scopeId))
-  const map = scopeFactMap(graph)
+  const config = await getConfig(db, scopeId)
+  const map = scopeFactMap(graph, { excludedTypes: config.excludedTypes })
   const fp = factMapFp(map)
   const state = await getScopeState(db, scopeId)
   if (!state) {
@@ -59,7 +60,6 @@ export async function sweepScope(
   }
 
   const diff = diffFactMaps(state.facts, map)
-  const config = await getConfig(db, scopeId)
   const trigger = opts.trigger ?? 'graph-change'
   const reviewIds: number[] = []
   const pageEntityIds = new Set<number>()
@@ -80,7 +80,7 @@ export async function sweepScope(
       )
       if (delta) reviewIds.push(await createReview(db, { scopeId, pageId: page.id, trigger, delta }))
     }
-    const fresh = newlyEligible(graph, diff, pageEntityIds, { excludedTypes: config.excludedTypes })
+    const fresh = newlyEligible(graph, diff, pageEntityIds, { excludedTypes: config.excludedTypes, before: state.facts })
     if (fresh.length) {
       await createReview(db, {
         scopeId,

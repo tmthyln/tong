@@ -2,11 +2,11 @@ import { describe, expect, it } from 'vitest'
 import type { ChatRequest, LlmClient } from '../extraction/llm'
 import { fixtures } from '../testing/sqlite-d1'
 import { buildWikiFixture, type WikiFixture } from './fixture.test-helper'
-import { diffFactMaps, parseEntKey, parseRelKey, scopeFactMap } from './changes'
+import { diffFactMaps, factMapFp, parseEntKey, parseRelKey, scopeFactMap } from './changes'
 import { loadScopeGraph } from './graph'
 import { draftPage, saveDraft } from './pipeline'
 import { assessReview, autoApplies, parseAssessment, sweepScope } from './review'
-import { ensurePage, getRevision, getReview, getScopeState, listReviews, saveConfig } from './store'
+import { ensurePage, getRevision, getReview, getScopeState, listReviews, saveConfig, setScopeBaseline } from './store'
 
 const client = (content: string, seen: ChatRequest[] = []): LlmClient => ({
   async chat(req) {
@@ -105,6 +105,25 @@ describe('sweepScope', () => {
     await sweepScope(f.d1, f.scopeId, { force: true })
     const suggest = (await listReviews(f.d1, { scopeId: f.scopeId })).find((x) => x.decision === 'suggest')
     expect(suggest?.delta.newEntities?.map((e) => e.label)).toEqual(['圣魂村'])
+  })
+
+  it('does not re-announce entities that were already eligible when they appear in a new document', async () => {
+    const f = buildWikiFixture() // no pages: 唐三 is already a candidate
+    await sweepScope(f.d1, f.scopeId)
+    expect(Object.keys((await getScopeState(f.d1, f.scopeId))!.facts)).toContain('elig:PERSON:唐三')
+    addChapter(f) // 唐三 appears in a third document; 圣魂村 crosses the mention floor
+    await sweepScope(f.d1, f.scopeId, { force: true })
+    const suggest = (await listReviews(f.d1, { scopeId: f.scopeId })).find((x) => x.decision === 'suggest')
+    expect(suggest?.delta.newEntities?.map((e) => e.label)).toEqual(['圣魂村'])
+  })
+
+  it('announces nothing against a snapshot taken before eligibility was recorded', async () => {
+    const f = buildWikiFixture()
+    const legacy = Object.fromEntries(Object.entries(scopeFactMap(await loadScopeGraph(f.d1, f.scopeId))).filter(([k]) => !k.startsWith('elig:')))
+    await setScopeBaseline(f.d1, f.scopeId, legacy, factMapFp(legacy))
+    addChapter(f)
+    await sweepScope(f.d1, f.scopeId, { force: true })
+    expect((await listReviews(f.d1, { scopeId: f.scopeId })).filter((x) => x.decision === 'suggest')).toEqual([])
   })
 
   it('does not re-review facts the revision already used', async () => {

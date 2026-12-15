@@ -12,13 +12,19 @@
  */
 import { entityFp, fnv1a, relationFp } from './facts'
 import { entityKey, resolvePageEntity, type ScopeGraph } from './graph'
-import { selectPages } from './selection'
+import { rankEntities, selectPages } from './selection'
 import type { PageDelta, StoredSection } from '../../../shared/wiki/types'
 
 export type FactMap = Record<string, string>
 
-export function scopeFactMap(graph: ScopeGraph): FactMap {
+/**
+ * The scope's facts, content-addressed: `rel:` relations, `ent:` entities (names),
+ * `appear:` the documents an entity appears in, and `elig:` the entities eligible
+ * for a page (so "newly eligible" is an added key, mention counts included).
+ */
+export function scopeFactMap(graph: ScopeGraph, opts: { excludedTypes?: string[] } = {}): FactMap {
   const out: FactMap = {}
+  for (const c of rankEntities(graph, { excludedTypes: opts.excludedTypes })) if (c.eligible) out[`elig:${c.type}:${c.label}`] = '1'
   for (const r of graph.relations) out[r.key] = relationFp(r)
   for (const e of graph.entities.values()) {
     out[entityKey(e.type, e.label)] = entityFp(e, true)
@@ -63,9 +69,9 @@ export function parseRelKey(key: string): [string, string, string] | null {
   return a !== undefined && e !== undefined && b !== undefined ? [a, e, b] : null
 }
 
-/** ent:TYPE:label / appear:TYPE:label → [TYPE, label] (types may contain dots, never colons). */
+/** ent: / appear: / elig:TYPE:label → [TYPE, label] (types may contain dots, never colons). */
 export function parseEntKey(key: string): [string, string] | null {
-  const m = /^(?:ent|appear):([^:]+):(.*)$/.exec(key)
+  const m = /^(?:ent|appear|elig):([^:]+):(.*)$/.exec(key)
   return m ? [m[1], m[2]] : null
 }
 
@@ -171,18 +177,21 @@ function typeIndex(graph: ScopeGraph, before: FactMap): (label: string) => strin
   return (label) => m.get(label) ?? null
 }
 
-/** Eligible entities without a page that the diff brought in or extended (new entity, or seen in new documents). */
+/**
+ * Entities without a page that became eligible for one: their `elig:` key is new.
+ * A snapshot from before `elig:` keys existed announces nothing (rather than every
+ * candidate at once); they are all listed under Suggested anyway.
+ */
 export function newlyEligible(
   graph: ScopeGraph,
   diff: ScopeDiff,
   pageEntityIds: Set<number>,
-  opts: { excludedTypes?: string[] } = {},
+  opts: { excludedTypes?: string[]; before?: FactMap } = {},
 ): Array<{ entityId: number; label: string; type: string }> {
-  // New entities, or entities seen in new documents; a rename or new alias alone doesn't make a page.
-  const touched = new Set(
-    [...diff.added.filter((k) => k.startsWith('ent:') || k.startsWith('appear:')), ...diff.changed.filter((k) => k.startsWith('appear:'))].map((k) => parseEntKey(k)?.join(':')),
-  )
+  if (opts.before && !Object.keys(opts.before).some((k) => k.startsWith('elig:'))) return []
+  const fresh = new Set(diff.added.filter((k) => k.startsWith('elig:')).map((k) => parseEntKey(k)?.join(':')))
   return selectPages(graph, { excludedTypes: opts.excludedTypes })
-    .filter((c) => !pageEntityIds.has(c.entityId) && touched.has(`${c.type}:${c.label}`))
+    .filter((c) => !pageEntityIds.has(c.entityId) && fresh.has(`${c.type}:${c.label}`))
     .map((c) => ({ entityId: c.entityId, label: c.label, type: c.type }))
 }
+
