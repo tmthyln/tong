@@ -8,12 +8,10 @@
  * both endpoints were promoted, and carry no chunk pointer. Chunk relationships
  * have mention endpoints (chunk id + offsets) and a near-verbatim evidence quote.
  *
- * Consolidation: same-type entities with an identical label are merged. The
- * resolution pipeline should already have done this, but re-running coreference
- * leaves fresh unpromoted copies (and the orphan trigger deletes their scope
- * parent), after which scope promotion's exact-alias rule sees several copies of
- * the same name and calls it ambiguous. Merging by exact label + type is the
- * conservative subset of that rule and keeps one page per name.
+ * Consolidation: same-type entities with an identical label are merged. Since
+ * aab0f13 scope promotion merges these itself (chapters ingested together used
+ * to leave unpromoted copies of one name that promotion called ambiguous), so
+ * this is a safety net for scopes promoted before that fix or mid-ingest.
  */
 
 export interface WikiDocument {
