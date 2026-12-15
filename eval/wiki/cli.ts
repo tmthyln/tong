@@ -211,7 +211,10 @@ async function runOne(
 
 // ── summary ─────────────────────────────────────────────────────────────────
 
-const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : NaN)
+const mean = (xs: number[]) => {
+  const ok = xs.filter(Number.isFinite)
+  return ok.length ? ok.reduce((a, b) => a + b, 0) / ok.length : NaN
+}
 const sd = (xs: number[]) => {
   if (xs.length < 2) return 0
   const m = mean(xs)
@@ -242,11 +245,12 @@ function summarize(rows: Row[]) {
   for (const [k, rs] of groups) {
     const ok = rs.filter((r) => r.metrics)
     const [strategy, model] = k.split('\t')
-    const support = ok.map((r) => r.metrics!.support)
+    const support = ok.map((r) => r.metrics!.support).filter(Number.isFinite)
     out.push({
       strategy,
       model: slug(model),
       pages: ok.length,
+      unjudged: ok.filter((r) => !Number.isFinite(r.metrics!.support)).length,
       errors: rs.length - ok.length,
       support: mean(support),
       supportSd: sd(support),
@@ -276,7 +280,7 @@ function printTable(summary: ReturnType<typeof summarize>) {
       [
         s.strategy,
         s.model,
-        `${s.pages}${s.errors ? ` (+${s.errors} err)` : ''}`,
+        `${s.pages}${s.errors ? ` (+${s.errors} err)` : ''}${s.unjudged ? ` (${s.unjudged} unjudged)` : ''}`,
         `${f(s.support)} (${f(s.supportCi[0])}–${f(s.supportCi[1])})`,
         f(s.unsupported),
         f(s.uncited),

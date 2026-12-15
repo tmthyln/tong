@@ -199,3 +199,16 @@ describe('map-reduce context', () => {
     expect(user.content).not.toContain('SOURCE PASSAGES')
   })
 })
+
+describe('robustness', () => {
+  it('salvages verdicts from a truncated judge answer', () => {
+    const m = parseVerdicts('{"verdicts":[{"id":1,"verdict":"supported","relevant":["E1"]},{"id":2,"verdict":"partial","relevant":["E2"]},{"id":3,"verd', 3)
+    expect([...m.keys()]).toEqual([1, 2])
+  })
+
+  it('detects a looping generation', async () => {
+    const { isDegenerate } = await import('./generate')
+    expect(isDegenerate('Intro. ' + '[[OBJECT|Tangmen Xuantian Baolu]] '.repeat(30))).toBe(true)
+    expect(isDegenerate('[[唐三|Tang San]] trained.[E1] He forged iron.[E2] He studied.[E3]')).toBe(false)
+  })
+})

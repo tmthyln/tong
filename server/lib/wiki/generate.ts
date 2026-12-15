@@ -3,7 +3,7 @@
  * rewriting only stale sections. The model writes constrained Markdown (see
  * parse.ts); sourcing rules always outrank editorial steering.
  */
-import type { ChatMessage, ChatResult, LlmClient } from '../extraction/llm'
+import { addUsage, type ChatMessage, type ChatResult, type LlmClient } from '../extraction/llm'
 import type { ContextEntity, WikiContext } from './context'
 import type { WikiLanguage } from '../../../shared/wiki/types'
 export type { WikiLanguage }
@@ -127,13 +127,27 @@ export async function generateArticle(
   req: GenerationRequest,
   opts: { model?: string; maxTokens?: number } = {},
 ): Promise<ChatResult> {
-  const res = await client.chat({
-    model: opts.model ?? WIKI_MODEL,
-    messages: buildMessages(req),
-    json: false,
-    temperature: 0.2,
-    maxCompletionTokens: opts.maxTokens ?? WIKI_MAX_TOKENS,
-  })
+  const ask = (temperature: number) =>
+    client.chat({
+      model: opts.model ?? WIKI_MODEL,
+      messages: buildMessages(req),
+      json: false,
+      temperature,
+      maxCompletionTokens: opts.maxTokens ?? WIKI_MAX_TOKENS,
+    })
+  let res = await ask(0.2)
+  // Small models occasionally loop ("[[X|Y]] [[X|Y]] …") until the token cap: one warmer retry.
+  if (res.finishReason === 'length' && isDegenerate(res.content ?? '')) {
+    const retry = await ask(0.6)
+    if (!isDegenerate(retry.content ?? '')) res = { ...retry, usage: addUsage(res.usage, retry.usage), latencyMs: res.latencyMs + retry.latencyMs }
+    else throw new Error('wiki generation degenerated into repetition twice')
+  }
   if (!res.content?.trim()) throw new Error(`wiki generation returned no content (finish: ${res.finishReason ?? 'unknown'})`)
   return res
+}
+
+/** A run of ≥ 12 chars repeated ≥ 6 times back to back near the end: the model is looping. */
+export function isDegenerate(text: string): boolean {
+  const tail = text.slice(-3000)
+  return /(.{12,200}?)(?:\s*\1){5,}/s.test(tail)
 }

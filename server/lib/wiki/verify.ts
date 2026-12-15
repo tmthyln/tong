@@ -76,17 +76,26 @@ export async function verifyArticle(
       .join('\n')}`
     let parsed: Map<number, { verdict: Verdict; relevant: string[] }> = new Map()
     try {
-      const res = await client.chat({
-        model,
-        messages: [
-          { role: 'system', content: SYSTEM },
-          { role: 'user', content: prompt },
-        ],
-        json: true,
-        maxCompletionTokens: 40 * batch.length + 200,
-      })
+      const ask = (maxCompletionTokens: number) =>
+        client.chat({
+          model,
+          messages: [
+            { role: 'system', content: SYSTEM },
+            { role: 'user', content: prompt },
+          ],
+          json: true,
+          maxCompletionTokens,
+        })
+      let res = await ask(40 * batch.length + 200)
       usage = addUsage(usage, res.usage)
       parsed = parseVerdicts(res.content, batch.length)
+      // Long "relevant" lists can overrun the cap mid-JSON: retry once with room to spare.
+      if (parsed.size < batch.length && res.finishReason === 'length') {
+        res = await ask(120 * batch.length + 600)
+        usage = addUsage(usage, res.usage)
+        const again = parseVerdicts(res.content, batch.length)
+        if (again.size > parsed.size) parsed = again
+      }
       if (parsed.size < batch.length) errors.push(`judge answered ${parsed.size}/${batch.length} claims`)
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err))
@@ -108,7 +117,14 @@ export function parseVerdicts(content: string | null, n: number): Map<number, { 
   try {
     raw = JSON.parse(extractJsonObject(content))
   } catch {
-    return out
+    // Truncated answer: salvage every complete verdict object.
+    raw = { verdicts: [...content.matchAll(/\{[^{}]*"verdict"[^{}]*\}/g)].flatMap((m) => {
+      try {
+        return [JSON.parse(m[0])]
+      } catch {
+        return []
+      }
+    }) }
   }
   const list = (raw as { verdicts?: unknown })?.verdicts
   if (!Array.isArray(list)) return out
@@ -129,7 +145,8 @@ export function citationMetrics(sections: ParsedSection[], verdicts: SentenceVer
   const judged = verdicts.filter((v) => v.verdict !== 'uncited')
   const cited = sections.reduce((n, s) => n + s.sentences.filter((t) => t.citations.length > 0).length, 0)
   const uncited = verdicts.filter((v) => v.verdict === 'uncited').length
-  const support = judged.length ? judged.reduce((s, v) => s + (v.verdict === 'supported' ? 1 : v.verdict === 'partial' ? 0.5 : 0), 0) / judged.length : 0
+  // NaN when nothing was judged (judge failure), so callers can't mistake it for 0% support.
+  const support = judged.length ? judged.reduce((s, v) => s + (v.verdict === 'supported' ? 1 : v.verdict === 'partial' ? 0.5 : 0), 0) / judged.length : NaN
   const markers = sections.flatMap((s) => s.sentences)
   const bySentence = new Map(judged.map((v) => [`${v.section}:${v.sentence}`, v]))
   let totalCitations = 0
