@@ -15,7 +15,7 @@ import {
   ENTRY_COLUMNS, ENTRY_FROM, ENTRY_ORDER, FREQ_TOTAL, candidateCondition, ftsDefinitionQuery,
   definitionTier, isCrossReference, fetchDefinitions, headwordKey, simplifications, type DictEntry, type EntryRow,
 } from './entries'
-import { vectorSearchMany, vectorsAvailable, type VectorMatch } from './vectors'
+import { QUERY_FLOOR, relevantMatches, vectorSearchMany, vectorsAvailable, type VectorMatch } from './vectors'
 import { meaningSearch, type MeaningResult } from './meaning'
 
 export interface SequenceSegment {
@@ -53,8 +53,8 @@ const GLOSS_TIER_PENALTY = [0, -2, -4, -6]
 const GLOSS_SENSE_PENALTY = 0.6   // per definition before the matching one
 // Entries close in meaning from the vector index ("[fridge]" → 冰箱): ranked by
 // closeness to the slot's best neighbour, with frequency capped (a frequency prior
-// promotes common words that are merely nearby: 冷 over 冰箱), and always below the
-// slot's best definition match.
+// promotes common words that are merely nearby: 冷 over 冰箱), and shifted below the
+// slot's best strong definition match (see prefetchGloss).
 const GLOSS_VECTOR_PENALTY = -7
 const GLOSS_VECTOR_SLOPE = 20
 const GLOSS_VECTOR_TOP_K = 20
@@ -305,14 +305,29 @@ function push<K, V>(m: Map<K, V[]>, k: K, v: V) {
   else m.set(k, [v])
 }
 
-type GlossCandidate = { row: EntryRow; penalty: number }
+type GlossCandidate = { row: EntryRow; penalty: number; tier: number }
 
 const toRow = (e: DictEntry): EntryRow => ({ id: e.id, traditional: e.traditional, simplified: e.simplified, pinyin: e.pinyin, freq: e.freq ?? 0 })
+
+/** Definition matches this good or better (a whole sense, an item of one, or a sense starting with the word) outrank meaning candidates. */
+const STRONG_GLOSS_TIER = 2
+/**
+ * A strong definition match that the meaning index also puts near the slot gets up to this
+ * much: "[stingy]" → 小气 (main sense "stingy") over 咸 ("salted; salty; stingy"),
+ * whose single-character frequency comes from its other senses.
+ */
+const GLOSS_CONSENSUS_BONUS = 1.5
+const GLOSS_CONSENSUS_WINDOW = 0.1
 
 /**
  * Candidates for every English word slot at once: definition matches (FTS), plus
  * entries close in meaning — vector neighbours for words and short phrases (one
  * embedding call for all slots), the Meaning search for descriptions.
+ *
+ * Meaning candidates are ranked among themselves (closeness, capped frequency) and
+ * the whole group is shifted below the slot's best *strong* definition match, so
+ * "[stingy]" keeps 小气 (sense "stingy") on top while "[really like]" — whose only
+ * definition match is a stray "…what it's really like" — lets 喜欢 compete.
  */
 async function prefetchGloss(cache: Retrieval, texts: string[]): Promise<void> {
   if (!texts.length) return
@@ -332,18 +347,30 @@ async function prefetchGloss(cache: Retrieval, texts: string[]): Promise<void> {
       const prev = cands.get(row.id)
       if (!prev || score > prev.score) cands.set(row.id, { row, score })
     }
-    for (const c of lexical[i]!) offer(c.row, logProb(c.row.freq) + c.penalty)
-    // Meaning-based candidates stay below the best definition match.
-    const ceiling = cands.size ? Math.max(...[...cands.values()].map((c) => c.score)) - 1 : Infinity
-    const offerNear = (row: EntryRow, score: number) => offer(row, Math.min(score, ceiling))
-    const near = vectors[short.indexOf(t)] ?? []
-    const top = near[0]?.score ?? 0
-    for (const m of near) offerNear(toRow(m.entry), meaningScore(toRow(m.entry), GLOSS_VECTOR_PENALTY - GLOSS_VECTOR_SLOPE * (top - m.score)))
-    const relatedTop = meanings[i]!.find((r) => r.source === 'related')?.score ?? 0
-    meanings[i]!.filter((r) => r.source === 'ai').forEach((r, rank) => offerNear(toRow(r), meaningScore(toRow(r), GLOSS_MEANING_PENALTY - GLOSS_MEANING_RANK_PENALTY * rank)))
-    for (const r of meanings[i]!) {
-      if (r.source === 'related') offerNear(toRow(r), meaningScore(toRow(r), GLOSS_VECTOR_PENALTY - GLOSS_VECTOR_SLOPE * (relatedTop - (r.score ?? 0))))
+    const lex = lexical[i]!
+    // Vector neighbours: none for gibberish, ranked by closeness to the best one.
+    const nearList = relevantMatches(vectors[short.indexOf(t)] ?? [], { floor: QUERY_FLOOR, window: GLOSS_CONSENSUS_WINDOW })
+    const top = Math.max(0, ...nearList.map((m) => m.score))
+    const closeness = new Map(nearList.map((m) => [m.entry.id, 1 - (top - m.score) / GLOSS_CONSENSUS_WINDOW]))
+    for (const c of lex) {
+      const bonus = c.tier <= STRONG_GLOSS_TIER ? GLOSS_CONSENSUS_BONUS * (closeness.get(c.row.id) ?? 0) : 0
+      offer(c.row, logProb(c.row.freq) + c.penalty + bonus)
     }
+
+    const near: Array<{ row: EntryRow; score: number }> = []
+    for (const m of nearList) near.push({ row: toRow(m.entry), score: meaningScore(toRow(m.entry), GLOSS_VECTOR_PENALTY - GLOSS_VECTOR_SLOPE * (top - m.score)) })
+    const meaning = meanings[i]!
+    meaning.filter((r) => r.source === 'ai' || r.source === 'definition')
+      .forEach((r, rank) => near.push({ row: toRow(r), score: meaningScore(toRow(r), GLOSS_MEANING_PENALTY - GLOSS_MEANING_RANK_PENALTY * rank) }))
+    const relatedTop = Math.max(0, ...meaning.filter((r) => r.source === 'related').map((r) => r.score ?? 0))
+    for (const r of meaning) {
+      if (r.source === 'related') near.push({ row: toRow(r), score: meaningScore(toRow(r), GLOSS_VECTOR_PENALTY - GLOSS_VECTOR_SLOPE * (relatedTop - (r.score ?? 0))) })
+    }
+    const strong = lex.filter((c) => c.tier <= STRONG_GLOSS_TIER).map((c) => cands.get(c.row.id)!.score)
+    const ceiling = strong.length ? Math.max(...strong) - 1 : Infinity
+    const best = Math.max(-Infinity, ...near.map((c) => c.score))
+    const shift = best > ceiling ? best - ceiling : 0
+    for (const c of near) offer(c.row, c.score - shift)
     cache.gloss.set(t, [...cands.values()].sort((a, b) => b.score - a.score).slice(0, GLOSS_LIMIT))
   })
 }
@@ -360,7 +387,7 @@ async function glossCandidates(env: Env, text: string): Promise<GlossCandidate[]
   return results
     .map((row) => ({ row, t: definitionTier(defs.get(row.id) ?? [], text), x: isCrossReference(defs.get(row.id) ?? []) }))
     .filter((c) => c.t !== null && !c.x)
-    .map((c) => ({ row: c.row, penalty: (GLOSS_TIER_PENALTY[c.t![0]] ?? -6) - GLOSS_SENSE_PENALTY * Math.min(c.t![1], 6) }))
+    .map((c) => ({ row: c.row, tier: c.t![0], penalty: (GLOSS_TIER_PENALTY[c.t![0]] ?? -6) - GLOSS_SENSE_PENALTY * Math.min(c.t![1], 6) }))
     .sort((a, b) => (logProb(b.row.freq) + b.penalty) - (logProb(a.row.freq) + a.penalty))
     .slice(0, GLOSS_LIMIT)
 }

@@ -19,6 +19,7 @@ const dictionaryRoutes = new Hono<{ Bindings: Env }>()
 //                marks, spaces optional), English, ? / * wildcards, def:word filters, py: / en: prefixes
 //   headwords  – 1: exact headword/pinyin matches only, no English (the reader's lookup popup)
 //   limit      – results per group (default 50, max 200)
+//   semantic   – 0: no "close in meaning" group when nothing matches an English reading
 //   tone, def  – legacy filters (a syllable has this tone / definitions contain these words)
 //
 // Returns { results (all groups, flattened), groups: [{ kind, results, hasMore }], parts, errors }.
@@ -29,6 +30,7 @@ dictionaryRoutes.get('/search', async (c) => {
     def: c.req.query('def'),
     headwordsOnly: c.req.query('headwords') === '1',
     limit: Number.parseInt(c.req.query('limit') ?? '', 10) || undefined,
+    semantic: c.req.query('semantic') !== '0',
   })
   return c.json({ results: res.groups.flatMap((g) => g.results), ...res })
 })
@@ -53,15 +55,15 @@ dictionaryRoutes.get('/segment', async (c) => {
 //   names  – 1: include proper nouns
 //   limit  – default 30, max 60
 //
-// Returns { query, mode: describe|similar, results: [{ ...entry, source: query|ai|related, score? }],
-//           degraded, indexed, error? }.
+// Returns { query, mode: describe|similar, results: [{ ...entry, source: query|ai|definition|related, score? }],
+//           degraded, degradedReason?, indexed, hiddenNames?, error? }.
 dictionaryRoutes.get('/meaning', async (c) => {
   return c.json(await meaningSearch(c.env, {
     q: c.req.query('q'),
     kind: c.req.query('kind') as MeaningKind | undefined,
     names: c.req.query('names') === '1',
     limit: Number.parseInt(c.req.query('limit') ?? '', 10) || undefined,
-  }))
+  }, { waitUntil: (p) => c.executionCtx.waitUntil(p) }))
 })
 
 // POST /api/dictionary/explain
@@ -156,12 +158,12 @@ dictionaryRoutes.get('/refresh/:jobId', async (c) => {
 // GET /api/dictionary/stats
 // Row counts of the data each search mode depends on, so the UI can say what is missing.
 dictionaryRoutes.get('/stats', async (c) => {
-  const [entries, wordFreqs, charInfo, charIds, vectors] = await c.env.DB.batch<{ n: number }>([
+  const [entries, wordFreqs, charInfo, charIds, vectors] = await c.env.DB.batch<{ n: number; latest?: string | null }>([
     c.env.DB.prepare(`SELECT count(*) AS n FROM dictionary_entry`),
     c.env.DB.prepare(`SELECT count(*) AS n FROM dictionary_word_freq`),
     c.env.DB.prepare(`SELECT count(*) AS n FROM char_info`),
     c.env.DB.prepare(`SELECT count(*) AS n FROM char_ids`),
-    c.env.DB.prepare(`SELECT count(*) AS n FROM dictionary_entry_vector`),
+    c.env.DB.prepare(`SELECT count(*) AS n, max(embedded_at) AS latest FROM dictionary_entry_vector`),
   ])
   return c.json({
     entries: entries.results[0]?.n ?? 0,
@@ -169,6 +171,7 @@ dictionaryRoutes.get('/stats', async (c) => {
     characters: charInfo.results[0]?.n ?? 0,
     decompositions: charIds.results[0]?.n ?? 0,
     vectors: vectors.results[0]?.n ?? 0,
+    vectorsUpdatedAt: vectors.results[0]?.latest ?? null,
   })
 })
 
@@ -181,7 +184,8 @@ dictionaryRoutes.get('/entry/:id/similar', async (c) => {
   const id = Number.parseInt(c.req.param('id'), 10)
   if (!Number.isFinite(id)) return c.json({ error: 'Bad entry id' }, 400)
   const limit = Math.min(Math.max(Number.parseInt(c.req.query('limit') ?? '', 10) || 8, 1), 30)
-  const { indexed, results } = await similarEntries(c.env, id, limit)
+  const { indexed, exists, results } = await similarEntries(c.env, id, limit)
+  if (!exists) return c.json({ error: 'Entry not found' }, 404)
   return c.json({ indexed, results: results.map((m) => ({ ...m.entry, score: m.score })) })
 })
 

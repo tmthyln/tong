@@ -16,7 +16,11 @@
 
 import { workersAiClient, type LlmClient } from '../extraction/llm'
 import { ENTRY_COLUMNS, ENTRY_FROM, ENTRY_ORDER, headwordKey, isCrossReference, withDefinitions, type DictEntry, type EntryRow } from './entries'
-import { entryKind, similarEntries, vectorSearch, vectorsAvailable, type EntryKind, type VectorFilter, type VectorMatch } from './vectors'
+import {
+  QUERY_FLOOR, adjustedScore, entryKind, relevantMatches, similarEntries, vectorSearch, vectorsAvailable,
+  type EntryKind, type VectorFilter, type VectorMatch,
+} from './vectors'
+import { definitionMatches } from './basic'
 
 /** deepseek-v4.1-flash: best on descriptions in the probe (MRR .96), ~0.9 s. Re-run eval/dictionary-meaning when changing it. */
 export const MEANING_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1017'
@@ -41,8 +45,11 @@ export interface MeaningParams {
 }
 
 export interface MeaningResult extends DictEntry {
-  /** query: the word itself ("similar to" mode); ai: proposed by the LLM; related: vector neighbour. */
-  source: 'query' | 'ai' | 'related'
+  /**
+   * query: the word itself ("similar to" mode); ai: proposed by the LLM; definition:
+   * CEDICT defines it with the (short English) query; related: vector neighbour.
+   */
+  source: 'query' | 'ai' | 'definition' | 'related'
   /** Cosine similarity, when the vector index knows the entry. */
   score?: number
 }
@@ -56,6 +63,8 @@ export interface MeaningResponse {
   degraded: boolean
   /** Why (for logs and debugging; not shown to users). */
   degradedReason?: string
+  /** Proper nouns the AI suggested but the names filter left out. */
+  hiddenNames?: number
   /** The vector index exists for this database. */
   indexed: boolean
   error?: string
@@ -65,7 +74,9 @@ const MAX_QUERY_CHARS = 200
 const DEFAULT_LIMIT = 30
 const MAX_PROPOSALS = 12
 /** Vector neighbours shown after the LLM's words (their scores can't be thresholded; keep the tail short). */
-const RELATED_CAP = 10
+const RELATED_CAP = 8
+/** When the LLM is unavailable, related entries are the whole answer: show more. */
+const DEGRADED_RELATED_CAP = 15
 const LLM_TIMEOUT_MS = 6000
 const VECTOR_TOP_K = 40
 
@@ -105,20 +116,30 @@ export function parseProposals(content: string | null): string[] {
   return out.slice(0, MAX_PROPOSALS)
 }
 
-async function cachedProposals(key: string, compute: () => Promise<string[]>): Promise<string[]> {
+/**
+ * The LLM's word list, from the Cache API when it has been asked before. Only
+ * MEANING_MODEL's answers are cached (a fallback answer would otherwise stand in
+ * for 30 days), and the write rides on `waitUntil` so it survives a timed-out request.
+ */
+async function cachedProposals(
+  key: string, compute: () => Promise<{ words: string[]; model: string }>, waitUntil?: (p: Promise<unknown>) => void,
+): Promise<string[]> {
   const cache = typeof caches !== 'undefined' ? (caches as unknown as { default?: Cache }).default : undefined
   const req = new Request(`https://tong.internal/dictionary/meaning/${MEANING_PROMPT_VERSION}?${key}`)
   if (cache) {
     const hit = await cache.match(req).catch(() => undefined)
     if (hit) return hit.json() as Promise<string[]>
   }
-  const words = await compute()
-  if (cache && words.length) {
-    await cache.put(req, new Response(JSON.stringify(words), {
-      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=2592000' },
-    })).catch(() => undefined)
-  }
-  return words
+  const work = compute().then(async ({ words, model }) => {
+    if (cache && words.length && model === MEANING_MODEL) {
+      await cache.put(req, new Response(JSON.stringify(words), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=2592000' },
+      })).catch(() => undefined)
+    }
+    return words
+  })
+  waitUntil?.(work.catch(() => undefined))
+  return work
 }
 
 export async function proposeWords(
@@ -129,12 +150,12 @@ export async function proposeWords(
 }
 
 /** MEANING_MODEL, or MEANING_FALLBACK_MODEL when it fails (rate limit, capacity, outage). */
-async function proposeWithFallback(llm: LlmClient, query: string, mode: 'describe' | 'similar', kind: MeaningKind): Promise<string[]> {
+async function proposeWithFallback(llm: LlmClient, query: string, mode: 'describe' | 'similar', kind: MeaningKind): Promise<{ words: string[]; model: string }> {
   try {
-    return await proposeWords(llm, query, mode, kind, MEANING_MODEL)
+    return { words: await proposeWords(llm, query, mode, kind, MEANING_MODEL), model: MEANING_MODEL }
   } catch (err) {
     console.warn(`meaning search: ${MEANING_MODEL} failed (${err instanceof Error ? err.message : String(err)}); using ${MEANING_FALLBACK_MODEL}`)
-    return proposeWords(llm, query, mode, kind, MEANING_FALLBACK_MODEL)
+    return { words: await proposeWords(llm, query, mode, kind, MEANING_FALLBACK_MODEL), model: MEANING_FALLBACK_MODEL }
   }
 }
 
@@ -211,36 +232,67 @@ function vectorFilter(kind: MeaningKind, names: boolean): VectorFilter {
   return { excludeNames: !names }
 }
 
-/** The query's own entries when it is exactly one headword ("similar to" mode). */
+/** The query's own entries when it is exactly one headword ("similar to" mode). Exact only: 不怕老婆 is a description, not 怕老婆. */
 async function headwordEntries(env: Env, query: string): Promise<DictEntry[]> {
   if (!/^[\p{Script=Han}·]+$/u.test(query)) return []
-  return [...(await verifyWords(env, [headwordKey(query)])).values()].flat()
+  const key = headwordKey(query)
+  return (await lookupWords(env, [key])).get(key) ?? []
 }
 
-export async function meaningSearch(
-  env: Env, params: MeaningParams, deps: { llm?: LlmClient; /** Default LLM_TIMEOUT_MS; the eval measures quality without one. */ timeoutMs?: number } = {},
-): Promise<MeaningResponse> {
+/** Single English words or short phrases also get CEDICT's own close definition matches ("henpecked"). */
+const DEFINITION_MAX_WORDS = 2
+const DEFINITION_CAP = 6
+/** Similar mode: neighbours sharing a character with the word are usually just that (小气 → 小小, 矮小). */
+const SHARED_CHAR_PENALTY = 0.04
+const SIMILAR_WINDOW = 0.06
+/** Related entries within this of the best one, after the shared-character and rare-character penalties. */
+const RELATED_WINDOW = 0.04
+/** A second reading of a proposed word stays only if it is about as close to the query as the best one. */
+const READING_WINDOW = 0.05
+
+function isShortEnglish(q: string): boolean {
+  return /^[a-z][a-z' -]*$/i.test(q) && q.trim().split(/\s+/).length <= DEFINITION_MAX_WORDS
+}
+
+export interface MeaningDeps {
+  llm?: LlmClient
+  /** Default LLM_TIMEOUT_MS; the eval measures quality without one. */
+  timeoutMs?: number
+  /** ExecutionContext.waitUntil, so a cache write outlives the response. */
+  waitUntil?: (p: Promise<unknown>) => void
+}
+
+export async function meaningSearch(env: Env, params: MeaningParams, deps: MeaningDeps = {}): Promise<MeaningResponse> {
   const query = normalizeMeaningQuery(params.q)
   const kind: MeaningKind = MEANING_KINDS.includes(params.kind as MeaningKind) ? params.kind as MeaningKind : 'any'
-  const names = !!params.names
   const limit = Math.min(Math.max(params.limit ?? DEFAULT_LIMIT, 1), 60)
-  const empty: MeaningResponse = { query, mode: 'describe', results: [], degraded: false, indexed: false }
-  if ([...query].length < 2 && !/\p{Script=Han}/u.test(query)) return empty
+  if ([...query].length < 2 && !/\p{Script=Han}/u.test(query)) {
+    return { query, mode: 'describe', results: [], degraded: false, indexed: await vectorsAvailable(env) }
+  }
 
   const [indexed, own] = await Promise.all([vectorsAvailable(env), headwordEntries(env, query)])
   const mode = own.length ? 'similar' : 'describe'
+  // Near-synonyms of a name may well be names (北京 → 北平, 燕京).
+  const names = !!params.names || own.some((e) => entryKind(e) === 'name')
   const llm = deps.llm ?? workersAiClient(env.AI, { attempts: 1 })
+  // 高兴 and 高興 share an answer.
+  const askAbout = mode === 'similar' ? headwordKey(own[0]!.simplified) : query
 
   const proposalsP = withTimeout(
-    cachedProposals(new URLSearchParams({ q: query, mode, kind, m: MEANING_MODEL }).toString(), () => proposeWithFallback(llm, query, mode, kind)),
+    cachedProposals(
+      new URLSearchParams({ q: askAbout, mode, kind, m: MEANING_MODEL }).toString(),
+      () => proposeWithFallback(llm, askAbout, mode, kind),
+      deps.waitUntil,
+    ),
     deps.timeoutMs ?? LLM_TIMEOUT_MS,
   )
   const vectorsP: Promise<VectorMatch[]> = !indexed
     ? Promise.resolve([])
     : mode === 'similar'
-      ? similarEntries(env, own[0]!.id, VECTOR_TOP_K).then((r) => r.results)
+      ? similarEntries(env, own[0]!.id, VECTOR_TOP_K, vectorFilter(kind, names)).then((r) => r.results)
       : vectorSearch(env, query, { topK: VECTOR_TOP_K, filter: vectorFilter(kind, names) })
-  const [proposals, vectors] = await Promise.allSettled([proposalsP, vectorsP])
+  const definitionsP = mode === 'describe' && isShortEnglish(query) ? definitionMatches(env, query, DEFINITION_CAP * 2) : Promise.resolve([])
+  const [proposals, vectors, definitions] = await Promise.allSettled([proposalsP, vectorsP, definitionsP])
 
   const results: MeaningResult[] = []
   const seen = new Set<number>()
@@ -255,21 +307,49 @@ export async function meaningSearch(
   const vectorList = vectors.status === 'fulfilled' ? vectors.value : []
   const scoreOf = new Map(vectorList.map((m) => [m.entry.id, m.score]))
   const degraded = proposals.status === 'rejected'
+  let hiddenNames = 0
   if (proposals.status === 'fulfilled') {
     const words = proposals.value.filter((w) => !ownKeys.has(w))
-    for (const list of (await verifyWords(env, words)).values()) {
-      for (const e of list) if (kindMatches(e, kind, names)) add(e, 'ai', scoreOf.get(e.id))
+    for (const readings of (await verifyWords(env, words)).values()) {
+      // A word's readings: those the meaning index puts near the query (乐 le4 "happy",
+      // not yue4 "music"), else just the commonest.
+      const near = readings.filter((e) => scoreOf.has(e.id)).sort((a, b) => scoreOf.get(b.id)! - scoreOf.get(a.id)!)
+      const keep = near.filter((e) => scoreOf.get(e.id)! >= scoreOf.get(near[0]!.id)! - READING_WINDOW)
+      for (const e of keep.length ? keep : readings.slice(0, 1)) {
+        if (kindMatches(e, kind, names)) add(e, 'ai', scoreOf.get(e.id))
+        else if (entryKind(e) === 'name' && kind === 'any') hiddenNames++
+      }
     }
   }
-  let related = 0
-  for (const m of vectorList) {
-    if (related >= RELATED_CAP) break
-    if (ownKeys.has(headwordKey(m.entry.simplified)) || seen.has(m.entry.id) || !kindMatches(m.entry, kind, names)) continue
-    add(m.entry, 'related', m.score)
-    related++
+  if (definitions.status === 'fulfilled') {
+    let n = 0
+    for (const e of definitions.value) {
+      if (n >= DEFINITION_CAP) break
+      if (seen.has(e.id) || ownKeys.has(headwordKey(e.simplified)) || !kindMatches(e, kind, names)) continue
+      add(e, 'definition', scoreOf.get(e.id))
+      n++
+    }
   }
 
+  // Related: neighbours worth showing (none for gibberish), minus noise.
+  const relevant = mode === 'similar'
+    ? relevantMatches(vectorList, { window: SIMILAR_WINDOW })
+    : relevantMatches(vectorList, { floor: QUERY_FLOOR })
+  const queryChars = new Set([...ownKeys].flatMap((k) => [...k]))
+  const related = relevant
+    .filter((m) => !ownKeys.has(headwordKey(m.entry.simplified)) && !seen.has(m.entry.id) && kindMatches(m.entry, kind, names))
+    .filter((m) => !([...m.entry.simplified].length === 1 && !m.entry.freq))
+    .map((m) => ({ m, s: adjustedScore(m) - ([...m.entry.simplified].some((c) => queryChars.has(c)) ? SHARED_CHAR_PENALTY : 0) }))
+    .sort((a, b) => b.s - a.s)
+  // The window again after the penalties, so they drop noise rather than only reorder it —
+  // unless the AI is unavailable and the related entries are all there is.
+  const bestRelated = related[0]?.s ?? 0
+  const relatedOnly = degraded
+  const kept = relatedOnly ? related.slice(0, DEGRADED_RELATED_CAP) : related.filter((r) => r.s >= bestRelated - RELATED_WINDOW).slice(0, RELATED_CAP)
+  for (const { m } of kept) add(m.entry, 'related', m.score)
+
   const out: MeaningResponse = { query, mode, results: results.slice(0, limit), degraded, indexed }
+  if (hiddenNames) out.hiddenNames = hiddenNames
   if (proposals.status === 'rejected') {
     out.degradedReason = proposals.reason instanceof Error ? proposals.reason.message : String(proposals.reason)
     console.warn(`meaning search degraded for ${JSON.stringify(query)}: ${out.degradedReason}`)

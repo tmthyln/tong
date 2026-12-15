@@ -84,7 +84,7 @@ const SECTIONS = { basic: BASIC, advanced: ADVANCED, meaning: MEANING }
       </div>
       <div v-if="mode === 'meaning'" class="text-caption text-medium-emphasis mt-2">
         Suggestions come from an AI model and are checked against CC-CEDICT, so every result is a real dictionary entry.
-        Filter by characters, words or idioms below the search box.
+        Use the chips above to show only characters, words or idioms.
       </div>
     </v-card-text>
   </v-card>

@@ -5,7 +5,7 @@ import {
   embeddingSenses, entryDocument, entryKind, vectorKey, documentHash, similarEntries, vectorSearch, vectorsAvailable,
   vectorizeFilter,
 } from './vectors'
-import { planVectorRefresh, embedAndStoreVectors, removeVectors, loadExistingVectors, forEachVectorSourcePage, VectorPlanner } from './vector-refresh'
+import { planVectorRefresh, embedAndStoreVectors, forgetVectors, loadExistingVectors, forEachVectorSourcePage, VectorPlanner } from './vector-refresh'
 
 describe('entry documents', () => {
   it('drops cross-references, classifiers, pronunciation notes and pinyin', () => {
@@ -38,6 +38,7 @@ describe('entry documents', () => {
     expect(entryKind({ simplified: '对牛弹琴', pinyin: 'dui4 niu2 tan2 qin2', definitions: ['lit. to play the lute to a cow (idiom)'] })).toBe('idiom')
     expect(entryKind({ simplified: '一模一样', pinyin: 'yi1 mu2 yi1 yang4', definitions: ['exactly the same'] })).toBe('word')
     expect(entryKind({ simplified: '北京', pinyin: 'Bei3 jing1', definitions: ['Beijing'] })).toBe('name')
+    expect(entryKind({ simplified: '依样画葫芦', pinyin: 'yi1 yang4 hua4 hu2 lu5', definitions: ['lit. to draw a gourd from the model (idiom)'] })).toBe('idiom')
     expect(entryKind({ simplified: '杞人忧天', pinyin: 'Qi3 ren2 you1 tian1', definitions: ['lit. like the man of Qi who feared the sky would fall (idiom)'] })).toBe('idiom')
   })
 
@@ -143,13 +144,30 @@ describe('index round trip (fake Vectorize + embeddings, real SQL)', () => {
 
   it('similarEntries says when an entry has no vector', async () => {
     const id = (await env.DB.prepare(`SELECT id FROM dictionary_entry WHERE simplified = '个'`).first<{ id: number }>())!.id
-    expect(await similarEntries(env, id)).toEqual({ indexed: false, results: [] })
+    expect(await similarEntries(env, id)).toEqual({ indexed: false, exists: true, results: [] })
+    expect((await similarEntries(env, 999_999)).exists).toBe(false)
   })
 
-  it('removeVectors deletes vectors and their mappings', async () => {
+  it('similarEntries survives a vector the index has not applied yet', async () => {
+    const id = (await env.DB.prepare(`SELECT id FROM dictionary_entry WHERE simplified = '冰箱'`).first<{ id: number }>())!.id
+    vec.queryById = async () => { throw new Error('vector not found') }
+    expect(await similarEntries(env, id)).toEqual({ indexed: true, exists: true, results: [] })
+  })
+
+  it('forgetVectors drops this database\'s mappings but keeps the shared vectors', async () => {
     const keys = (await loadExistingVectors(env)).map((r) => r.vector_key)
-    await removeVectors(env, keys.slice(0, 2))
-    expect(vec.store.size).toBe(4)
+    await forgetVectors(env, keys.slice(0, 2))
+    expect(vec.store.size).toBe(6)
     expect(await loadExistingVectors(env)).toHaveLength(4)
+    // Unmapped vectors never surface as results.
+    const res = await vectorSearch(env, 'happy', { topK: 10 })
+    expect(new Set(res.map((m) => m.entry.id)).size).toBe(res.length)
+  })
+
+  it('drain hands out full chunks as the plan grows', async () => {
+    const planner = new VectorPlanner([])
+    await planner.add([src(1, '冰箱', ['refrigerator']), src(2, '雨伞', ['umbrella']), src(3, '高兴', ['happy'])])
+    expect(planner.drain(2).map((c) => c.length)).toEqual([2])
+    expect(planner.finish().embed.map((x) => x.title)).toEqual(['高兴'])
   })
 })

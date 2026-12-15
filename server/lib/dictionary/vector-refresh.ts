@@ -67,6 +67,14 @@ export class VectorPlanner {
     }
   }
 
+  /** Take full chunks of planned items as they accumulate (so a big first build never holds them all). */
+  drain(size: number): VectorItem[][] {
+    const chunks: VectorItem[][] = []
+    while (this.embed.length >= size) chunks.push(this.embed.splice(0, size))
+    return chunks
+  }
+
+  /** The rest: items not yet drained, keys to forget, entries skipped. */
   finish(): VectorPlan {
     const remove = this.existing.filter((r) => !this.keep.has(r.vector_key)).map((r) => r.vector_key)
     return { embed: this.embed, remove, skipped: this.skipped }
@@ -117,12 +125,15 @@ export async function embedAndStoreVectors(env: Env, items: VectorItem[]): Promi
   await env.DB.prepare(RECORD_SQL).bind(JSON.stringify(items.map((x) => [x.key, x.entryId, x.hash, x.kind]))).run()
 }
 
-export async function removeVectors(env: Env, keys: string[]): Promise<void> {
-  for (let i = 0; i < keys.length; i += 500) {
-    const chunk = keys.slice(i, i + 500)
-    await dictVectors(env).deleteByIds(chunk)
+/**
+ * Forget keys this database no longer uses. Only the D1 mapping goes: the index is
+ * shared with other environments (dev / production) that may still map the same
+ * key, so its vectors stay. Unmapped vectors are ignored by entriesForKeys.
+ */
+export async function forgetVectors(env: Env, keys: string[]): Promise<void> {
+  for (let i = 0; i < keys.length; i += 5000) {
     await env.DB.prepare(`DELETE FROM dictionary_entry_vector WHERE vector_key IN (SELECT value FROM json_each(?))`)
-      .bind(JSON.stringify(chunk)).run()
+      .bind(JSON.stringify(keys.slice(i, i + 5000))).run()
   }
 }
 

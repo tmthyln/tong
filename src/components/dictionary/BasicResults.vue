@@ -7,7 +7,13 @@ import { computed, ref, watch } from 'vue'
 import DictEntryCard from './DictEntryCard.vue'
 import type { DictEntry, SearchGroup } from '../../types/dictionary'
 
-const props = defineProps<{ groups: SearchGroup[]; query: string; loadingMore: boolean }>()
+const props = defineProps<{
+  groups: SearchGroup[]
+  query: string
+  loadingMore: boolean
+  /** The query's English reading (without en:, quotes or def:), for messages. */
+  englishTerm?: string | null
+}>()
 const emit = defineEmits<{ lookup: [text: string]; more: []; meaning: [] }>()
 
 const GROUP_LABEL: Record<SearchGroup['kind'], string> = {
@@ -69,13 +75,25 @@ const visibleSections = computed(() => sections.value.filter((g) => !only.value 
       </v-chip>
     </div>
     <div v-if="english && english.kind === 'meaning'" class="text-body-2 text-medium-emphasis mb-3">
-      No definition contains “{{ query.trim() }}”. Entries close in meaning:
+      No definition contains “{{ englishTerm ?? query.trim() }}”. Entries close in meaning:
     </div>
     <section v-for="g in visibleSections" :key="g.kind" class="mb-6">
       <div v-if="showGroupHeaders && !only" class="d-flex align-center ga-2 mb-2">
         <span class="text-subtitle-2">{{ GROUP_LABEL[g.kind] }}</span>
         <span class="text-caption text-medium-emphasis">{{ g.results.length }}{{ g.hasMore ? '+' : '' }}</span>
         <v-divider />
+      </div>
+      <div v-if="g.kind === 'english' || g.kind === 'meaning'" class="d-flex justify-end mb-1 meaning-link">
+        <v-btn
+          :variant="meaningProminent ? 'tonal' : 'text'"
+          :color="meaningProminent ? 'primary' : undefined"
+          size="small"
+          prepend-icon="mdi-lightbulb-on-outline"
+          append-icon="mdi-arrow-right"
+          @click="emit('meaning')"
+        >
+          Search by meaning
+        </v-btn>
       </div>
       <template v-for="t in g.tiers" :key="t.tier">
         <div v-if="TIER_LABEL[t.tier] && (g.tiers.length > 1 || t.tier !== 'exact')" class="tier-label text-caption text-medium-emphasis">
@@ -90,18 +108,6 @@ const visibleSections = computed(() => sections.value.filter((g) => !only.value 
           @lookup="emit('lookup', $event)"
         />
       </template>
-      <div v-if="g.kind === 'english' || g.kind === 'meaning'" class="mt-2">
-        <v-btn
-          :variant="meaningProminent ? 'tonal' : 'text'"
-          :color="meaningProminent ? 'primary' : undefined"
-          size="small"
-          prepend-icon="mdi-lightbulb-on-outline"
-          append-icon="mdi-arrow-right"
-          @click="emit('meaning')"
-        >
-          Search by meaning
-        </v-btn>
-      </div>
     </section>
     <div v-if="anyMore" class="d-flex justify-center mb-6">
       <v-btn variant="tonal" :loading="loadingMore" prepend-icon="mdi-chevron-down" @click="emit('more')">Show more</v-btn>

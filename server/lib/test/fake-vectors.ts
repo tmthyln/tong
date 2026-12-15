@@ -3,7 +3,7 @@
 // bag of words (Latin words, single Han characters) — it checks plumbing and
 // ranking code, not embedding quality (that is eval/dictionary-meaning).
 
-const DIM = 64
+const DIM = 512
 
 function tokens(text: string): string[] {
   return [
@@ -68,6 +68,14 @@ function passes(meta: Meta, filter?: Filter): boolean {
   })
 }
 
+/**
+ * Bag-of-words cosine mapped onto the real model's score scale: nothing in common →
+ * 0.40 (like gibberish, under QUERY_FLOOR); one shared word of a few → ~0.55.
+ */
+function calibrate(cos: number): number {
+  return 0.4 + 0.5 * cos
+}
+
 export interface FakeVectorize {
   store: Map<string, { values: number[]; metadata: Meta }>
   upsert(vectors: Array<{ id: string; values: number[]; metadata?: Meta }>): Promise<{ mutationId: string }>
@@ -81,7 +89,7 @@ export function fakeVectorize(): FakeVectorize {
   const query: FakeVectorize['query'] = async (vector, opts = {}) => {
     const matches = [...store.entries()]
       .filter(([, v]) => passes(v.metadata, opts.filter))
-      .map(([id, v]) => ({ id, score: v.values.reduce((s, x, i) => s + x * vector[i]!, 0) }))
+      .map(([id, v]) => ({ id, score: calibrate(v.values.reduce((s, x, i) => s + x * vector[i]!, 0)) }))
       .sort((a, b) => b.score - a.score)
       .slice(0, opts.topK ?? 5)
     return { count: matches.length, matches }

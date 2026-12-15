@@ -174,8 +174,13 @@ async function runText() {
   }
 }
 
-// Meaning search calls an AI model: wait for a real pause in typing.
-watch(query, () => { basicLimit.value = 50; schedule(mode.value === 'meaning' ? 700 : 250) })
+// Meaning search — and Advanced with a description slot ("[afraid of his wife]") —
+// calls an AI model: wait for a real pause in typing.
+const DESCRIPTION_SLOT = /\[[^\]]*\S\s+\S+\s+\S/
+watch(query, (q) => {
+  basicLimit.value = 50
+  schedule(mode.value === 'meaning' || (mode.value === 'advanced' && DESCRIPTION_SLOT.test(q)) ? 700 : 250)
+})
 watch([meaningKind, meaningNames], () => { if (mode.value === 'meaning') schedule(0) })
 watch(mode, (m) => {
   basic.value = null
@@ -211,6 +216,8 @@ function searchByMeaning() {
   navigate(() => { mode.value = 'meaning'; query.value = text })
 }
 const hasEnglishReading = computed(() => textMode.value === 'basic' && !!parsed.value.english)
+/** Basic found nothing: offer the Meaning tab for English and for Chinese (read as a description there). */
+const offerMeaning = computed(() => hasEnglishReading.value || (textMode.value === 'basic' && parsed.value.hasHanzi))
 
 // Focus the search box when switching to a text mode.
 const field = ref<{ focus: () => void } | null>(null)
@@ -292,6 +299,8 @@ onMounted(async () => {
             label
             :variant="meaningKind === k.value ? 'flat' : 'outlined'"
             :color="meaningKind === k.value ? 'primary' : undefined"
+            role="button"
+            :aria-pressed="meaningKind === k.value"
             @click="meaningKind = k.value"
           >
             {{ k.label }}
@@ -303,6 +312,8 @@ onMounted(async () => {
             :variant="meaningNames ? 'flat' : 'outlined'"
             :color="meaningNames ? 'primary' : undefined"
             :prepend-icon="meaningNames ? 'mdi-check' : undefined"
+            role="button"
+            :aria-pressed="meaningNames"
             @click="meaningNames = !meaningNames"
           >
             Include names
@@ -320,7 +331,7 @@ onMounted(async () => {
           <div v-if="basicEmpty" class="text-center py-8 text-medium-emphasis">
             <v-icon icon="mdi-magnify-remove-outline" size="44" class="mb-2 text-disabled" />
             <div class="text-body-1 mb-2">No single entry matches.</div>
-            <div v-if="hasEnglishReading" class="text-body-2 mb-2">
+            <div v-if="offerMeaning" class="text-body-2 mb-2">
               Describe it in other words —
               <v-btn variant="tonal" size="small" color="primary" class="ml-1" prepend-icon="mdi-lightbulb-on-outline" @click="searchByMeaning">search by meaning</v-btn>
             </div>
@@ -328,9 +339,9 @@ onMounted(async () => {
               It may be several words —
               <v-btn variant="tonal" size="small" color="primary" class="ml-1" @click="setMode('advanced')">split it with Advanced</v-btn>
             </div>
-            <div v-else-if="!hasEnglishReading" class="text-body-2">Check the spelling, or open the <a class="link" @click="showHelp = true">syntax guide</a>.</div>
+            <div v-else-if="!offerMeaning" class="text-body-2">Check the spelling, or open the <a class="link" @click="showHelp = true">syntax guide</a>.</div>
           </div>
-          <BasicResults v-else :groups="basic.groups" :query="query" :loading-more="loadingMore" @lookup="lookup" @more="showMore" @meaning="searchByMeaning" />
+          <BasicResults v-else :class="{ stale: loading && !loadingMore }" :groups="basic.groups" :query="query" :english-term="parsed.english" :loading-more="loadingMore" @lookup="lookup" @more="showMore" @meaning="searchByMeaning" />
         </template>
 
         <!-- Advanced -->
@@ -343,14 +354,27 @@ onMounted(async () => {
         </template>
 
         <!-- Meaning -->
-        <template v-else-if="searchMode === 'meaning' && meaning">
-          <v-alert v-if="meaning.error" type="warning" variant="tonal" class="mb-4" :text="meaning.error" />
-          <div v-else-if="meaningEmpty" class="text-center py-8 text-medium-emphasis">
-            <v-icon icon="mdi-magnify-remove-outline" size="44" class="mb-2 text-disabled" />
-            <div class="text-body-1 mb-2">No entries found for this meaning.</div>
-            <div class="text-body-2">Try describing it differently<template v-if="meaningKind !== 'any'">, or show <a class="link" @click="meaningKind = 'any'">all kinds</a></template>.</div>
+        <template v-else-if="searchMode === 'meaning' && (meaning || loading)">
+          <div v-if="loading" class="d-flex align-center ga-2 mb-2 text-caption text-medium-emphasis" role="status">
+            <v-progress-linear indeterminate color="primary" height="2" class="flex-grow-1" />
+            <span class="text-no-wrap">Asking the AI…</span>
           </div>
-          <MeaningResults v-else :response="meaning" :query="query.trim()" @lookup="lookup" />
+          <template v-if="meaning">
+            <v-alert v-if="meaning.error" type="warning" variant="tonal" class="mb-4" :text="meaning.error" />
+            <div v-if="meaningEmpty && !meaning.error" class="text-center py-8 text-medium-emphasis" :class="{ stale: loading }">
+              <v-icon icon="mdi-magnify-remove-outline" size="44" class="mb-2 text-disabled" />
+              <div class="text-body-1 mb-2">Nothing close in meaning.</div>
+              <div class="text-body-2">Try describing it differently<template v-if="meaningKind !== 'any'">, or show <a class="link" @click="meaningKind = 'any'">all kinds</a></template>.</div>
+            </div>
+            <MeaningResults
+              v-else-if="!meaningEmpty"
+              :class="{ stale: loading }"
+              :response="meaning"
+              :query="query.trim()"
+              @lookup="lookup"
+              @include-names="meaningNames = true"
+            />
+          </template>
         </template>
       </template>
 
@@ -371,4 +395,6 @@ onMounted(async () => {
 .dict-page { width: 100%; max-width: 820px; }
 .query-field :deep(input) { font-size: 1.15rem; }
 .link { cursor: pointer; color: rgb(var(--v-theme-primary)); }
+/* Results being replaced by a search in flight. */
+.stale { opacity: 0.5; transition: opacity 0.15s; }
 </style>

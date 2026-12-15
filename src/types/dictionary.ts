@@ -10,6 +10,8 @@ export interface DictEntry {
   definitions: string[]
   freq?: number
   match?: 'exact' | 'prefix' | 'contains' | 'definition' | 'meaning'
+  /** Cosine similarity, for 'meaning' matches. */
+  score?: number
 }
 
 export interface SearchGroup {
@@ -82,6 +84,8 @@ export interface DictionaryStats {
   decompositions: number
   /** Entries with a meaning-search vector (DICT_VECTORS). */
   vectors: number
+  /** When the newest vector was embedded (UTC, SQLite datetime), or null. */
+  vectorsUpdatedAt: string | null
 }
 
 export interface ScoredEntry extends DictEntry {
@@ -98,8 +102,8 @@ export interface SimilarResponse {
 export type MeaningKind = 'any' | 'char' | 'word' | 'idiom'
 
 export interface MeaningResult extends DictEntry {
-  /** query: the word itself; ai: suggested by the AI and found in CC-CEDICT; related: vector neighbour. */
-  source: 'query' | 'ai' | 'related'
+  /** query: the word itself; ai: suggested by the AI and found in CC-CEDICT; definition: defined with the query; related: vector neighbour. */
+  source: 'query' | 'ai' | 'definition' | 'related'
   score?: number
 }
 
@@ -109,5 +113,7 @@ export interface MeaningResponse {
   results: MeaningResult[]
   degraded: boolean
   indexed: boolean
+  /** Proper nouns the AI suggested that the names filter hid. */
+  hiddenNames?: number
   error?: string
 }

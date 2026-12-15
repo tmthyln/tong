@@ -32,4 +32,21 @@ A hit means a gold entry appears in the top 10 (`hit@10`). `MRR@10` is the mean 
 | `backgen` | About 60 CEDICT entries sampled by kind and frequency (words with freq ≥ 50, idioms ≥ 3, characters ≥ 200). `gemma-4-26b`, a different family from the deepseek `MEANING_MODEL`, describes each one *without the words of its own definition* | Strict gold: only the sampled entry counts, so a fair synonym is a miss. Compare systems with each other, not with 100% |
 | `user` | Real lookups: what you wanted a word for while reading, and the word | Empty to start; the most valuable set. Add `{"q": "...", "kind": "desc", "gold": ["..."]}` lines |
 
+## Results (2026-12-15)
+
+Hit@10 / MRR@10; `--model` forces every call (fallback included) onto one model.
+
+| Set | lexical | vectors | llm | **meaning** |
+|---|---|---|---|---|
+| backgen, deepseek-v4.1-flash | 0/59 | 13/59 .08 | 32/59 .38 | **34/59 .39** |
+| backgen, gemma-4-26b (the fallback; before the relevance filters) | 0/59 | 17/59 .10 | 25/59 .25 | 29/59 .26 |
+| probe, deepseek-v4.1-flash | 10/26 .23 | 18/32 .31 | 32/32 .97 | **32/32 .97** |
+
+- **deepseek is clearly better** on the independent set, so it is `MEANING_MODEL`. Its 20 requests/minute account limit (shared with the wiki) is why gemma is the fallback; in production-mode runs, many calls fall back when the limit is busy.
+- **The merged list beats either half everywhere**: neighbours recover entries the LLM misses.
+- **Without the LLM** (`vectors`), results are weak on descriptions. The relevance floor and window (`QUERY_FLOOR`, `RELEVANCE_WINDOW` in `vectors.ts`) trade a few hits (17 → 13 on backgen) for showing nothing on gibberish.
+- **Two changes after the first runs fixed undercounting.** The eval used to keep production's 6 s LLM timeout, which fired under eval load. And unknown compounds (术后并发症) were dropped; they are now salvaged to their longest 3+ character headword.
+
+**Score scale** (best query→entry cosine, measured by embedding queries and querying the index directly): real queries top out at ≥ 0.50 (fridge .52, henpecked .55, a description .50); gibberish at ≤ 0.455 (blorftangle .43, asdfqwer .45). Re-measure `QUERY_FLOOR` (0.47) if the embedding model changes.
+
 Re-run after changing `MEANING_MODEL`, the prompts (`MEANING_PROMPT_VERSION`), `entryDocument()` (`DICT_VECTORS_VERSION`), or `RELATED_CAP`.

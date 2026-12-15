@@ -94,7 +94,13 @@ function splitRefs(def: string): Array<{ text: string; ref?: string }> {
         </span>
       </div>
       <div v-if="!dense && !noSimilar" class="similar mt-1">
-        <button type="button" class="similar-toggle text-caption" :aria-expanded="similarOpen" @click="toggleSimilar">
+        <button
+          type="button"
+          class="similar-toggle text-caption"
+          :aria-expanded="similarOpen"
+          :aria-label="`Similar words to ${entry.simplified}`"
+          @click="toggleSimilar"
+        >
           <v-icon size="14" :icon="similarOpen ? 'mdi-chevron-down' : 'mdi-chevron-right'" />
           Similar words
         </button>
@@ -113,7 +119,14 @@ function splitRefs(def: string): Array<{ text: string; ref?: string }> {
               :traditional="s.traditional"
               :simplified="s.simplified"
             >
-              <v-chip size="small" variant="tonal" class="similar-chip" @click="emit('lookup', s.simplified)">
+              <v-chip
+                size="small"
+                variant="tonal"
+                class="similar-chip"
+                role="link"
+                :aria-label="`${primary}: ${firstSense(s)} — look up`"
+                @click="emit('lookup', s.simplified)"
+              >
                 <span lang="zh">{{ primary }}</span>
                 <span class="ml-1 text-medium-emphasis similar-gloss">{{ firstSense(s) }}</span>
               </v-chip>

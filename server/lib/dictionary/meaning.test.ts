@@ -8,7 +8,7 @@ import { meaningSearch, parseProposals, meaningMessages, normalizeMeaningQuery, 
 const ENTRIES = [
   { t: '妻管嚴', s: '妻管严', p: 'qi1 guan3 yan2', d: ['henpecked male'], freq: 20 },
   { t: '懼內', s: '惧内', p: 'ju4 nei4', d: ['henpecked'], freq: 5 },
-  { t: '怕老婆', s: '怕老婆', p: 'pa4 lao3 po5', d: ["henpecked / to be under one's wife's thumb"], freq: 3 },
+  { t: '怕老婆', s: '怕老婆', p: 'pa4 lao3 po5', d: ['henpecked', "to be under one's wife's thumb"], freq: 3 },
   { t: '怕', s: '怕', p: 'pa4', d: ['to be afraid; to fear'], freq: 9000 },
   { t: '害怕', s: '害怕', p: 'hai4 pa4', d: ['to be afraid; to be scared'], freq: 5000 },
   { t: '老婆', s: '老婆', p: 'lao3 po5', d: ['(coll.) wife'], freq: 3000 },
@@ -18,6 +18,11 @@ const ENTRIES = [
   { t: '快樂', s: '快乐', p: 'Kuai4 le4', d: ['Happy (a name)'] },
   { t: '杞人憂天', s: '杞人忧天', p: 'Qi3 ren2 you1 tian1', d: ['lit. like the man of Qi who feared the sky would fall (idiom)', 'fig. to entertain groundless fears'], freq: 57 },
   { t: '憂', s: '忧', p: 'you1', d: ['to worry'], freq: 400 },
+  { t: '樂', s: '乐', p: 'le4', d: ['happy; cheerful; to laugh'], freq: 8000 },
+  { t: '樂', s: '乐', p: 'yue4', d: ['music'], freq: 8000 },
+  { t: '李白', s: '李白', p: 'Li3 Bai2', d: ['Li Bai (701-762), famous Tang dynasty poet'], freq: 500 },
+  { t: '詩仙', s: '诗仙', p: 'shi1 xian1', d: ['immortal of poetry (epithet of Li Bai)'], freq: 30 },
+  { t: '受氣包', s: '受气包', p: 'shou4 qi4 bao1', d: ['punching bag; henpecked person'], freq: 10 },
 ]
 
 function fakeLlm(reply: (req: ChatRequest) => string | Error): LlmClient & { calls: ChatRequest[] } {
@@ -102,6 +107,41 @@ describe('meaningSearch', () => {
     expect(res.results.some((r) => r.pinyin === 'Kuai4 le4')).toBe(false)
   })
 
+  it('a Chinese description containing a headword is still a description (不怕老婆 is not 怕老婆)', async () => {
+    const res = await meaningSearch(env, { q: '不怕老婆' }, { llm: fakeLlm(() => '{"words": []}') })
+    expect(res.mode).toBe('describe')
+    expect(res.results.some((r) => r.source === 'query')).toBe(false)
+  })
+
+  it('keeps only the readings of a proposed word that fit the meaning (乐 le4, not yue4)', async () => {
+    const res = await meaningSearch(env, { q: 'happy cheerful' }, { llm: fakeLlm(() => '{"words": ["乐"]}') })
+    expect(res.results.filter((r) => r.simplified === '乐' && r.source === 'ai').map((r) => r.pinyin)).toEqual(['le4'])
+  })
+
+  it('says how many suggested names the names filter hid', async () => {
+    const res = await meaningSearch(env, { q: 'famous Tang poet' }, { llm: fakeLlm(() => '{"words": ["李白", "诗仙"]}') })
+    expect(res.results.filter((r) => r.source === 'ai').map((r) => r.simplified)).toEqual(['诗仙'])
+    expect(res.hiddenNames).toBe(1)
+  })
+
+  it('a short English query also gets CEDICT entries defined with it', async () => {
+    const res = await meaningSearch(env, { q: 'henpecked' }, { llm: fakeLlm(() => '{"words": ["妻管严"]}') })
+    const defs = res.results.filter((r) => r.source === 'definition').map((r) => r.simplified)
+    expect(defs).toEqual(expect.arrayContaining(['惧内', '怕老婆']))
+    expect(res.results.findIndex((r) => r.source === 'definition')).toBeGreaterThan(res.results.findIndex((r) => r.source === 'ai'))
+  })
+
+  it('gibberish gets no related entries', async () => {
+    const res = await meaningSearch(env, { q: 'blorftangle zib' }, { llm: fakeLlm(() => '{"words": []}') })
+    expect(res.results).toEqual([])
+  })
+
+  it('a slow LLM times out into the degraded path', async () => {
+    const slow: LlmClient = { chat: () => new Promise((r) => setTimeout(() => r({ model: 'm', content: '{"words": ["怕"]}', finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, neurons: 0 }, latencyMs: 1 }), 200)) }
+    const res = await meaningSearch(env, { q: 'to be afraid' }, { llm: slow, timeoutMs: 20 })
+    expect(res).toMatchObject({ degraded: true, degradedReason: 'timeout' })
+  })
+
   it('kind filter applies to proposals and neighbours', async () => {
     const llm = fakeLlm(() => '{"words": ["杞人忧天", "忧", "害怕"]}')
     const res = await meaningSearch(env, { q: 'worrying about things that will never happen', kind: 'idiom' }, { llm })
@@ -110,9 +150,10 @@ describe('meaningSearch', () => {
   })
 
   it('names=1 lets proper nouns through', async () => {
-    const llm = fakeLlm(() => '{"words": ["快乐"]}')
-    const res = await meaningSearch(env, { q: 'joyful mood', names: true }, { llm })
-    expect(res.results.filter((r) => r.source === 'ai').map((r) => r.pinyin)).toEqual(['kuai4 le4', 'Kuai4 le4'])
+    const llm = fakeLlm(() => '{"words": ["李白", "诗仙"]}')
+    const res = await meaningSearch(env, { q: 'famous Tang poet', names: true }, { llm })
+    expect(res.results.filter((r) => r.source === 'ai').map((r) => r.simplified)).toEqual(['李白', '诗仙'])
+    expect(res.hiddenNames).toBeUndefined()
   })
 
   it('falls back to the second model when the first fails (e.g. its rate limit)', async () => {

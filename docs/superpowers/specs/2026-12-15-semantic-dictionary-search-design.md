@@ -159,9 +159,30 @@ No new query syntax is needed. `[x]` already means "a word meaning x", and the c
 
 Deployment, when the user chooses: create the `tong-dictionary` index and its metadata indexes, apply the migration remotely, run the vectors workflow remotely, then deploy.
 
+## Outcome (implemented 2026-12-15)
+
+Phases 1 to 3 shipped as designed. Changes that came from the eval, and from Phase 4's three independent reviews (API, UX, code):
+
+- **Model.** deepseek-v4.1-flash stays primary: on the independent back-generated set it scores 34/59 against gemma's 29/59. Its 20 requests/minute account limit (shared with the wiki) proved the real constraint, so gemma-4-26b is a fallback on any error. Only the primary's answers are cached, and cache writes ride on `waitUntil`.
+- **Proposals.** The prompt now asks for established dictionary headwords. An unknown compound stands for its longest 3+ character headword covering at least 60% of it (术后并发症 → 并发症). Headword detection for "similar" mode is exact only (不怕老婆 is a description).
+- **The score floor turned out usable after all.** Within one query, scores can't be thresholded, but the *best* query→entry score separates real queries (≥ 0.50) from gibberish (≤ 0.455). `QUERY_FLOOR` (0.47) plus a window below the best match now gate Basic's fallback, Related, and Advanced slot neighbours.
+- **Quality fixes.**
+  - Of a proposed word's readings, keep only those the index puts near the query (乐 le4, not yue4).
+  - Short English queries also get CEDICT's own close definition matches (henpecked → 气管炎, 耙耳朵).
+  - In similar mode, neighbours that merely share a character are demoted (小气 → no 渺小/矮小), and rare single characters are dropped.
+  - Idioms are any 3+ character "(idiom)" entry.
+  - The UI says when names were hidden.
+  - Related is collapsed when the main list has 3+ entries.
+- **Advanced.**
+  - Meaning candidates are shifted, not clamped, below the best *strong* definition match, so they no longer tie (`[really like]`).
+  - Strong definition matches that the index also puts near the slot get a bonus (`[stingy]` no longer picks 咸 "salted"; `[spicy]` → 辣).
+  - An exact parenthetical counts as a sense item (辣 "hot (spicy)").
+- **Shared index.** A database's index update only forgets its own key mappings; vectors are never deleted, since another environment may still map them. Planning streams chunks to R2 so the first build stays well under Worker memory.
+
 ## Risks and open questions
 
 - **Model retirement:** Workers AI retired models on 2026-11-20. Keep `MEANING_MODEL` as a single constant and re-run the eval whenever it changes; cached results are keyed by model, so they invalidate themselves.
 - **LLM blind spots:** the LLM favours common words and set phrases, and rarely proposes obscure CEDICT entries. The "Related" embedding tail covers those.
-- **Shared dev/prod index:** if the local and remote CEDICT versions differ, the last writer wins for a key's vector. The impact is negligible: the definitions differ slightly and the key and mapping stay correct.
+- **Shared dev/prod index:** if the local and remote CEDICT versions differ, the last writer wins for a key's vector. The impact is negligible: the definitions differ slightly and the key and mapping stay correct. Vectors no database maps any more accumulate (they are never deleted). They're harmless, being ignored at query time, and could be swept by a script that compares both databases' keys.
+- **Known limits:** `[like]` resolves to 同 ("like; same"), not 喜欢; the slot has no context to tell the senses apart. A bookish single character can win a slot when its definition is exactly the word (`[stingy]` → 啬).
 - **Open:** should Basic's "Similar meaning" fallback also appear when the English group has 1–2 results? The eval should decide. My starting assumption is no; the chip covers it.

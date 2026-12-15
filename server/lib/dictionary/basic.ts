@@ -14,12 +14,14 @@ import {
   ENTRY_COLUMNS, ENTRY_FROM, ENTRY_ORDER, candidateCondition, ftsDefinitionQuery,
   definitionTier, isCrossReference, withDefinitions, englishScore, simplifications, type DictEntry, type EntryRow,
 } from './entries'
-import { vectorSearch, vectorsAvailable } from './vectors'
+import { QUERY_FLOOR, adjustedScore, relevantMatches, vectorSearch, vectorsAvailable } from './vectors'
 
 export type { DictEntry } from './entries'
 
 /** Entries in the "close in meaning" fallback group. */
 const MEANING_FALLBACK = 8
+/** A light frequency tiebreak among the fallback's close neighbours (a full prior promotes junk). */
+const FALLBACK_FREQ_WEIGHT = 0.01
 
 export interface SearchParams {
   q?: string
@@ -81,7 +83,7 @@ export async function basicSearch(env: Env, params: SearchParams): Promise<Basic
   // Nothing at all matched, and the query has an English reading: entries close in
   // meaning instead. Only then — vector neighbours' scores can't be thresholded, so
   // they never sit next to real lexical matches.
-  if (parsed.english && !params.headwordsOnly && params.semantic !== false && !parsed.defFilters.length && out.groups.every((g) => !g.results.length)) {
+  if (parsed.english && !params.headwordsOnly && params.semantic !== false && !parsed.parts.some((p) => p.kind === 'def') && out.groups.every((g) => !g.results.length)) {
     const near = await meaningFallback(env, parsed.english)
     if (near.length) out.groups = [{ kind: 'meaning', results: near, hasMore: false }]
   }
@@ -91,17 +93,34 @@ export async function basicSearch(env: Env, params: SearchParams): Promise<Basic
 async function meaningFallback(env: Env, english: string): Promise<DictEntry[]> {
   try {
     if (!(await vectorsAvailable(env))) return []
-    const matches = await vectorSearch(env, english, { topK: MEANING_FALLBACK * 2, filter: { excludeNames: true } })
-    return matches.slice(0, MEANING_FALLBACK).map((m) => ({ ...m.entry, match: 'meaning' as const }))
+    // None for gibberish ("asdfqwer"); among close neighbours, commoner words first (冰箱 before 冰棺).
+    const matches = relevantMatches(
+      await vectorSearch(env, english, { topK: MEANING_FALLBACK * 2, filter: { excludeNames: true } }),
+      { floor: QUERY_FLOOR },
+    )
+    return matches
+      .map((m) => ({ m, s: adjustedScore(m) + FALLBACK_FREQ_WEIGHT * Math.log10((m.entry.freq ?? 0) + 1) }))
+      .sort((a, b) => b.s - a.s)
+      .slice(0, MEANING_FALLBACK)
+      .map(({ m }) => ({ ...m.entry, match: 'meaning' as const, score: Math.round(m.score * 1000) / 1000 }))
   } catch {
     return []
   }
 }
 
-/** Flat result list (the agent's dictionarySearch tool and older callers). */
+/**
+ * Flat result list (the agent's dictionarySearch tool and older callers). Lexical
+ * only: a caller that flattens groups can't tell "close in meaning" from a match.
+ */
 export async function searchDictionary(env: Env, params: SearchParams): Promise<DictEntry[]> {
-  const { groups } = await basicSearch(env, params)
+  const { groups } = await basicSearch(env, { semantic: false, ...params })
   return groups.flatMap((g) => g.results)
+}
+
+/** Entries defined with an English word or phrase itself — a whole sense, or one item of it (tiers 0–1) — best first. */
+export async function definitionMatches(env: Env, english: string, limit: number): Promise<DictEntry[]> {
+  const results = await englishSearch(env, english, [], Math.max(limit * 4, 40), null)
+  return results.filter((e) => (definitionTier(e.definitions, english)?.[0] ?? 9) <= 1).slice(0, limit)
 }
 
 // ── Pattern (Chinese / pinyin / wildcards) ───────────────────────────────────

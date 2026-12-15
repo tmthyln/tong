@@ -7,8 +7,10 @@
 //   metadata  { kind: char|word|idiom|name, len, h: text hash } — kind/len are indexed
 //
 // Good at near-synonyms and short English meanings ("fridge" → 冰箱); weak on
-// descriptions, which meaning.ts hands to an LLM. Scores are compressed (relevant
-// ≈ 0.75–0.85, junk ≈ 0.73), so callers rank by score but never threshold on it.
+// descriptions, which meaning.ts hands to an LLM. Scores are compressed: within
+// one query, junk sits barely below good matches, so only two cuts are safe —
+// QUERY_FLOOR on the best query→entry score (gibberish never reaches it) and a
+// window below the best match (relevantMatches).
 // Built by RefreshDictionaryVectorsWorkflow; see the design doc
 // docs/superpowers/specs/2026-12-15-semantic-dictionary-search-design.md.
 
@@ -54,12 +56,13 @@ export function entryDocument(e: { simplified: string; definitions: string[] }):
 }
 
 /**
- * Idioms first: CEDICT capitalises the pinyin of idioms that start with a place
- * or person (杞人忧天 Qi3 ren2 you1 tian1), which would otherwise read as names.
+ * Idioms (CEDICT's "(idiom)" tag, 3+ characters: 画蛇添足 but also 依样画葫芦 and
+ * 欲加之罪，何患无辞) first: CEDICT capitalises the pinyin of idioms that start with a
+ * place or person (杞人忧天 Qi3 ren2 you1 tian1), which would otherwise read as names.
  */
 export function entryKind(e: { simplified: string; pinyin: string; definitions: string[] }): EntryKind {
   const len = [...headwordKey(e.simplified)].length
-  if (len === 4 && e.definitions.some((d) => /\(idiom\)/.test(d))) return 'idiom'
+  if (len >= 3 && e.definitions.some((d) => /\(idiom\)/.test(d))) return 'idiom'
   if (/^[A-Z]/.test(e.pinyin)) return 'name'
   if (len === 1) return 'char'
   return 'word'
@@ -110,6 +113,26 @@ export function vectorizeFilter(f: VectorFilter = {}): VectorizeVectorMetadataFi
 /** Rare single characters (frequency 0) crowd near-synonym lists; nudge them down. */
 const RARE_CHAR_PENALTY = 0.03
 
+/**
+ * Best query→entry score below which a query has no real neighbours: measured
+ * 2026-12-15, real queries (fridge, henpecked, umbrella, descriptions) top out at
+ * ≥ 0.50, gibberish (blorftangle, asdfqwer, xkcd, lorem ipsum) at ≤ 0.455.
+ * Entry→entry scores ("similar words") run higher and don't use it. Re-measure
+ * when the embedding model changes.
+ */
+export const QUERY_FLOOR = 0.47
+/** Matches further than this below the best one are mostly noise. */
+export const RELEVANCE_WINDOW = 0.05
+
+/** Matches worth showing: none when the best is under `floor`, else those within `window` of it. */
+export function relevantMatches(matches: VectorMatch[], opts: { floor?: number; window?: number } = {}): VectorMatch[] {
+  if (!matches.length) return matches
+  const best = Math.max(...matches.map((m) => m.score))
+  if (opts.floor !== undefined && best < opts.floor) return []
+  const window = opts.window ?? RELEVANCE_WINDOW
+  return matches.filter((m) => m.score >= best - window)
+}
+
 export function adjustedScore(m: VectorMatch): number {
   return m.score - ([...m.entry.simplified].length === 1 && !m.entry.freq ? RARE_CHAR_PENALTY : 0)
 }
@@ -124,7 +147,7 @@ export async function entriesForKeys(env: Env, keys: string[]): Promise<Map<stri
               WHERE v.vector_key IN (SELECT value FROM json_each(?))`)
     .bind(JSON.stringify(keys))
     .all<EntryRow & { vector_key: string }>()
-  const entries = await withDefinitions(env, results)
+  const entries = await withDefinitions(env, results.map(({ vector_key: _key, ...row }) => row))
   results.forEach((r, i) => out.set(r.vector_key, entries[i]!))
   return out
 }
@@ -132,9 +155,12 @@ export async function entriesForKeys(env: Env, keys: string[]): Promise<Map<stri
 async function resolveMatches(env: Env, matches: VectorizeMatch[]): Promise<VectorMatch[]> {
   const entries = await entriesForKeys(env, matches.map((m) => m.id))
   const out: VectorMatch[] = []
+  const seen = new Set<number>()
   for (const m of matches) {
     const entry = entries.get(m.id)
-    if (entry) out.push({ entry, score: m.score })
+    // Two keys can map to one entry for a while (its source changed; the old key
+    // is forgotten at the end of the next index update).
+    if (entry && !seen.has(entry.id)) { seen.add(entry.id); out.push({ entry, score: m.score }) }
   }
   return out.sort((a, b) => adjustedScore(b) - adjustedScore(a))
 }
@@ -170,20 +196,31 @@ export async function vectorSearch(env: Env, text: string, opts: { topK?: number
 /**
  * Entries closest in meaning to a given entry, from its own stored vector (no
  * embedding call). Other readings of the same headword are left out, and so are
- * proper nouns unless the entry is one.
+ * proper nouns unless the entry is one (or `filter` says otherwise).
  */
-export async function similarEntries(env: Env, entryId: number, limit = 8): Promise<{ indexed: boolean; results: VectorMatch[] }> {
+export async function similarEntries(
+  env: Env, entryId: number, limit = 8, filter?: VectorFilter,
+): Promise<{ indexed: boolean; exists: boolean; results: VectorMatch[] }> {
   const row = await env.DB
     .prepare(`SELECT v.vector_key, e.simplified, e.pinyin FROM dictionary_entry_vector v
               JOIN dictionary_entry e ON e.id = v.entry_id WHERE v.entry_id = ?`)
     .bind(entryId)
     .first<{ vector_key: string; simplified: string; pinyin: string }>()
-  if (!row) return { indexed: false, results: [] }
-  const res = await dictVectors(env).queryById(row.vector_key, {
-    topK: Math.min(limit * 2 + 6, 100),
-    filter: /^[A-Z]/.test(row.pinyin) ? undefined : vectorizeFilter({ excludeNames: true }),
-    returnMetadata: 'none',
-  })
+  if (!row) {
+    const exists = await env.DB.prepare(`SELECT 1 AS ok FROM dictionary_entry WHERE id = ?`).bind(entryId).first<{ ok: number }>()
+    return { indexed: false, exists: !!exists, results: [] }
+  }
+  let res: VectorizeMatches
+  try {
+    res = await dictVectors(env).queryById(row.vector_key, {
+      topK: Math.min(limit * 2 + 6, 100),
+      filter: vectorizeFilter(filter ?? { excludeNames: !/^[A-Z]/.test(row.pinyin) }),
+      returnMetadata: 'none',
+    })
+  } catch {
+    // The vector isn't (yet) in the index: upserts are applied asynchronously.
+    return { indexed: true, exists: true, results: [] }
+  }
   const self = headwordKey(row.simplified)
   const matches = await resolveMatches(env, (res.matches ?? []).filter((m) => m.id !== row.vector_key))
   const seen = new Set<string>([self])
@@ -195,5 +232,5 @@ export async function similarEntries(env: Env, entryId: number, limit = 8): Prom
     results.push(m)
     if (results.length >= limit) break
   }
-  return { indexed: true, results }
+  return { indexed: true, exists: true, results }
 }

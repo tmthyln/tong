@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 
-// The three dictionary search modes against the local D1 dictionary. Needs
+// The dictionary search modes against the local D1 dictionary. Needs
 // CC-CEDICT loaded (Settings → Dictionary); ranking assertions also need the
 // frequency data (Settings → Character Structure). Skips when the data is missing.
 test.describe('dictionary search', () => {
@@ -73,5 +73,61 @@ test.describe('dictionary search', () => {
     await page.goBack()
     await expect(page).toHaveURL(/mode=advanced/)
     await expect(page.getByPlaceholder(/woaini/)).toHaveValue('图书馆')
+  })
+})
+
+// Search by meaning (#17). The AI and vector endpoints are stubbed, so these run
+// without the meaning index or Workers AI; only the dictionary itself is needed.
+test.describe('dictionary: search by meaning', () => {
+  const entry = (id: number, simplified: string, traditional: string, pinyin: string, definitions: string[], source: string) =>
+    ({ id, simplified, traditional, pinyin, definitions, freq: 10, source })
+
+  test.beforeEach(async ({ request, page }) => {
+    const stats = await (await request.get('/api/dictionary/stats')).json() as { entries: number }
+    test.skip(!stats.entries, 'dictionary data not loaded locally')
+    await page.route('**/api/dictionary/meaning?**', async (route) => {
+      const q = new URL(route.request().url()).searchParams.get('q') ?? ''
+      const kind = new URL(route.request().url()).searchParams.get('kind')
+      const results = kind === 'idiom'
+        ? [entry(3, '杞人忧天', '杞人憂天', 'Qi3 ren2 you1 tian1', ['fig. to entertain groundless fears (idiom)'], 'ai')]
+        : [
+            entry(1, '妻管严', '妻管嚴', 'qi1 guan3 yan2', ['henpecked male'], 'ai'),
+            entry(2, '怕老婆', '怕老婆', 'pa4 lao3 po5', ['henpecked'], 'ai'),
+            entry(4, '惧', '懼', 'ju4', ['to fear'], 'related'),
+          ]
+      await route.fulfill({ json: { query: q, mode: 'describe', results, degraded: false, indexed: true } })
+    })
+  })
+
+  test('Meaning tab: results, Related section, filters in the URL', async ({ page }) => {
+    await page.goto('/dictionary?mode=meaning')
+    await page.getByPlaceholder(/afraid of his wife/).fill('someone who is afraid of his wife')
+    await expect(page.locator('.entry-card .hw-primary').first()).toHaveText(/妻管(严|嚴)/)
+    await expect(page.getByRole('button', { name: /Related \(1\)/ })).toBeVisible()
+    await expect(page.getByText(/checked against CC-CEDICT/).last()).toBeVisible()
+    await page.getByText('Idioms', { exact: true }).click()
+    await expect(page).toHaveURL(/k=idiom/)
+    await expect(page.locator('.entry-card .hw-primary')).toHaveText([/杞人(忧|憂)天/])
+  })
+
+  test('Basic offers search by meaning and carries the English over', async ({ page }) => {
+    await page.goto('/dictionary?mode=basic&q=' + encodeURIComponent('en:cheerful'))
+    await page.getByRole('button', { name: /Search by meaning/ }).first().click()
+    await expect(page).toHaveURL(/mode=meaning/)
+    await expect(page.getByPlaceholder(/afraid of his wife/)).toHaveValue('cheerful')
+    await page.goBack()
+    await expect(page).toHaveURL(/mode=basic/)
+  })
+
+  test('entry cards show Similar words; a chip looks the word up', async ({ page }) => {
+    await page.route('**/api/dictionary/entry/*/similar**', (route) => route.fulfill({
+      json: { indexed: true, results: [{ ...entry(9, '开心', '開心', 'kai1 xin1', ['to feel happy'], 'related'), score: 0.8 }] },
+    }))
+    await page.goto('/dictionary?mode=basic&q=' + encodeURIComponent('高兴'))
+    await page.getByRole('button', { name: 'Similar words' }).first().click()
+    const chip = page.locator('.similar-chip').first()
+    await expect(chip).toContainText('to feel happy')
+    await chip.click()
+    await expect(page).toHaveURL(/q=%E5%BC%80%E5%BF%83/)
   })
 })

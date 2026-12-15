@@ -314,6 +314,15 @@ interface VectorsJob {
 }
 
 const vectorsJob = ref<VectorsJob | null>(null)
+/** How much of the dictionary the meaning index covers, and when it last changed. */
+const vectorsStatus = ref<{ vectors: number; entries: number; vectorsUpdatedAt: string | null } | null>(null)
+
+async function loadVectorsStatus() {
+  try {
+    const res = await fetch('/api/dictionary/stats')
+    if (res.ok) vectorsStatus.value = await res.json() as { vectors: number; entries: number; vectorsUpdatedAt: string | null }
+  } catch { /* optional */ }
+}
 const vectorsStarting = ref(false)
 let vectorsPollTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -335,7 +344,7 @@ function scheduleVectorsPoll(jobId: string) {
     const res = await fetch(`/api/dictionary/vectors/refresh/${jobId}`)
     if (res.ok) {
       vectorsJob.value = await res.json() as VectorsJob
-      if (vectorsJob.value.status !== 'running') stopVectorsPolling()
+      if (vectorsJob.value.status !== 'running') { stopVectorsPolling(); void loadVectorsStatus() }
     }
     if (vectorsPollTimer !== null) scheduleVectorsPoll(jobId)
   }, 3000)
@@ -408,7 +417,7 @@ async function startRefresh() {
   }
 }
 
-onMounted(fetchAll)
+onMounted(() => { void fetchAll(); void loadVectorsStatus() })
 onUnmounted(() => {
   stopPolling()
   stopCharIdsPolling()
@@ -661,6 +670,14 @@ onUnmounted(() => {
             <div class="text-body-2 text-medium-emphasis">
               Embed every dictionary entry (EmbeddingGemma → Vectorize) for search by meaning and "Similar words".
               Only new or changed entries are embedded; re-run after a dictionary refresh. The first run takes a few minutes.
+            </div>
+            <div v-if="vectorsStatus" class="text-caption text-medium-emphasis mt-1">
+              <template v-if="vectorsStatus.vectors">
+                {{ vectorsStatus.vectors.toLocaleString() }} of {{ vectorsStatus.entries.toLocaleString() }} entries indexed<template v-if="vectorsStatus.vectorsUpdatedAt">,
+                last updated {{ new Date(vectorsStatus.vectorsUpdatedAt.replace(' ', 'T') + 'Z').toLocaleDateString() }}</template>
+                (entries that are only cross-references have no vector).
+              </template>
+              <template v-else>Not built yet.</template>
             </div>
           </div>
           <v-btn

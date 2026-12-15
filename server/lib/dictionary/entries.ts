@@ -12,6 +12,8 @@ export interface DictEntry {
   freq?: number
   /** How the entry matched a basic search ('meaning': close in meaning, from the vector index). */
   match?: 'exact' | 'prefix' | 'contains' | 'definition' | 'meaning'
+  /** Cosine similarity, for 'meaning' matches. */
+  score?: number
 }
 
 export interface EntryRow {
@@ -249,7 +251,8 @@ export function definitionTier(defs: string[], english: string): [number, number
     const n = normalizeGloss(d)
     let tier: number | null = null
     if (n === q) tier = 0
-    else if (d.split(/[;,]/).some((c) => normalizeGloss(c) === q)) tier = 1
+    // An item of the sense, or a qualifier saying exactly this: 辣 "hot (spicy)".
+    else if (d.split(/[;,]/).some((c) => normalizeGloss(c) === q) || [...d.matchAll(/\(([^)]*)\)/g)].some((m) => normalizeGloss(m[1]!) === q)) tier = 1
     else if (starts.test(n)) tier = 2
     else if (contains.test(d.toLowerCase().replace(/[-‐–]/g, ' '))) tier = 3
     if (tier !== null && (!best || tier < best[0])) best = [tier, i]

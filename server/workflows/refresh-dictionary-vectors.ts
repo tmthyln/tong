@@ -1,12 +1,13 @@
 import { WorkflowEntrypoint, WorkflowStep, WorkflowEvent } from 'cloudflare:workers'
 import {
-  ITEMS_PER_STEP, VectorPlanner, embedAndStoreVectors, forEachVectorSourcePage, loadExistingVectors, removeVectors,
+  ITEMS_PER_STEP, VectorPlanner, embedAndStoreVectors, forEachVectorSourcePage, loadExistingVectors, forgetVectors,
   type VectorItem,
 } from '../lib/dictionary/vector-refresh'
 
 // Builds / updates the DICT_VECTORS index for semantic dictionary search (#17):
-// embeds every CEDICT entry whose text changed since its last vector, deletes the
-// vectors of entries that are gone, and records keys in dictionary_entry_vector.
+// embeds every CEDICT entry whose text changed since its last vector, records keys
+// in dictionary_entry_vector, and forgets keys of entries that are gone (their
+// vectors stay: the index is shared with other environments).
 // The first run embeds ~120k entries (~170 steps); later runs only what changed.
 // Re-run after a CEDICT refresh. Work lists are staged in R2.
 
@@ -22,17 +23,23 @@ export class RefreshDictionaryVectorsWorkflow extends WorkflowEntrypoint<Env, Pa
     try {
       const { steps, total, removed } = await step.do('plan', async () => {
         await setJob(`stage = 'planning'`)
+        // Chunks go to R2 as they fill, so the first build (~120k items) never sits in memory at once.
         const planner = new VectorPlanner(await loadExistingVectors(this.env))
-        await forEachVectorSourcePage(this.env, (page) => planner.add(page))
+        let steps = 0
+        let total = 0
+        const put = async (chunk: VectorItem[]) => {
+          await this.env.DOCUMENTS.put(`${prefix}/embed-${steps++}.json`, JSON.stringify(chunk))
+          total += chunk.length
+        }
+        await forEachVectorSourcePage(this.env, async (page) => {
+          await planner.add(page)
+          for (const chunk of planner.drain(ITEMS_PER_STEP)) await put(chunk)
+        })
         const plan = planner.finish()
-        const steps = Math.ceil(plan.embed.length / ITEMS_PER_STEP)
-        await Promise.all([
-          this.env.DOCUMENTS.put(`${prefix}/remove.json`, JSON.stringify(plan.remove)),
-          ...Array.from({ length: steps }, (_, i) =>
-            this.env.DOCUMENTS.put(`${prefix}/embed-${i}.json`, JSON.stringify(plan.embed.slice(i * ITEMS_PER_STEP, (i + 1) * ITEMS_PER_STEP)))),
-        ])
-        await setJob(`stage = 'embedding', total = ?, processed = 0`, plan.embed.length)
-        return { steps, total: plan.embed.length, removed: plan.remove.length }
+        if (plan.embed.length) await put(plan.embed)
+        await this.env.DOCUMENTS.put(`${prefix}/remove.json`, JSON.stringify(plan.remove))
+        await setJob(`stage = 'embedding', total = ?, processed = 0`, total)
+        return { steps, total, removed: plan.remove.length }
       })
 
       for (let i = 0; i < steps; i++) {
@@ -41,7 +48,8 @@ export class RefreshDictionaryVectorsWorkflow extends WorkflowEntrypoint<Env, Pa
           if (!obj) throw new Error(`missing ${prefix}/embed-${i}.json`)
           const items: VectorItem[] = await obj.json()
           await embedAndStoreVectors(this.env, items)
-          await setJob(`processed = processed + ?`, items.length)
+          // Cumulative, so a retried step can't count twice.
+          await setJob(`processed = MAX(processed, ?)`, Math.min(total, (i + 1) * ITEMS_PER_STEP))
         })
       }
 
@@ -49,7 +57,7 @@ export class RefreshDictionaryVectorsWorkflow extends WorkflowEntrypoint<Env, Pa
         await setJob(`stage = 'cleanup'`)
         const obj = await this.env.DOCUMENTS.get(`${prefix}/remove.json`)
         const keys: string[] = obj ? await obj.json() : []
-        await removeVectors(this.env, keys)
+        await forgetVectors(this.env, keys)
         await setJob(`removed = ?`, keys.length)
       })
 
