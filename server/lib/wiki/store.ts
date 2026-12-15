@@ -7,83 +7,8 @@ import { DEFAULT_EXCLUDED_TYPES } from './selection'
 import { DEFAULT_STRATEGY, STRATEGIES, type ContextStrategy, type WikiContext } from './context'
 import type { InfoboxRow } from './infobox'
 import type { FactRef } from './facts'
-import type { ParsedSentence } from './parse'
-import type { Verdict } from './verify'
-import type { WikiLanguage } from './generate'
-
-export interface WikiConfig {
-  knowledgeScopeId: number
-  language: WikiLanguage
-  strategy: ContextStrategy
-  model: string | null
-  steering: string | null
-  excludedTypes: string[]
-}
-
-export type PageStatus = 'pending' | 'generating' | 'ready' | 'failed'
-export type GenerationMode = 'full' | 'feedback' | 'stale-sections'
-
-export interface WikiPage {
-  id: number
-  knowledgeScopeId: number
-  entityId: number | null
-  entityLabel: string
-  entityType: string
-  entityAliases: string[]
-  title: string
-  steering: string | null
-  status: PageStatus
-  error: string | null
-  currentRevisionId: number | null
-  dateCreated: string
-  dateModified: string | null
-}
-
-export interface StoredSentence extends ParsedSentence {
-  verdict?: Verdict
-  relevant?: string[]
-}
-
-export interface StoredSection {
-  ordinal: number
-  heading: string | null
-  md: string
-  sentences: StoredSentence[]
-  facts: FactRef[]
-}
-
-export interface WikiRevision {
-  id: number
-  pageId: number
-  revisionNumber: number
-  mode: GenerationMode
-  contentMd: string
-  infobox: InfoboxRow[]
-  context: WikiContext
-  strategy: string
-  model: string
-  steering: Record<string, string | null>
-  feedbackIds: number[]
-  notes: string | null
-  usage: Record<string, unknown>
-  createdBy: string | null
-  dateCreated: string
-  sections: StoredSection[]
-}
-
-export interface WikiFeedback {
-  id: number
-  pageId: number
-  revisionId: number | null
-  sectionOrdinal: number | null
-  quote: string | null
-  kind: string
-  comment: string
-  status: 'open' | 'applied' | 'dismissed'
-  appliedRevisionId: number | null
-  createdBy: string | null
-  dateCreated: string
-}
+import type { WikiConfig, PageStatus, GenerationMode, WikiPage, StoredSentence, StoredSection, WikiRevision, WikiFeedback, RevisionSummary } from '../../../shared/wiki/types'
+export type { WikiConfig, PageStatus, GenerationMode, WikiPage, StoredSentence, StoredSection, WikiRevision, WikiFeedback, RevisionSummary }
 
 const now = () => new Date().toISOString()
 const json = <T>(s: string | null | undefined, fallback: T): T => {
@@ -328,18 +253,6 @@ export async function getRevision(db: D1Database, revisionId: number): Promise<W
       facts: json(s.facts_json, []),
     })),
   }
-}
-
-export interface RevisionSummary {
-  id: number
-  revisionNumber: number
-  mode: GenerationMode
-  model: string
-  strategy: string
-  feedbackIds: number[]
-  steering: Record<string, string | null>
-  createdBy: string | null
-  dateCreated: string
 }
 
 export async function listRevisions(db: D1Database, pageId: number): Promise<RevisionSummary[]> {

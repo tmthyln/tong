@@ -11,17 +11,10 @@
  * Sentences keep their raw Markdown (`md`) so the client renders links and
  * citation markers itself; `p` groups sentences into paragraphs / list items.
  */
-
-export interface ParsedSentence {
-  /** Paragraph (or list item) index within the section. */
-  p: number
-  list?: boolean
-  md: string
-  /** Citation ids in order, deduplicated: 'E3', 'U1'. */
-  citations: string[]
-  /** Resolved wikilink entity ids. */
-  links: number[]
-}
+import type { ParsedSentence } from '../../../shared/wiki/types'
+export type { ParsedSentence }
+import { CITATION_RE, WIKILINK_RE, plainText } from '../../../shared/wiki/inline'
+export { CITATION_RE, WIKILINK_RE, plainText }
 
 export interface ParsedSection {
   ordinal: number
@@ -39,12 +32,10 @@ export interface ParsedArticle {
   unresolvedLinks: string[]
 }
 
-export const CITATION_RE = /\[((?:E|U)\d+)\]/g
-export const WIKILINK_RE = /\[\[([^\]|\n]+?)(?:\|([^\]\n]+?))?\]\]/g
 
 /**
  * Canonicalise citation markers models write in other shapes: `[[E16]]`,
- * `[E1, E16]`, `[[E1; U2]]`, `【E3】`, `(E3)` → `[E1][E16]`.
+ * `[E1, E16]`, `[[E1; U2]]`, `【E3】`, `(E3)`, unbalanced `[[E9][E12]` → `[E1][E16]`.
  */
 export function normalizeCitations(s: string): string {
   const ids = (inner: string) =>
@@ -57,6 +48,9 @@ export function normalizeCitations(s: string): string {
     .replace(/\[\[\s*((?:[EU]\d+[\s,;，、；]*)+)\]\]/g, (_, inner) => ids(inner))
     .replace(/[\[【]\s*((?:[EU]\d+[\s,;，、；]+)+[EU]\d+)\s*[\]】]/g, (_, inner) => ids(inner))
     .replace(/【\s*([EU]\d+)\s*】/g, '[$1]')
+    // Unbalanced doubles: "[[E9][E12]", "[E9]]"
+    .replace(/\[\[([EU]\d+)\](?!\])/g, '[$1]')
+    .replace(/(^|[^[])\[([EU]\d+)\]\](?!\])/g, '$1[$2]')
     .replace(/[(（]\s*((?:[EU]\d+[\s,;，、；]*)+)[)）]/g, (_, inner) => ids(inner))
 }
 
@@ -193,14 +187,4 @@ export function parseArticle(raw: string, opts: ParseOptions): ParsedArticle {
     return { ordinal, heading: s.heading, md: s.md, sentences }
   })
   return { sections, notes, invalidCitations: [...invalid], unresolvedLinks: [...unresolved] }
-}
-
-/** Plain text of a sentence: links → display text, citations removed, emphasis stripped. */
-export function plainText(md: string): string {
-  return md
-    .replace(WIKILINK_RE, (_, l, d) => (d ?? l).trim())
-    .replace(CITATION_RE, '')
-    .replace(/\*\*|__|\*|_/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
 }

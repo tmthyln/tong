@@ -127,7 +127,7 @@ export async function draftPage(db: D1Database, req: DraftRequest, deps: DraftDe
     notes: parsed.notes,
     sections: stored,
     context,
-    infobox: buildInfobox(graph, entity.id, edgeTypes),
+    infobox: buildInfobox(graph, entity.id, edgeTypes, config.excludedTypes),
     strategy,
     model,
     steering,

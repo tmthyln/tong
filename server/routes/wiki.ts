@@ -11,8 +11,10 @@ import { loadScopeGraph, resolvePageEntity, type ScopeGraph } from '../lib/wiki/
 import { buildInfobox } from '../lib/wiki/infobox'
 import { loadEdgeTypes } from '../lib/wiki/pipeline'
 import { rankEntities } from '../lib/wiki/selection'
+import { newFacts, staleSections } from '../lib/wiki/staleness'
 import {
   addFeedback,
+  currentSectionFacts,
   deletePage,
   ensurePage,
   getConfig,
@@ -109,6 +111,7 @@ wikiRoutes.get('/scope/:id', async (c) => {
     pageByEntity.set(e.id, p.id)
     entityByPage.set(p.id, e)
   }
+  const stale = await staleSections(c.env.DB, graph, await currentSectionFacts(c.env.DB, scopeId))
   const candidates = rankEntities(graph, { excludedTypes: config.excludedTypes })
     .slice(0, 300)
     .map((cand) => ({ ...cand, pageId: pageByEntity.get(cand.entityId) ?? null }))
@@ -119,6 +122,7 @@ wikiRoutes.get('/scope/:id', async (c) => {
       ...p,
       preferredTranslation: entityByPage.get(p.id)?.preferredTranslation ?? null,
       openFeedback: openFeedback.get(p.id) ?? 0,
+      staleSections: stale.get(p.id)?.length ?? 0,
       // The entity left the graph (deleted / re-resolved beyond recognition).
       orphaned: !entityByPage.has(p.id),
     })),
@@ -190,13 +194,29 @@ wikiRoutes.get('/page/:id', async (c) => {
   ])
   if (revision && revision.pageId !== pageId) return c.json({ error: 'Revision belongs to another page' }, 400)
   const entity = resolvePageEntity(graph, { entityId: page.entityId, label: page.entityLabel, type: page.entityType, aliases: page.entityAliases })
-  const infobox = entity ? buildInfobox(graph, entity.id, edgeTypes) : (revision?.infobox ?? [])
+  const config = await getConfig(c.env.DB, page.knowledgeScopeId)
+  const infobox = entity ? buildInfobox(graph, entity.id, edgeTypes, config.excludedTypes) : (revision?.infobox ?? [])
   const linked = [
     ...(revision?.sections.flatMap((s) => s.sentences.flatMap((t) => t.links)) ?? []),
     ...(revision?.context?.entities.map((e) => e.id) ?? []),
     ...infobox.flatMap((r) => r.values.map((v) => v.entityId).filter((x): x is number => x !== null)),
   ]
   const scope = await c.env.DB.prepare('SELECT id, name FROM knowledge_scope WHERE id = ?').bind(page.knowledgeScopeId).first<{ id: number; name: string }>()
+  // Staleness only means something for the current revision.
+  const staleness =
+    revision && revision.id === page.currentRevisionId
+      ? {
+          sections:
+            (
+              await staleSections(
+                c.env.DB,
+                graph,
+                revision.sections.map((s) => ({ pageId, ordinal: s.ordinal, heading: s.heading, facts: s.facts })),
+              )
+            ).get(pageId) ?? [],
+          newFacts: entity ? newFacts(graph, entity.id, revision.context) : [],
+        }
+      : null
   return c.json({
     page,
     scope,
@@ -208,6 +228,7 @@ wikiRoutes.get('/page/:id', async (c) => {
     links: await linkTargets(c, graph, linked),
     revisions,
     feedback,
+    staleness,
   })
 })
 

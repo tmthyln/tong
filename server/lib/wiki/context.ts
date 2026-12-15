@@ -14,81 +14,13 @@
  * the located evidence quotes of the facts they support.
  */
 import { loadChunks, neighboursOf, relationsOf, type ChunkText, type ScopeGraph, type WikiRelation } from './graph'
+import { STRATEGIES } from '../../../shared/wiki/types'
+export { STRATEGIES }
+import type { ContextStrategy, ContextEntity, ContextFact, Span, ContextPassage, EditorNote, WikiContext } from '../../../shared/wiki/types'
+export type { ContextStrategy, ContextEntity, ContextFact, Span, ContextPassage, EditorNote, WikiContext }
 
-export const STRATEGIES = ['mentions', 'semantic', 'kg-1hop', 'kg-2hop', 'kg-cover'] as const
-export type ContextStrategy = (typeof STRATEGIES)[number]
 export const DEFAULT_STRATEGY: ContextStrategy = 'kg-cover'
 export const DEFAULT_BUDGET_CHARS = 9000
-
-export interface ContextEntity {
-  id: number
-  label: string
-  type: string
-  preferredTranslation: string | null
-  aliases: string[]
-  mentions: number
-}
-
-export interface ContextFact {
-  key: string
-  from: number
-  to: number
-  edgeType: string
-  /** Distinct evidence quotes (up to 3). */
-  explanations: string[]
-  evidenceCount: number
-  /** Passage ids (E-numbers) that evidence this fact. */
-  passageIds: string[]
-  /** 1 = touches the subject, 2 = between neighbours. */
-  hop: 1 | 2
-}
-
-export interface Span {
-  start: number
-  end: number
-}
-
-export interface ContextPassage {
-  id: string
-  chunkId: number
-  documentId: number
-  documentTitle: string
-  chunkOrder: number
-  text: string
-  highlights: Array<Span & { entityId: number }>
-  quotes: Array<Span & { factKey: string }>
-  /** Keys of graph facts (relations) with evidence in this chunk among context entities. */
-  factKeys: string[]
-  /** Why it was picked (debugging / inspector): 'fact', 'mention', 'semantic', 'feedback'. */
-  reason: string
-}
-
-export interface EditorNote {
-  id: string
-  feedbackId: number
-  kind: string
-  text: string
-  quote: string | null
-}
-
-export interface WikiContext {
-  strategy: ContextStrategy
-  subjectId: number
-  entities: ContextEntity[]
-  /** Facts shown to the model (empty for graph-free strategies). */
-  facts: ContextFact[]
-  passages: ContextPassage[]
-  notes: EditorNote[]
-  stats: {
-    chars: number
-    budgetChars: number
-    subjectMentions: number
-    subjectDocuments: number
-    coveredDocuments: number
-    oneHopFacts: number
-    coveredOneHopFacts: number
-  }
-}
 
 export interface AssembleOptions {
   strategy?: ContextStrategy
@@ -236,6 +168,7 @@ export async function assembleContext(
     facts,
     passages,
     notes: opts.notes ?? [],
+    subjectFactKeys: oneHop.map((r) => r.key),
     stats: {
       chars: used,
       budgetChars: budget,

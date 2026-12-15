@@ -179,5 +179,6 @@ describe('normalizeCitations', () => {
     expect(normalizeCitations('a[[E16]]. b[[E1, E16, E18]]. c [E2; U1]. d【E3】 e (E4, E5) [[唐三|Tang San]] [[E7|x]]')).toBe(
       'a[E16]. b[E1][E16][E18]. c [E2][U1]. d[E3] e [E4][E5] [[唐三|Tang San]] [[E7|x]]',
     )
+    expect(normalizeCitations('father [[E9][E12]. smith [[E29][E30]. x [E4]]. [[唐三]]')).toBe('father [E9][E12]. smith [E29][E30]. x [E4]. [[唐三]]')
   })
 })

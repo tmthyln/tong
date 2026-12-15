@@ -10,11 +10,8 @@
  * Keys never contain ids of extracted_entity rows, which churn on re-resolution.
  */
 import { entityKey, type ScopeGraph, type WikiEntity, type WikiRelation } from './graph'
-
-export interface FactRef {
-  key: string
-  fp: string
-}
+import type { FactRef } from '../../../shared/wiki/types'
+export type { FactRef }
 
 /** FNV-1a 32-bit, hex. Sync and dependency-free; collisions only cause a missed "changed". */
 export function fnv1a(s: string): string {

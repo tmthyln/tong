@@ -5,6 +5,8 @@
  * and extraction noise. Any entity can still get a page on demand.
  */
 import { neighboursOf, type ScopeGraph, type WikiEntity } from './graph'
+import type { PageCandidate } from '../../../shared/wiki/types'
+export type { PageCandidate }
 
 export const DEFAULT_EXCLUDED_TYPES = ['STATE', 'TIME.ABSOLUTE', 'TIME.INTERVAL']
 
@@ -12,18 +14,6 @@ export interface SelectionOptions {
   excludedTypes?: string[]
   minMentions?: number
   limit?: number
-}
-
-export interface PageCandidate {
-  entityId: number
-  label: string
-  type: string
-  preferredTranslation: string | null
-  mentions: number
-  documents: number
-  degree: number
-  salience: number
-  eligible: boolean
 }
 
 export function salience(mentions: number, documents: number, degree: number): number {

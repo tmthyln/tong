@@ -5,12 +5,12 @@
  */
 import type { ChatMessage, ChatResult, LlmClient } from '../extraction/llm'
 import type { ContextEntity, WikiContext } from './context'
+import type { WikiLanguage } from '../../../shared/wiki/types'
+export type { WikiLanguage }
 
 /** Default generator (benchmarked in eval/wiki; see README there). */
 export const WIKI_MODEL = '@cf/google/gemma-4-26b-a4b-it'
 export const WIKI_MAX_TOKENS = 3000
-
-export type WikiLanguage = 'en' | 'zh'
 
 export interface Steering {
   /** Wiki-wide instructions (wiki_config.steering). */

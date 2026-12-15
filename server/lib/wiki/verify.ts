@@ -9,10 +9,10 @@ import { extractJsonObject } from '../llm-utils'
 import { addUsage, EMPTY_USAGE, type ChatUsage, type LlmClient } from '../extraction/llm'
 import type { ContextPassage, EditorNote } from './context'
 import { plainText, type ParsedSection } from './parse'
+import type { Verdict } from '../../../shared/wiki/types'
+export type { Verdict }
 
 export const VERIFY_MODEL = '@cf/qwen/qwen3.8-27b'
-
-export type Verdict = 'supported' | 'partial' | 'unsupported' | 'uncited'
 
 export interface SentenceVerdict {
   section: number

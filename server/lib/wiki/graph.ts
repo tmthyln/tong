@@ -75,7 +75,7 @@ export interface ScopeGraph {
   ownerOf: Map<number, number>
   /** chunk id → { documentId, order } for every chunk of the scope's documents. */
   chunks: Map<number, { documentId: number; order: number }>
-  /** Document id → rank in reading order (sort_index, then title, then id). */
+  /** Document id → rank in reading order (sort_index, then upload order). Titles don't sort: 第二章 < 第一章 by collation. */
   docRank: Map<number, number>
 }
 
@@ -162,7 +162,7 @@ export async function loadScopeGraph(db: D1Database, scopeId: number): Promise<S
   const documents = new Map(docRows.results.map((d) => [d.id, { id: d.id, title: d.title, sortIndex: d.sort_index }]))
   const docRank = new Map(
     [...documents.values()]
-      .sort((a, b) => (a.sortIndex ?? Infinity) - (b.sortIndex ?? Infinity) || a.title.localeCompare(b.title, 'zh') || a.id - b.id)
+      .sort((a, b) => (a.sortIndex ?? Infinity) - (b.sortIndex ?? Infinity) || a.id - b.id)
       .map((d, i) => [d.id, i]),
   )
   const chunks = new Map(chunkRows.results.map((c) => [c.id, { documentId: c.source_document_id, order: c.chunk_order }]))

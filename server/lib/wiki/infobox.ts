@@ -3,20 +3,8 @@
  * so it is always current and every value carries its evidence chunks.
  */
 import { relationsOf, type ScopeGraph } from './graph'
-
-export interface InfoboxValue {
-  /** Linked entity id, or null for a plain value. */
-  entityId: number | null
-  text: string
-  /** Evidence chunk ids (first few) and quotes backing this value. */
-  chunkIds: number[]
-  quotes: string[]
-}
-
-export interface InfoboxRow {
-  label: string
-  values: InfoboxValue[]
-}
+import type { InfoboxValue, InfoboxRow } from '../../../shared/wiki/types'
+export type { InfoboxValue, InfoboxRow }
 
 export interface EdgeTypeName {
   name: string
@@ -29,9 +17,10 @@ export function humanizeEdge(name: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1)
 }
 
-const MAX_VALUES = 8
+const MAX_VALUES = 6
 
-export function buildInfobox(graph: ScopeGraph, entityId: number, edgeTypes: EdgeTypeName[] = []): InfoboxRow[] {
+/** `excludedTypes`: entity types never shown as relation values (states, times: mostly extraction noise). */
+export function buildInfobox(graph: ScopeGraph, entityId: number, edgeTypes: EdgeTypeName[] = [], excludedTypes: string[] = []): InfoboxRow[] {
   const e = graph.entities.get(entityId)
   if (!e) return []
   const reverse = new Map(edgeTypes.map((t) => [t.name, t.reverseName]))
@@ -58,7 +47,7 @@ export function buildInfobox(graph: ScopeGraph, entityId: number, edgeTypes: Edg
   for (const r of relationsOf(graph, entityId)) {
     const outgoing = r.from === entityId
     const other = graph.entities.get(outgoing ? r.to : r.from)
-    if (!other) continue
+    if (!other || excludedTypes.includes(other.type)) continue
     const label = outgoing ? humanizeEdge(r.edgeType) : reverse.get(r.edgeType) ? humanizeEdge(reverse.get(r.edgeType)!) : `${humanizeEdge(r.edgeType)} (of)`
     const gk = `${outgoing ? '>' : '<'}${r.edgeType}`
     let g = groups.get(gk)
