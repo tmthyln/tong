@@ -275,7 +275,7 @@ watch(
                 <v-list-item v-bind="props" :subtitle="item.raw.subtitle" />
               </template>
             </v-select>
-            <v-text-field v-model="configDraft.model" label="Model" placeholder="@cf/google/gemma-4-26b-a4b-it (default)" density="compact" class="mb-2" persistent-placeholder />
+            <v-text-field v-model="configDraft.model" label="Model" placeholder="@cf/deepseek-ai/deepseek-v4.1-flash-1017 (default; @cf/google/gemma-4-26b-a4b-it is ~3.5× cheaper)" density="compact" class="mb-2" persistent-placeholder />
             <v-textarea
               v-model="configDraft.steering"
               label="Steering instructions (all pages)"

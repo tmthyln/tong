@@ -8,8 +8,12 @@ import type { ContextEntity, WikiContext } from './context'
 import type { WikiLanguage } from '../../../shared/wiki/types'
 export type { WikiLanguage }
 
-/** Default generator (benchmarked in eval/wiki; see README there). */
-export const WIKI_MODEL = '@cf/google/gemma-4-26b-a4b-it'
+/**
+ * Default generator, from eval/wiki (README): deepseek-v4.1-flash had the best
+ * citation support (0.99 vs gemma-4-26b 0.95) and wrote ~2.5× longer pages at
+ * ~3.5× the cost ($0.0034/page). gemma-4-26b is the cheap option (wiki settings).
+ */
+export const WIKI_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1017'
 export const WIKI_MAX_TOKENS = 3000
 
 export interface Steering {
