@@ -74,6 +74,7 @@ const navItems = [
   { title: 'Lexicon', icon: 'mdi-format-list-bulleted-type', to: '/lexicon' },
   { title: 'Knowledge Graph', icon: 'mdi-graph-outline', to: '/knowledge-graph' },
   { title: 'Knowledge Scopes', icon: 'mdi-layers-triple-outline', to: '/knowledge-scopes' },
+  { title: 'Wiki', icon: 'mdi-book-open-page-variant-outline', to: '/wiki' },
   { title: 'Cookoffs', icon: 'mdi-pot-steam-outline', to: '/cookoffs' },
   { title: 'Settings', icon: 'mdi-cog', to: '/settings' },
 ]

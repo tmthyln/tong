@@ -40,6 +40,21 @@ const router = createRouter({
       component: () => import('../views/KnowledgeScopesView.vue'),
     },
     {
+      path: '/wiki',
+      name: 'wiki',
+      component: () => import('../views/WikiView.vue'),
+    },
+    {
+      path: '/wiki/:scopeId',
+      name: 'wiki-scope',
+      component: () => import('../views/WikiView.vue'),
+    },
+    {
+      path: '/wiki/:scopeId/page/:pageId',
+      name: 'wiki-page',
+      component: () => import('../views/WikiPageView.vue'),
+    },
+    {
       path: '/library',
       name: 'library',
       component: () => import('../views/LibraryView.vue'),

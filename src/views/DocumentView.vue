@@ -438,11 +438,25 @@ function observeChunks() {
   }
 }
 
+/** Deep link from the wiki's evidence inspector: /document/:id?chunk=<chunkId> scrolls to and flashes the chunk. */
+function revealLinkedChunk() {
+  const id = Number(route.query.chunk)
+  if (!id) return
+  const el = window.document.querySelector<HTMLElement>(`[data-chunk-id="${id}"]`)
+  if (!el) return
+  // Instant, and again once late content (drafts, annotations) has shifted the layout.
+  el.scrollIntoView({ block: 'center' })
+  setTimeout(() => el.scrollIntoView({ block: 'center' }), 400)
+  el.classList.add('chunk-flash')
+  setTimeout(() => el.classList.remove('chunk-flash'), 2400)
+}
+
 watch(document, async (val) => {
   if (!val) return
   observedChunks.clear()
   await nextTick()
   observeChunks()
+  revealLinkedChunk()
 })
 
 onMounted(() => {
@@ -1440,5 +1454,13 @@ onUnmounted(() => {
   text-decoration: underline wavy rgba(var(--v-theme-error), 0.95);
   text-decoration-thickness: 1px;
   text-underline-offset: 3px;
+}
+.chunk-flash {
+  animation: chunk-flash 2.4s ease-out;
+  border-radius: 4px;
+}
+@keyframes chunk-flash {
+  0%, 40% { background: rgba(var(--v-theme-warning), 0.35); }
+  100% { background: transparent; }
 }
 </style>
