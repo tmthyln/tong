@@ -10,6 +10,7 @@ npm run eval:wiki -- snapshot                       # copy .wrangler's local D1 
 npm run eval:wiki -- run --subjects=10 --reps=2 --name=strategies
 npm run eval:wiki -- run --strategies=kg-cover,mentions --models=@cf/google/gemma-4-26b-a4b-it,@cf/deepseek-ai/deepseek-v4.1-flash-1017 --name=models
 npm run eval:wiki -- table eval/wiki/results/strategies.json
+npm run eval:wiki -- run --strategies=agentic-ablation --models=@cf/deepseek-ai/deepseek-v4.1-flash-1017 --reps=2 --name=agentic-ablation
 ```
 
 Data and results are gitignored, because they contain novel text. Calls go through the
@@ -137,7 +138,8 @@ not a retelling), small effect.
 
 ### v2 findings
 
-- **Agentic research is the strongest strategy with a capable model.** With deepseek it
+- *(Revised by the v3 ablation below: with a second run, kg-cover reaches 0.89 and agentic 0.90; the gap was run-to-run noise.)*
+  **Agentic research is the strongest strategy with a capable model.** With deepseek it
   ties for the best support (0.99) and has the best fact coverage (0.92 vs 0.84 for
   kg-cover). It made 12 requests per page over 3 rounds, at 2.3× kg-cover's cost
   (still under $0.01 a page). Its requests are sensible: in a live run on 唐昊 it
@@ -155,3 +157,57 @@ not a retelling), small effect.
   mentions. The crawl and 2-hop contexts carry the most dead weight.
 - The earlier findings hold: support doesn't separate strategies; graph context raises
   fact coverage (kg-1hop/2hop/cover 0.93–0.94 vs 0.80–0.82 for the graph-free ones).
+
+## v3: agentic tool ablation (2026-12-15)
+
+`--strategies=agentic-ablation` offers the researcher only some tool groups: **text** =
+`search_text`, **semantic** = `search_semantic`, **graph** = `crawl` + `entity`. It runs all,
+none (the 5,000-char kg-cover starting context with no research), each group alone, and
+each group left out. deepseek, 10 subjects × 2 runs = 20 pages per cell, same snapshot as v2.
+**core-cov** is fact coverage without state/time facts (`factCoverage(…, EXCLUDED)`); the
+95% CI is a bootstrap over pages.
+
+| tools | support (95% CI) | uncited | fact-cov | core-cov (95% CI) | used | words | requests | passages | $/100 pages |
+|---|---|---|---|---|---|---|---|---|---|
+| none | 0.99 (0.98–0.99) | 0.03 | 0.94 | 0.95 (0.89–0.99) | 0.84 | 646 | 0 | 20 | 0.21 |
+| semantic | 0.99 (0.98–0.99) | 0.02 | 0.93 | 0.95 (0.90–0.99) | 0.53 | 675 | 9.0 | 49 | 0.73 |
+| graph | 0.98 (0.97–0.99) | 0.02 | 0.93 | 0.95 (0.90–0.99) | 0.74 | 803 | 12.0 | 29 | 0.52 |
+| text | 0.98 (0.98–0.99) | 0.04 | 0.90 | 0.91 (0.84–0.97) | 0.53 | 723 | 11.9 | 48 | 0.68 |
+| all | 0.99 (0.98–0.99) | 0.02 | 0.90 | 0.89 (0.81–0.96) | 0.50 | 750 | 11.8 | 48 | 0.75 |
+| text+graph (no semantic) | 0.98 (0.97–0.99) | 0.03 | 0.87 | 0.89 (0.81–0.96) | 0.57 | 708 | 12.0 | 42 | 0.70 |
+| semantic+graph (no text) | 0.99 (0.98–0.99) | 0.03 | 0.87 | 0.88 (0.78–0.96) | 0.49 | 677 | 12.0 | 49 | 0.75 |
+| text+semantic (no graph) | 0.99 (0.98–0.99) | 0.03 | 0.84 | 0.88 (0.79–0.96) | 0.51 | 854 | 11.2 | 52 | 0.79 |
+| *kg-cover, 9,000 chars (control)* | 0.98 (0.97–0.99) | 0.04 | 0.89 | 0.91 (0.83–0.97) | 0.79 | 758 | — | — | 0.25 |
+
+Per tool, with all tools on: requests per page, passages returned per page, and the share
+of those passages the article cites.
+
+| tool | requests | passages | cited |
+|---|---|---|---|
+| search_text | 3.4 | 6.5 | 36% |
+| search_semantic | 4.3 | 16.4 | 32% |
+| crawl | 3.3 | 4.8 | 47% |
+| entity | 0.8 | 0 (a note) | — |
+
+Used alone, crawl passages are cited most (55%), text and semantic search about 35%.
+
+### v3 findings
+
+- **On six chapters, no research tool measurably helps.** Every cell's coverage interval
+  overlaps the others, support is 0.98–0.99 throughout, and the cheapest cell, no research,
+  is at the top (core-cov 0.95, 84% of passages cited, a third of the cost). The starting
+  kg-cover context already holds most of what there is to say about these subjects; research
+  adds passages that the writer mostly doesn't cite (utilisation falls from 0.84 to about 0.5).
+- **The v2 "agentic is best" result was noise.** A second run of kg-cover scored 0.89 (v2:
+  0.84) and of agentic 0.89 (v2: 0.92). Two runs of 10 pages can't separate differences of
+  ±0.05 in fact coverage. Treat single-run gaps of that size as noise.
+- **Graph lookups are the most efficient tool.** Crawl passages are cited most (47–56%).
+  Graph-only research ties no-research on coverage with the fewest extra passages (29). The
+  `entity` tool returns only a note: it helps the agent orient but never adds evidence.
+- **Search tools add bulk.** Semantic search returns the most passages (16 a page) for the
+  lowest citation rate. Text plus semantic without graph writes the longest pages (854 words)
+  with the lowest coverage.
+- Research should help where the starting context can't hold the subject: long books,
+  subjects spread over many chapters. This corpus can't test that. Until it can, kg-cover
+  stays the default, and an agentic default, if any, would offer graph tools only.
+

@@ -22,33 +22,42 @@ export const MAX_REQUESTS = 4
 export const RESEARCH_MAX_CHARS = 14000
 const PER_REQUEST = 4
 
-type Tool = 'search_text' | 'search_semantic' | 'crawl' | 'entity'
+export const RESEARCH_TOOLS = ['search_text', 'search_semantic', 'crawl', 'entity'] as const
+export type ResearchTool = (typeof RESEARCH_TOOLS)[number]
+type Tool = ResearchTool
 interface Request {
   tool: Tool
   args: Record<string, string>
   reason?: string
 }
 
-const SYSTEM = `You are researching a wiki article about one subject in a collection of Chinese texts, before writing it. You see the passages gathered so far (shortened) and the knowledge-graph facts about the subject. Ask for what is missing: periods of the subject's story with no passage, important relations without evidence, names you cannot place.
+const TOOL_LINES: Record<Tool, string> = {
+  search_text: '- {"tool":"search_text","args":{"term":"<Chinese word or name>"}}: passages containing the exact text',
+  search_semantic: '- {"tool":"search_semantic","args":{"query":"<description>"}}: passages about a topic',
+  crawl: '- {"tool":"crawl","args":{"entity":"<label>","edge":"<EDGE_TYPE, optional>"}}: an entity\'s relations with evidence passages',
+  entity: '- {"tool":"entity","args":{"label":"<label>"}}: an entity\'s names, mentions and documents',
+}
+
+/** The research system prompt, listing only the tools on offer (ablations). */
+export function researchSystemPrompt(tools: readonly Tool[] = RESEARCH_TOOLS): string {
+  return `You are researching a wiki article about one subject in a collection of Chinese texts, before writing it. You see the passages gathered so far (shortened) and the knowledge-graph facts about the subject. Ask for what is missing: periods of the subject's story with no passage, important relations without evidence, names you cannot place.
 
 Tools:
-- {"tool":"search_text","args":{"term":"<Chinese word or name>"}}: passages containing the exact text
-- {"tool":"search_semantic","args":{"query":"<description>"}}: passages about a topic
-- {"tool":"crawl","args":{"entity":"<label>","edge":"<EDGE_TYPE, optional>"}}: an entity's relations with evidence passages
-- {"tool":"entity","args":{"label":"<label>"}}: an entity's names, mentions and documents
+${RESEARCH_TOOLS.filter((t) => tools.includes(t)).map((t) => TOOL_LINES[t]).join('\n')}
 
 Answer with JSON only: {"requests":[{"tool":"…","args":{…},"reason":"why"}],"done":false}. At most ${MAX_REQUESTS} requests. When the passages cover the subject well, answer {"requests":[],"done":true}.`
+}
 
 export interface ResearchResult {
   context: WikiContext
   usage: ChatUsage
 }
 
-export function parseRequests(content: string | null): { requests: Request[]; done: boolean } {
+export function parseRequests(content: string | null, allowed: readonly Tool[] = RESEARCH_TOOLS): { requests: Request[]; done: boolean } {
   if (!content) return { requests: [], done: true }
   try {
     const raw = JSON.parse(extractJsonObject(content)) as { requests?: unknown; done?: unknown }
-    const tools = new Set<Tool>(['search_text', 'search_semantic', 'crawl', 'entity'])
+    const tools = new Set<Tool>(allowed)
     const requests = (Array.isArray(raw.requests) ? raw.requests : [])
       .map((r) => r as { tool?: unknown; args?: unknown; reason?: unknown })
       .filter((r) => tools.has(r.tool as Tool) && r.args && typeof r.args === 'object')
@@ -89,7 +98,14 @@ export async function researchContext(
   graph: ScopeGraph,
   start: WikiContext,
   client: LlmClient,
-  opts: { model?: string; retrieve?: (q: string, k: number) => Promise<number[]>; maxRounds?: number; maxChars?: number } = {},
+  opts: {
+    model?: string
+    retrieve?: (q: string, k: number) => Promise<number[]>
+    maxRounds?: number
+    maxChars?: number
+    /** Tools on offer (default all); requests for any other are dropped. */
+    tools?: readonly ResearchTool[]
+  } = {},
 ): Promise<ResearchResult> {
   const ctx: WikiContext = structuredClone(start)
   ctx.research = []
@@ -102,18 +118,20 @@ export async function researchContext(
   const byLabel = (label: string) =>
     [...graph.entities.values()].filter((e) => e.label === label || e.aliases.some((a) => a.text === label)).sort((a, b) => b.mentions.length - a.mentions.length)[0]
 
-  for (let round = 1; round <= (opts.maxRounds ?? MAX_ROUNDS) && chars < maxChars; round++) {
+  const tools = opts.tools ?? RESEARCH_TOOLS
+  const system = researchSystemPrompt(tools)
+  for (let round = 1; round <= (opts.maxRounds ?? MAX_ROUNDS) && chars < maxChars && tools.length > 0; round++) {
     const res = await client.chat({
       model: opts.model ?? WIKI_MODEL,
       json: true,
       maxCompletionTokens: 500,
       messages: [
-        { role: 'system', content: SYSTEM },
+        { role: 'system', content: system },
         { role: 'user', content: researchPrompt(ctx, graph) },
       ],
     })
     usage = addUsage(usage, res.usage)
-    const { requests, done } = parseRequests(res.content)
+    const { requests, done } = parseRequests(res.content, tools)
     if (done) break
 
     for (const req of requests) {

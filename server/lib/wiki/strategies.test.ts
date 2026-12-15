@@ -4,7 +4,7 @@ import { buildWikiFixture } from './fixture.test-helper'
 import { loadScopeGraph } from './graph'
 import { assembleContext } from './context'
 import { crawlGraph, edgeWeight } from './crawl'
-import { parseRequests, researchContext } from './research'
+import { parseRequests, researchContext, researchSystemPrompt } from './research'
 import { buildMessages } from './generate'
 
 const label = (g: Awaited<ReturnType<typeof loadScopeGraph>>, id: number) => g.entities.get(id)!.label
@@ -91,5 +91,32 @@ describe('agentic research', () => {
     expect(context.research?.[2].note).toContain('唐三 (PERSON)')
     expect(context.facts.map((x) => x.key)).toContain('rel:诺丁城|LOCATED_IN|法斯诺行省')
     expect(usage.neurons).toBe(2)
+  })
+
+  it('offers only the allowed tools (ablation) and drops requests for others', async () => {
+    expect(researchSystemPrompt(['search_text'])).toContain('"search_text"')
+    expect(researchSystemPrompt(['search_text'])).not.toContain('"crawl"')
+    expect(parseRequests('{"requests":[{"tool":"crawl","args":{"entity":"诺丁城"}},{"tool":"search_text","args":{"term":"x"}}]}', ['search_text']).requests.map((r) => r.tool)).toEqual([
+      'search_text',
+    ])
+
+    const f = buildWikiFixture()
+    const g = await loadScopeGraph(f.d1, f.scopeId)
+    const start = await assembleContext(f.d1, g, f.tangsan, { strategy: 'agentic', budgetChars: 20 })
+    const seen: ChatRequest[] = []
+    const client: LlmClient = {
+      async chat(req) {
+        seen.push(req)
+        return { model: req.model, content: '{"requests":[{"tool":"crawl","args":{"entity":"诺丁城"}}]}', finishReason: 'stop', usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0, neurons: 1 }, latencyMs: 0 }
+      },
+    }
+    // Only crawl requests come back, and crawl is not on offer: every round is "done".
+    const textOnly = await researchContext(f.d1, g, start, client, { tools: ['search_text'] })
+    expect(seen).toHaveLength(1)
+    expect(textOnly.context.research).toEqual([])
+    // No tools: no research call at all, the starting context unchanged.
+    const none = await researchContext(f.d1, g, start, client, { tools: [] })
+    expect(seen).toHaveLength(1)
+    expect(none.context.passages).toEqual(start.passages)
   })
 })
