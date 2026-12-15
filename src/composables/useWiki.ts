@@ -9,6 +9,7 @@ import type {
   WikiConfig,
   WikiFeedback,
   WikiPage,
+  WikiReview,
   WikiRevision,
 } from '../../shared/wiki/types'
 
@@ -30,11 +31,17 @@ export interface CandidateItem extends PageCandidate {
   pageId: number | null
 }
 
+export interface ScopeReview extends WikiReview {
+  pageTitle: string | null
+}
+
 export interface ScopeOverview {
   scope: { id: number; name: string }
   config: WikiConfig
   pages: PageListItem[]
   candidates: CandidateItem[]
+  reviews: ScopeReview[]
+  sweep: { status: string } | null
   stats: { entities: number; relations: number; documents: number }
 }
 
@@ -55,6 +62,7 @@ export interface PageResponse {
   revisions: RevisionSummary[]
   feedback: WikiFeedback[]
   staleness?: PageStaleness | null
+  reviews: WikiReview[]
 }
 
 export type LivePassage = Omit<ContextPassage, 'id' | 'reason'>
@@ -87,6 +95,10 @@ export function useWiki() {
       call<{ workflowId: string }>(`/api/wiki/page/${id}/generate`, { method: 'POST', body: JSON.stringify(body) }),
     addFeedback: (id: number, body: { revisionId?: number | null; sectionOrdinal?: number | null; quote?: string | null; kind: string; comment: string }) =>
       call<{ feedback: WikiFeedback }>(`/api/wiki/page/${id}/feedback`, { method: 'POST', body: JSON.stringify(body) }).then((r) => r.feedback),
+    reviewNow: (scopeId: number) =>
+      call<{ status: string; reviewIds: number[]; changes?: { added: number; removed: number; changed: number } }>(`/api/wiki/scope/${scopeId}/review`, { method: 'POST' }),
+    applyReview: (id: number) => call<{ workflowId: string }>(`/api/wiki/review/${id}/apply`, { method: 'POST' }),
+    dismissReview: (id: number) => call<{ ok: true }>(`/api/wiki/review/${id}/dismiss`, { method: 'POST' }),
     setFeedbackStatus: (id: number, status: 'open' | 'dismissed') => call<{ ok: true }>(`/api/wiki/feedback/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
   }
 }
@@ -108,3 +120,14 @@ export const TYPE_COLORS: Record<string, string> = {
   'TIME.ABSOLUTE': 'grey',
   'TIME.INTERVAL': 'grey',
 }
+
+export const REVIEW_STATUS_COLOR: Record<string, string> = {
+  pending: 'grey',
+  assessed: 'grey',
+  queued: 'warning',
+  applying: 'primary',
+  applied: 'success',
+  dismissed: 'grey',
+  failed: 'error',
+}
+export const DECISION_COLOR: Record<string, string> = { none: 'grey', revise: 'info', rewrite: 'deep-purple', suggest: 'teal' }

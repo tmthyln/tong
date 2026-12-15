@@ -178,7 +178,10 @@ export function newlyEligible(
   pageEntityIds: Set<number>,
   opts: { excludedTypes?: string[] } = {},
 ): Array<{ entityId: number; label: string; type: string }> {
-  const touched = new Set([...diff.added, ...diff.changed].filter((k) => k.startsWith('ent:') || k.startsWith('appear:')).map((k) => parseEntKey(k)?.join(':')))
+  // New entities, or entities seen in new documents; a rename or new alias alone doesn't make a page.
+  const touched = new Set(
+    [...diff.added.filter((k) => k.startsWith('ent:') || k.startsWith('appear:')), ...diff.changed.filter((k) => k.startsWith('appear:'))].map((k) => parseEntKey(k)?.join(':')),
+  )
   return selectPages(graph, { excludedTypes: opts.excludedTypes })
     .filter((c) => !pageEntityIds.has(c.entityId) && touched.has(`${c.type}:${c.label}`))
     .map((c) => ({ entityId: c.entityId, label: c.label, type: c.type }))

@@ -184,7 +184,7 @@ async function runOne(
   const res = mapUsage ? { ...gres, usage: addUsage(gres.usage, mapUsage) } : gres
   const parsed = parseArticle(res.content!, {
     validCitations: new Set(context.passages.map((p) => p.id)),
-    resolveLink: linkResolver(graph, context),
+    resolveLink: linkResolver(graph, context, ['STATE', 'TIME.ABSOLUTE', 'TIME.INTERVAL']),
   })
   const v = await verifyArticle(judgeClient, parsed.sections, context.passages, [], { model: judge })
   const metrics = citationMetrics(parsed.sections, v.verdicts)

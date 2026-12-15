@@ -7,7 +7,9 @@ import { displayName, TYPE_COLORS, useWiki, type LinkTarget, type PageResponse }
 import WikiInline from '@/components/wiki/WikiInline.vue'
 import WikiInfobox from '@/components/wiki/WikiInfobox.vue'
 import EvidencePanel, { type EvidenceTarget } from '@/components/wiki/EvidencePanel.vue'
-import type { InfoboxValue, StoredSentence, WikiFeedback } from '../../shared/wiki/types'
+import ReviewItem from '@/components/wiki/ReviewItem.vue'
+import { plainText } from '../../shared/wiki/inline'
+import type { InfoboxValue, StoredSentence, WikiFeedback, WikiRevision } from '../../shared/wiki/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -156,6 +158,7 @@ function sentenceClass(si: number, idx: number, s: StoredSentence) {
     [`v-${s.verdict}`]: showMarks.value && !!s.verdict && s.verdict !== 'supported',
     hovered: hoveredCite.value !== null && s.citations.includes(hoveredCite.value),
     focused: focused.value === `${si}:${idx}`,
+    'tc-added': !!tracked.value?.added.has(`${si}:${idx}`),
   }
 }
 const verdictCounts = computed(() => {
@@ -252,6 +255,76 @@ function describeKey(k: string): string {
   return k
 }
 
+// ── change reviews ──
+const openReviews = computed(() => (data.value?.reviews ?? []).filter((r) => ['pending', 'queued', 'applying', 'failed'].includes(r.status)))
+const reviewById = computed(() => new Map((data.value?.reviews ?? []).map((r) => [r.id, r])))
+const applyingReview = ref<number | null>(null)
+async function applyReview(id: number) {
+  applyingReview.value = id
+  try {
+    await api.applyReview(id)
+    await load(true)
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    applyingReview.value = null
+  }
+}
+async function dismissReview(id: number) {
+  await api.dismissReview(id)
+  await load(true)
+}
+const MODE_LABEL: Record<string, string> = {
+  full: 'generated',
+  feedback: 'applied feedback',
+  'stale-sections': 'rewrote stale sections',
+  update: 'integrated graph changes',
+}
+function revisionReason(r: { mode: string; reviewId: number | null; feedbackIds: number[]; steering: Record<string, string | null> }): string {
+  const parts = [r.reviewId && r.mode === 'full' ? 'rewritten after a graph change' : MODE_LABEL[r.mode] ?? r.mode]
+  const review = r.reviewId ? reviewById.value.get(r.reviewId) : null
+  if (review?.rationale) parts.push(review.rationale)
+  if (r.feedbackIds.length) parts.push(`${r.feedbackIds.length} feedback`)
+  if (r.steering.once) parts.push(`“${r.steering.once}”`)
+  return parts.join(' · ')
+}
+
+// ── tracked changes: this revision against the one before it ──
+const showChanges = ref(false)
+const previousRevision = ref<WikiRevision | null>(null)
+const currentSummary = computed(() => (data.value?.revisions ?? []).find((r) => r.id === revision.value?.id) ?? null)
+const previousSummary = computed(() => {
+  const list = data.value?.revisions ?? []
+  const i = list.findIndex((r) => r.id === revision.value?.id)
+  return i >= 0 ? (list[i + 1] ?? null) : null
+})
+watch([showChanges, () => revision.value?.id], async ([on]) => {
+  previousRevision.value = null
+  if (!on || !previousSummary.value) return
+  previousRevision.value = (await api.page(pageId.value, previousSummary.value.id)).revision
+})
+const norm = (md: string) => plainText(md).replace(/\s+/g, '')
+const tracked = computed(() => {
+  const prev = previousRevision.value
+  if (!showChanges.value || !prev) return null
+  const prevByHeading = new Map(prev.sections.map((s) => [s.heading ?? '', s]))
+  const added = new Set<string>()
+  const removed = new Map<number, string[]>()
+  const newSections = new Set<number>()
+  for (const [si, sec] of sections.value.entries()) {
+    const old = prevByHeading.get(sec.heading ?? '')
+    if (!old) newSections.add(si)
+    const oldSet = new Set((old?.sentences ?? []).map((t) => norm(t.md)))
+    const curSet = new Set(sec.sentences.map((t) => norm(t.md)))
+    sec.sentences.forEach((t, ti) => !oldSet.has(norm(t.md)) && added.add(`${si}:${ti}`))
+    const gone = (old?.sentences ?? []).filter((t) => !curSet.has(norm(t.md))).map((t) => plainText(t.md))
+    if (gone.length) removed.set(si, gone)
+  }
+  const currentHeadings = new Set(sections.value.map((s) => s.heading ?? ''))
+  const droppedSections = prev.sections.filter((s) => !currentHeadings.has(s.heading ?? '')).map((s) => s.heading ?? '(lead)')
+  return { added, removed, newSections, droppedSections, from: prev.revisionNumber }
+})
+
 // ── steering, history, delete ──
 const steeringDialog = ref(false)
 const steeringDraft = ref('')
@@ -334,6 +407,30 @@ watch(
         Revision {{ revision.revisionNumber }} · {{ new Date(revision.dateCreated).toLocaleString() }} · {{ revision.model.replace(/^@cf\//, '') }} ·
         context {{ revision.strategy }} · cites {{ references.length }} of {{ revision.context?.passages.length ?? 0 }} passages
         <span v-if="page.steering"> · page steering on</span>
+        <span v-if="currentSummary"> · {{ revisionReason(currentSummary) }}</span>
+        <v-btn
+          v-if="previousSummary"
+          size="x-small"
+          :variant="showChanges ? 'tonal' : 'text'"
+          :color="showChanges ? 'success' : undefined"
+          prepend-icon="mdi-file-compare"
+          class="ml-2"
+          @click="showChanges = !showChanges"
+        >
+          {{ showChanges ? `Changes since revision ${previousSummary.revisionNumber}` : 'Show changes' }}
+        </v-btn>
+      </div>
+      <div v-if="openReviews.length && isCurrent" class="reviews-card mb-3">
+        <div class="text-subtitle-2"><v-icon icon="mdi-source-branch" size="small" class="mr-1" />The knowledge graph changed under this page</div>
+        <ReviewItem
+          v-for="r in openReviews"
+          :key="r.id"
+          :review="r"
+          :can-edit="canEdit"
+          :busy="applyingReview === r.id"
+          @apply="applyReview(r.id)"
+          @dismiss="dismissReview(r.id)"
+        />
       </div>
 
       <v-alert v-if="busy" type="info" variant="tonal" density="compact" class="mb-3">
@@ -388,6 +485,7 @@ watch(
             <section v-for="(sec, si) in sections" :key="sec.ordinal" :data-section="sec.ordinal" class="wiki-section" :class="{ stale: staleByOrdinal.has(sec.ordinal) && isCurrent }">
               <h2 v-if="sec.heading" class="section-heading">
                 {{ sec.heading }}
+                <v-chip v-if="tracked?.newSections.has(si)" size="x-small" color="success" variant="tonal" class="ml-1">new section</v-chip>
                 <v-btn
                   v-if="canEdit"
                   icon="mdi-comment-plus-outline"
@@ -404,6 +502,9 @@ watch(
                 <span v-for="k in staleByOrdinal.get(sec.ordinal)!.removed.slice(0, 3)" :key="k" class="stale-key removed">{{ describeKey(k) }} (gone)</span>
                 <span v-for="k in staleByOrdinal.get(sec.ordinal)!.changed.slice(0, 3)" :key="k" class="stale-key">{{ describeKey(k) }} (changed)</span>
                 <a v-if="canEdit && !busy" href="#" class="ml-1" @click.prevent="regenerate('stale-sections', [sec.ordinal])">rewrite</a>
+              </div>
+              <div v-if="tracked?.removed.get(si)" class="tc-removed">
+                <div v-for="(t, ti) in tracked.removed.get(si)" :key="ti">{{ t }}</div>
               </div>
               <template v-for="(para, pi) in paragraphs(sec.sentences)" :key="pi">
                 <ul v-if="para.list">
@@ -447,6 +548,9 @@ watch(
               </template>
             </section>
 
+            <div v-if="tracked?.droppedSections.length" class="tc-removed mt-3">
+              Sections removed since revision {{ tracked.from }}: {{ tracked.droppedSections.join(', ') }}
+            </div>
             <section class="references">
               <h2 class="section-heading">Sources</h2>
               <ol>
@@ -652,7 +756,7 @@ watch(
                 <th>When</th>
                 <th>Mode</th>
                 <th>Context</th>
-                <th>Instructions / feedback</th>
+                <th>Why</th>
                 <th></th>
               </tr>
             </thead>
@@ -662,10 +766,7 @@ watch(
                 <td class="text-no-wrap">{{ new Date(r.dateCreated).toLocaleString() }}</td>
                 <td>{{ r.mode }}</td>
                 <td>{{ r.strategy }}</td>
-                <td class="text-caption">
-                  <span v-if="r.steering.once">“{{ r.steering.once }}” </span>
-                  <span v-if="r.feedbackIds.length">{{ r.feedbackIds.length }} feedback</span>
-                </td>
+                <td class="text-caption">{{ revisionReason(r) }}</td>
                 <td class="text-no-wrap">
                   <v-btn size="x-small" variant="text" @click="(historyDialog = false), router.push({ query: { revision: r.id } })">view</v-btn>
                   <v-btn v-if="r.id !== page?.currentRevisionId" size="x-small" variant="text" @click="showDiff(r.id)">diff → current</v-btn>
@@ -778,6 +879,24 @@ watch(
 .v-uncited {
   text-decoration: underline dotted rgba(var(--v-theme-on-surface), 0.5);
   text-underline-offset: 4px;
+}
+.tc-added {
+  background: rgba(var(--v-theme-success), 0.14);
+  box-shadow: inset 0 -2px 0 rgba(var(--v-theme-success), 0.6);
+}
+.tc-removed {
+  font-size: 0.85rem;
+  color: rgba(var(--v-theme-error), 0.85);
+  text-decoration: line-through;
+  border-left: 3px solid rgba(var(--v-theme-error), 0.5);
+  padding-left: 8px;
+  margin-bottom: 8px;
+}
+.reviews-card {
+  border: 1px solid rgba(var(--v-theme-warning), 0.5);
+  border-radius: 6px;
+  padding: 10px 14px 4px;
+  background: rgba(var(--v-theme-warning), 0.05);
 }
 .references {
   clear: both;

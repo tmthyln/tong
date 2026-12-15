@@ -121,7 +121,7 @@ export async function draftPage(db: D1Database, req: DraftRequest, deps: DraftDe
   )
 
   const validCitations = new Set([...context.passages.map((p) => p.id), ...context.notes.map((n) => n.id)])
-  const resolveLink = linkResolver(graph, context)
+  const resolveLink = linkResolver(graph, context, config.excludedTypes)
   const parsed = parseArticle(res.content!, { validCitations, resolveLink })
   let sections = parsed.sections
   if (rewriteSections && previous) sections = spliceSections(previous, parsed.sections, req.sections ?? [])
@@ -192,18 +192,30 @@ export async function loadEdgeTypes(db: D1Database): Promise<EdgeTypeName[]> {
   return rows.results.map((r) => ({ name: r.name, reverseName: r.reverse_name }))
 }
 
-/** Wikilink label → entity id: context entities (labels, then aliases) first, then any scope entity by exact label. */
-export function linkResolver(graph: ScopeGraph, context: WikiContext): (label: string) => number | null {
-  const map = new Map<string, number>()
-  for (const e of context.entities) if (!map.has(e.label)) map.set(e.label, e.id)
-  for (const e of context.entities) for (const a of e.aliases) if (!map.has(a)) map.set(a, e.id)
-  const byLabel = new Map<string, number>()
-  for (const e of graph.entities.values()) {
-    const prev = byLabel.get(e.label)
-    // Same label, different types: keep the more mentioned one.
-    if (prev === undefined || graph.entities.get(prev)!.mentions.length < e.mentions.length) byLabel.set(e.label, e.id)
+/**
+ * Wikilink label → entity id. One label can name several entities (same name,
+ * different types: 唐门 as ORGANIZATION and, by extraction noise, TIME.ABSOLUTE),
+ * so candidates rank by: type not excluded, in the context, exact label over
+ * alias, more mentions.
+ */
+export function linkResolver(graph: ScopeGraph, context: WikiContext, excludedTypes: string[] = []): (label: string) => number | null {
+  const excluded = new Set(excludedTypes)
+  const inContext = new Set(context.entities.map((e) => e.id))
+  const best = new Map<string, { id: number; score: number }>()
+  const offer = (name: string, id: number, exact: boolean) => {
+    const e = graph.entities.get(id)
+    const mentions = e?.mentions.length ?? context.entities.find((x) => x.id === id)?.mentions ?? 0
+    const type = e?.type ?? context.entities.find((x) => x.id === id)?.type ?? ''
+    const score = (excluded.has(type) ? 0 : 8) + (inContext.has(id) ? 4 : 0) + (exact ? 2 : 0) + Math.min(1, mentions / 1000)
+    const cur = best.get(name)
+    if (!cur || score > cur.score) best.set(name, { id, score })
   }
-  return (label) => map.get(label) ?? byLabel.get(label) ?? null
+  for (const e of context.entities) {
+    offer(e.label, e.id, true)
+    for (const a of e.aliases) offer(a, e.id, false)
+  }
+  for (const e of graph.entities.values()) offer(e.label, e.id, true)
+  return (label) => best.get(label)?.id ?? null
 }
 
 /**

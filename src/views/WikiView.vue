@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useUser } from '@/composables/useUser'
 import { TYPE_COLORS, useWiki, type CandidateItem, type ScopeOverview, type ScopeSummary } from '@/composables/useWiki'
+import ReviewItem from '@/components/wiki/ReviewItem.vue'
 import { STRATEGIES, type ContextStrategy, type WikiConfig } from '../../shared/wiki/types'
 
 const route = useRoute()
@@ -15,7 +16,7 @@ const scopes = ref<ScopeSummary[]>([])
 const overview = ref<ScopeOverview | null>(null)
 const loading = ref(false)
 const error = ref<string | null>(null)
-const tab = ref<'pages' | 'suggested' | 'settings'>('pages')
+const tab = ref<'pages' | 'suggested' | 'changes' | 'settings'>('pages')
 
 const scopeId = computed(() => {
   const n = Number(route.params.scopeId)
@@ -48,7 +49,12 @@ async function load(quiet = false) {
 
 // Poll while pages are being generated.
 let timer: ReturnType<typeof setInterval> | null = null
-const busy = computed(() => overview.value?.pages.some((p) => p.status === 'pending' || p.status === 'generating') ?? false)
+const busy = computed(
+  () =>
+    (overview.value?.pages.some((p) => p.status === 'pending' || p.status === 'generating') ||
+      overview.value?.reviews.some((r) => r.status === 'pending' || r.status === 'applying')) ??
+    false,
+)
 watch(busy, (b) => {
   if (b && !timer) timer = setInterval(() => load(true), 5000)
   if (!b && timer) {
@@ -98,6 +104,52 @@ async function generateSelected() {
   } finally {
     generating.value = false
   }
+}
+
+// ── changes (reviews) ──
+const reviewing = ref(false)
+const reviewMessage = ref<string | null>(null)
+const showResolved = ref(false)
+const reviews = computed(() =>
+  (overview.value?.reviews ?? []).filter((r) => showResolved.value || !['dismissed', 'applied', 'assessed'].includes(r.status) || r.decision === 'suggest'),
+)
+const queuedCount = computed(() => (overview.value?.reviews ?? []).filter((r) => r.status === 'queued' || r.status === 'pending' || r.status === 'applying').length)
+const queuedByPage = computed(() => {
+  const m = new Map<number, number>()
+  for (const r of overview.value?.reviews ?? []) if (r.pageId && (r.status === 'queued' || r.status === 'pending')) m.set(r.pageId, (m.get(r.pageId) ?? 0) + 1)
+  return m
+})
+async function reviewNow() {
+  if (!scopeId.value) return
+  reviewing.value = true
+  reviewMessage.value = null
+  try {
+    const r = await api.reviewNow(scopeId.value)
+    reviewMessage.value =
+      r.status === 'reviewed'
+        ? `${r.changes?.added ?? 0} added, ${r.changes?.changed ?? 0} changed, ${r.changes?.removed ?? 0} removed facts; ${r.reviewIds.length} page${r.reviewIds.length === 1 ? '' : 's'} to review.`
+        : r.status === 'initialized'
+          ? 'Took a first snapshot of the graph; later changes will be reviewed against it.'
+          : 'No graph changes since the last review.'
+    await load(true)
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    reviewing.value = false
+  }
+}
+async function applyReview(id: number) {
+  await api.applyReview(id)
+  await load(true)
+}
+async function dismissReview(id: number) {
+  await api.dismissReview(id)
+  await load(true)
+}
+async function createSuggested(entityId: number) {
+  if (!scopeId.value) return
+  await api.createPages(scopeId.value, [entityId])
+  await load(true)
 }
 
 // ── settings ──
@@ -175,6 +227,7 @@ watch(
       <v-tabs v-model="tab" color="primary" density="compact" class="mb-4">
         <v-tab value="pages">Pages ({{ overview.pages.length }})</v-tab>
         <v-tab value="suggested">Suggested</v-tab>
+        <v-tab value="changes">Changes<v-badge v-if="queuedCount" :content="queuedCount" color="warning" inline /></v-tab>
         <v-tab value="settings">Settings</v-tab>
       </v-tabs>
 
@@ -201,6 +254,7 @@ watch(
               <template #append>
                 <div class="d-flex align-center ga-2">
                   <v-chip v-if="p.staleSections" size="x-small" color="warning" variant="tonal" prepend-icon="mdi-update">{{ p.staleSections }} stale</v-chip>
+                  <v-chip v-if="queuedByPage.get(p.id)" size="x-small" color="warning" variant="tonal" prepend-icon="mdi-source-branch">review</v-chip>
                   <v-chip v-if="p.openFeedback" size="x-small" color="info" variant="tonal" prepend-icon="mdi-comment-outline">{{ p.openFeedback }}</v-chip>
                   <v-chip v-if="p.orphaned" size="x-small" color="error" variant="tonal">entity gone</v-chip>
                   <v-chip v-if="p.status !== 'ready'" size="x-small" :color="statusColor[p.status]" variant="tonal">
@@ -267,6 +321,29 @@ watch(
           </v-table>
         </v-window-item>
 
+        <v-window-item value="changes">
+          <div class="d-flex align-center flex-wrap ga-3 mb-2">
+            <v-btn color="primary" variant="tonal" prepend-icon="mdi-source-branch-sync" :loading="reviewing" :disabled="!canEdit" @click="reviewNow">Review changes now</v-btn>
+            <v-switch v-model="showResolved" label="Show resolved" density="compact" hide-details color="primary" />
+            <span class="text-caption text-medium-emphasis">Policy: {{ overview.config.reviewPolicy }} · checked every 10 minutes and when this page opens</span>
+          </div>
+          <v-alert v-if="reviewMessage" type="info" variant="tonal" density="compact" class="mb-2" closable @click:close="reviewMessage = null">{{ reviewMessage }}</v-alert>
+          <p class="text-caption text-medium-emphasis mb-2">
+            When documents are imported or entities change, every page the change touches is reviewed: nothing, a revision (integrate the changes) or a rewrite.
+          </p>
+          <div v-if="reviews.length === 0" class="text-medium-emphasis pa-4">No open reviews.</div>
+          <ReviewItem
+            v-for="r in reviews"
+            :key="r.id"
+            :review="r"
+            :page-link="r.pageId ? { name: 'wiki-page', params: { scopeId: overview.scope.id, pageId: r.pageId } } : null"
+            :can-edit="canEdit"
+            @apply="applyReview(r.id)"
+            @dismiss="dismissReview(r.id)"
+            @create-page="createSuggested"
+          />
+        </v-window-item>
+
         <v-window-item value="settings">
           <v-card v-if="configDraft" variant="outlined" class="pa-4" max-width="760">
             <v-select v-model="configDraft.language" :items="[{ title: 'English', value: 'en' }, { title: '中文', value: 'zh' }]" label="Article language" density="compact" class="mb-2" />
@@ -285,6 +362,17 @@ watch(
               density="compact"
               class="mb-2"
               persistent-placeholder
+            />
+            <v-select
+              v-model="configDraft.reviewPolicy"
+              :items="[
+                { title: 'Apply every review decision', value: 'auto' },
+                { title: 'Apply revisions; ask before rewrites', value: 'revise-only' },
+                { title: 'Ask before any change', value: 'manual' },
+              ]"
+              label="When the graph changes"
+              density="compact"
+              class="mb-2"
             />
             <v-select v-model="configDraft.excludedTypes" :items="typeItems" label="Entity types never suggested" multiple chips closable-chips density="compact" class="mb-2" />
             <div class="d-flex">

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatRequest, LlmClient } from '../extraction/llm'
 import { buildWikiFixture } from './fixture.test-helper'
+import { fixtures } from '../testing/sqlite-d1'
 import { loadScopeGraph } from './graph'
 import { parseArticle, plainText, splitNotes, splitSentences } from './parse'
 import { buildInfobox } from './infobox'
@@ -210,5 +211,21 @@ describe('robustness', () => {
     const { isDegenerate } = await import('./generate')
     expect(isDegenerate('Intro. ' + '[[OBJECT|Tangmen Xuantian Baolu]] '.repeat(30))).toBe(true)
     expect(isDegenerate('[[唐三|Tang San]] trained.[E1] He forged iron.[E2] He studied.[E3]')).toBe(false)
+  })
+})
+
+describe('linkResolver', () => {
+  it('prefers a non-excluded type when one label names several entities', async () => {
+    const f = buildWikiFixture()
+    // A noise duplicate: 唐门 also extracted as TIME.ABSOLUTE, with more mentions.
+    const noise = fixtures.mentions(f.db, f.docB, f.chunks.b1, '圣魂村', 'TIME.ABSOLUTE')
+    const id = Number(f.db.prepare(`INSERT INTO extracted_entity (source_document_id, entity_type, label, scope) VALUES (?, 'TIME.ABSOLUTE', '唐门', 'document')`).run(f.docB).lastInsertRowid)
+    for (const c of noise) f.db.prepare('UPDATE extracted_entity SET parent_id = ? WHERE id = ?').run(id, c)
+    const g = await loadScopeGraph(f.d1, f.scopeId)
+    const { assembleContext } = await import('./context')
+    const { linkResolver } = await import('./pipeline')
+    const ctx = await assembleContext(f.d1, g, f.tangsan, { strategy: 'kg-1hop' })
+    const org = [...g.entities.values()].find((e) => e.label === '唐门' && e.type === 'ORGANIZATION')!
+    expect(linkResolver(g, ctx, ['TIME.ABSOLUTE'])('唐门')).toBe(org.id)
   })
 })
