@@ -418,6 +418,7 @@ export class IngestDocumentWorkflow extends WorkflowEntrypoint<Env, IngestDocume
             document_entities_created: coref.documentEntities,
             chunk_entities_linked: coref.chunkEntitiesLinked,
             model_errors: coref.errors.length,
+            merges_vetoed: coref.vetoed.length,
           })
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)

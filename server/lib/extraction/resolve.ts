@@ -38,6 +38,84 @@ export interface CorefOptions {
   /** Above this many forms a document is resolved per type (default 300). */
   maxFormsPerCall?: number
   maxCompletionTokens?: number
+  /**
+   * Vetoes the model's merge of two forms; a group is split so that no two of
+   * its members conflict. Defaults to typeConflict; null disables the check.
+   */
+  conflict?: CorefConflict | null
+}
+
+/** A node shown to the model: one distinct text (or text + type), with every type it was extracted as. */
+export interface CorefNode {
+  text: string
+  types: string[]
+  count: number
+}
+
+/** Why two forms the model grouped cannot be one entity, or null when they can. */
+export type CorefConflict = (a: CorefNode, b: CorefNode) => string | null
+
+/**
+ * Type families a form never leaves: a person is not a place, sect or date, and
+ * a time or state is never a named thing. The other types (places,
+ * organizations, objects, abilities, custom types) are mislabeled for one
+ * another often enough that the model may merge across them.
+ */
+const STRICT_TYPE_FAMILIES = ['PERSON', 'TIME', 'STATE']
+const typeFamily = (t: string) => t.split('.')[0]
+
+/** Conflict when one form is a person (time, state) and the other was never extracted as one. */
+export const typeConflict: CorefConflict = (a, b) => {
+  const fa = new Set(a.types.map(typeFamily))
+  const fb = new Set(b.types.map(typeFamily))
+  const f = STRICT_TYPE_FAMILIES.find((f) => fa.has(f) !== fb.has(f))
+  return f ? `type: ${a.text} (${a.types.join('/')}) vs ${b.text} (${b.types.join('/')})` : null
+}
+
+/** Both checks, first reason wins. */
+export function combineConflicts(...checks: Array<CorefConflict | null | undefined>): CorefConflict {
+  const cs = checks.filter((c): c is CorefConflict => !!c)
+  return (a, b) => {
+    for (const c of cs) {
+      const why = c(a, b)
+      if (why) return why
+    }
+    return null
+  }
+}
+
+/**
+ * Split one group so that no part holds two conflicting nodes: the node named
+ * `anchor` (the model's label) first, then the rest in descending frequency,
+ * each join the first part they conflict with nobody in, so the entity the
+ * model named keeps every form that does not conflict with it. Returns the
+ * parts in that order (singletons included), each with its members in input
+ * order, and the reasons.
+ */
+export function splitConflicting<T extends CorefNode>(
+  members: T[],
+  conflict: CorefConflict,
+  anchor?: string | null,
+): { parts: T[][]; reasons: string[] } {
+  const parts: T[][] = []
+  const reasons: string[] = []
+  const rank = (m: T) => (m.text === anchor ? Infinity : m.count)
+  for (const m of [...members].sort((a, b) => rank(b) - rank(a))) {
+    let home: T[] | undefined
+    for (const p of parts) {
+      const why = p.map((o) => conflict(o, m)).find((w) => w)
+      if (!why) {
+        home = p
+        break
+      }
+      reasons.push(why)
+    }
+    if (home) home.push(m)
+    else parts.push([m])
+  }
+  const at = new Map(members.map((m, i) => [m, i]))
+  for (const p of parts) p.sort((a, b) => at.get(a)! - at.get(b)!)
+  return { parts, reasons }
 }
 
 export interface CorefEntity {
@@ -51,6 +129,8 @@ export interface CorefResult {
   usage: ChatUsage
   calls: number
   errors: string[]
+  /** Merges the model proposed that `conflict` vetoed (one reason per refused pairing). */
+  vetoed: string[]
 }
 
 export const COREF_SYSTEM_PROMPT = `You resolve coreference within one Chinese document.
@@ -123,17 +203,18 @@ async function corefCall(client: LlmClient, forms: Array<CorefForm & { id: numbe
 export async function resolveCoreference(client: LlmClient, forms: CorefForm[], opts: CorefOptions): Promise<CorefResult> {
   // Nodes shown to the model: one per form, or one per distinct text (identical
   // strings are the same entity far more often than not, and it shrinks the prompt).
-  const nodes: Array<CorefForm & { id: number; members: number[] }> = []
+  const nodes: Array<CorefForm & { id: number; members: number[]; types: string[] }> = []
   const byText = new Map<string, number>()
   forms.forEach((f, i) => {
     const at = opts.mergeSameText === false ? undefined : byText.get(f.text)
     if (at === undefined) {
       byText.set(f.text, nodes.length)
-      nodes.push({ ...f, id: nodes.length + 1, members: [i] })
+      nodes.push({ ...f, id: nodes.length + 1, members: [i], types: [f.type] })
     } else {
       const n = nodes[at]
       n.members.push(i)
       if (f.count > forms[n.members[0]].count && f.type !== n.type) n.type = f.type
+      if (!n.types.includes(f.type)) n.types.push(f.type)
       n.count += f.count
     }
   })
@@ -152,16 +233,32 @@ export async function resolveCoreference(client: LlmClient, forms: CorefForm[], 
     if (s.value.r.finishReason === 'length') errors.push('truncated')
     groups.push(...s.value.groups)
   }
-  const grouped = new Set(groups.flatMap((g) => g.ids))
   const node = (id: number) => nodes[id - 1]
+  // Vet each group: the model joins titles and sect names with whoever is
+  // nearby (大师 with 唐三, 唐门 with 唐三). The part holding the model's label
+  // keeps it (the most frequent part when no form has that name).
+  const conflict = opts.conflict === undefined ? typeConflict : opts.conflict
+  const vetoed: string[] = []
+  const vetted: Array<{ ids: number[]; label: string | null }> = []
+  for (const g of groups) {
+    if (!conflict) {
+      vetted.push(g)
+      continue
+    }
+    const { parts, reasons } = splitConflicting(g.ids.map(node), conflict, g.label)
+    vetoed.push(...reasons)
+    const owner = parts.find((p) => p.some((n) => n.text === g.label)) ?? parts[0]
+    for (const p of parts) if (p.length >= 2) vetted.push({ ids: p.map((n) => n.id), label: p === owner ? g.label : null })
+  }
+  const grouped = new Set(vetted.flatMap((g) => g.ids))
   const entities: CorefEntity[] = [
-    ...groups.map((g) => {
+    ...vetted.map((g) => {
       const top = [...g.ids].sort((a, b) => node(b).count - node(a).count)[0]
       return { label: g.label ?? node(top).text, forms: g.ids.flatMap((id) => node(id).members) }
     }),
     ...nodes.filter((n) => !grouped.has(n.id)).map((n) => ({ label: n.text, forms: n.members })),
   ]
-  return { entities, usage, calls: batches.length, errors }
+  return { entities, usage, calls: batches.length, errors, vetoed }
 }
 
 // ------------------------------------------------------------------ linking

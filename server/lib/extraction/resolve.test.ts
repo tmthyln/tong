@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   resolveCoreference,
+  splitConflicting,
   parseCorefGroups,
   linkEntities,
   parseLinks,
@@ -156,5 +157,41 @@ describe('linkEntities', () => {
       ['Q1', null],
       ['Q2', 'K1'],
     ])
+  })
+
+  it('vetoes a merge of a person with a non-person and keeps the label with the part that holds it', async () => {
+    const forms = [
+      { text: '唐三', type: 'PERSON', count: 76 },
+      { text: '唐门', type: 'TIME.ABSOLUTE', count: 8 },
+      { text: '唐门', type: 'GPE', count: 3 },
+      { text: '小三', type: 'PERSON', count: 2 },
+    ]
+    const r = await resolveCoreference(fakeClient(() => '{"groups":[{"ids":[1,2,3],"label":"唐三"}]}'), forms, { model: 'm' })
+    expect(r.entities).toEqual([
+      { label: '唐三', forms: [0, 3] },
+      { label: '唐门', forms: [1, 2] },
+    ])
+    expect(r.vetoed).toEqual(['type: 唐三 (PERSON) vs 唐门 (TIME.ABSOLUTE/GPE)'])
+    // Places, organizations and objects may still be merged across types.
+    const places = [
+      { text: '诺丁初级魂师学院', type: 'ORGANIZATION', count: 4 },
+      { text: '诺丁学院', type: 'LOCATION', count: 2 },
+    ]
+    const p = await resolveCoreference(fakeClient(() => '{"groups":[[1,2]]}'), places, { model: 'm' })
+    expect(p.entities).toEqual([{ label: '诺丁初级魂师学院', forms: [0, 1] }])
+    // conflict: null turns the check off.
+    const off = await resolveCoreference(fakeClient(() => '{"groups":[[1,2]]}'), forms, { model: 'm', conflict: null })
+    expect(off.entities[0].forms).toEqual([0, 1, 2])
+  })
+})
+
+describe('splitConflicting', () => {
+  const n = (text: string, count: number) => ({ text, types: ['PERSON'], count })
+  it('puts each node, most frequent first, in the first part it does not conflict with', () => {
+    const apart = new Set(['A|C', 'C|A'])
+    const conflict = (a: { text: string }, b: { text: string }) => (apart.has(`${a.text}|${b.text}`) ? `${a.text}≠${b.text}` : null)
+    const { parts, reasons } = splitConflicting([n('C', 5), n('A', 9), n('B', 1)], conflict)
+    expect(parts.map((p) => p.map((x) => x.text))).toEqual([['A', 'B'], ['C']])
+    expect(reasons).toEqual(['A≠C'])
   })
 })

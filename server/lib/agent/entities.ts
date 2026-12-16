@@ -5,8 +5,9 @@
 // (coreference + relationship extraction) is exposed separately so callers can
 // run it in the background via waitUntil.
 
-import { resolveDocumentCoreference } from '../coreference'
-import { repromoteDocument } from '../scope-promotion-run'
+import { resolveDocumentCoreference, COREFERENCE_MODEL, type CoreferenceOptions, type CoreferenceResult } from '../coreference'
+import { repromoteDocument, loadOntologyForRun, type ScopePromotionRunResult } from '../scope-promotion-run'
+import { startEnrichmentRun, completeEnrichmentRun, failEnrichmentRun } from '../enrichment-run'
 import { extractRelationships, type EdgeTypeInput } from '../relationship-extraction'
 import { anchorRelations } from '../relationship-anchoring'
 
@@ -170,6 +171,52 @@ export async function enrichAfterEntityChange(
   await repromoteDocument(env, documentId, 'entity_change').catch((err) =>
     console.warn(`[entities] scope promotion after entity change in document ${documentId} failed:`, err),
   )
+}
+
+export interface RerunCoreferenceResult extends CoreferenceResult {
+  /** Null when the document has no knowledge scope. */
+  scopePromotion: ScopePromotionRunResult | null
+}
+
+/**
+ * Re-run a document's coreference over its stored chunk mentions (nothing is
+ * re-extracted), rebuild its document-scope relationships, and re-link it to
+ * its knowledge scope at once. Promotion must follow before another document of
+ * the scope is re-run: the rebuild deletes this document's entities, and a scope
+ * entity left with no members is deleted by the orphan trigger (with its scope
+ * relationships and preferred translation). Recorded as a
+ * `coreference_resolution` enrichment run.
+ */
+export async function rerunDocumentCoreference(
+  env: Env,
+  documentId: number,
+  opts: { trigger?: string; coreference?: CoreferenceOptions } = {},
+): Promise<RerunCoreferenceResult> {
+  const trigger = opts.trigger ?? 'manual_rerun'
+  const ontology = (await loadOntologyForRun(env.DB)).filter((o) => o.kind === 'node')
+  const runId = await startEnrichmentRun(env.DB, {
+    documentId,
+    kind: 'coreference_resolution',
+    model: COREFERENCE_MODEL,
+    params: { strategy: 'surface-forms', context: false, temperature: 0, response_format: 'json_object', trigger },
+    ontology,
+  })
+  let coref: CoreferenceResult
+  try {
+    coref = await resolveDocumentCoreference(documentId, env, opts.coreference)
+    await completeEnrichmentRun(env.DB, runId, {
+      document_entities_created: coref.documentEntities,
+      chunk_entities_linked: coref.chunkEntitiesLinked,
+      model_errors: coref.errors.length,
+      merges_vetoed: coref.vetoed.length,
+    })
+  } catch (err) {
+    await failEnrichmentRun(env.DB, runId, err instanceof Error ? err.message : String(err))
+    throw err
+  }
+  await rebuildDocumentScopeRelationships(documentId, env)
+  const scopePromotion = await repromoteDocument(env, documentId, trigger)
+  return { ...coref, scopePromotion }
 }
 
 /**

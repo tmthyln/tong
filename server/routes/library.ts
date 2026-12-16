@@ -21,6 +21,7 @@ import { reembedDocument, type ReembedResult } from '../lib/reembed'
 import { fetchVectorsByIds } from '../lib/chunk-vectors'
 import { extractTermsFromText } from '../lib/text-terms'
 import { runScopePromotion } from '../lib/scope-promotion-run'
+import { rerunDocumentCoreference } from '../lib/agent/entities'
 import { computeProcessingStatus, type EnrichmentRunSummary } from '../lib/enrichment-run'
 
 const libraryRoutes = new Hono<{ Bindings: Env }>()
@@ -903,6 +904,28 @@ libraryRoutes.post('/document/:id/reembed', async (c) => {
     return c.json(await reembedDocument(c.env, id))
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : 'Re-embed failed' }, 500)
+  }
+})
+
+// POST /api/library/document/:id/recoreference
+// Re-runs within-document coreference over the stored chunk mentions, rebuilds
+// the document-scope relationships, and re-links the document to its knowledge
+// scope. Use after coreference fixes, or when a document's entities were merged
+// wrongly. Takes one LLM call (10–60 s); the response carries the result.
+libraryRoutes.post('/document/:id/recoreference', async (c) => {
+  if (userType(getUserId(c)) === 'public') {
+    return c.json({ error: 'Unauthorized' }, 401)
+  }
+  const id = parseInt(c.req.param('id'), 10)
+  if (isNaN(id)) return c.json({ error: 'Invalid document ID' }, 400)
+
+  const doc = await c.env.DB.prepare('SELECT id FROM document WHERE id = ?').bind(id).first()
+  if (!doc) return c.json({ error: 'Document not found' }, 404)
+
+  try {
+    return c.json(await rerunDocumentCoreference(c.env, id))
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : 'Coreference failed' }, 500)
   }
 })
 

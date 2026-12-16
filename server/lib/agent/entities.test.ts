@@ -3,8 +3,13 @@ import {
   createEntityFromText,
   deleteEntityCascade,
   rebuildDocumentScopeRelationships,
+  rerunDocumentCoreference,
   searchEntities,
 } from './entities'
+import { createSqliteD1, fixtures } from '../testing/sqlite-d1'
+import { resolveDocumentCoreference } from '../coreference'
+import { promoteDocumentToScope } from '../scope-promotion'
+import type { LlmClient } from '../extraction/llm'
 
 type Route = { match: string; first?: unknown | (() => unknown); all?: unknown }
 
@@ -253,3 +258,59 @@ describe('searchEntities', () => {
     ])
   })
 })
+
+describe('rerunDocumentCoreference', () => {
+  const client = (content: string): LlmClient => ({
+    async chat(req) {
+      return { model: req.model, content, finishReason: 'stop', usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0, neurons: 0 }, latencyMs: 0 }
+    },
+  })
+
+  it('re-resolves one document, rebuilds its relationships and re-links it to the same scope entities', async () => {
+    const { db, d1 } = createSqliteD1()
+    const env = { DB: d1 } as unknown as Env
+    const scope = fixtures.scope(db)
+    const docs = [0, 1, 2].map(() => fixtures.document(db, scope))
+    const mentions: Record<string, number[]> = {}
+    for (const doc of docs) {
+      const chunk = fixtures.chunk(db, doc, 0, '大师看着唐三。唐三道：“大师。”')
+      mentions[`${doc}:大师`] = fixtures.mentions(db, doc, chunk, '大师', 'PERSON')
+      mentions[`${doc}:唐三`] = fixtures.mentions(db, doc, chunk, '唐三', 'PERSON')
+    }
+    // The third document went wrong: 大师 under 唐三.
+    const [a, , b] = docs
+    for (const doc of docs) {
+      const groups = doc === b ? '{"groups":[{"ids":[1,2],"label":"唐三"}]}' : '{"groups":[]}'
+      await resolveDocumentCoreference(doc, env, { client: client(groups) })
+    }
+    db.prepare(
+      `INSERT INTO extracted_relationship (source_document_id, from_entity_id, to_entity_id, edge_type, scope) VALUES (?, ?, ?, 'TEACHES', 'chunk')`,
+    ).run(b, mentions[`${b}:大师`][0], mentions[`${b}:唐三`][0])
+    for (const doc of docs) await promoteDocumentToScope(doc, scope, env)
+    const scopeEntities = () => db.prepare(`SELECT id, label FROM extracted_entity WHERE scope = 'scope' ORDER BY id`).all() as Array<{ id: number; label: string }>
+    const before = scopeEntities()
+    const tangsan = before.find((e) => e.label === '唐三')!.id
+
+    const r = await rerunDocumentCoreference(env, b, { coreference: { client: client('{"groups":[{"ids":[1,2],"label":"唐三"}]}') } })
+
+    expect(r.vetoed).toHaveLength(1)
+    expect(r.scopePromotion).not.toBeNull()
+    const scopeOf = (id: number) =>
+      (db.prepare('SELECT d.parent_id AS s FROM extracted_entity c JOIN extracted_entity d ON d.id = c.parent_id WHERE c.id = ?').get(id) as { s: number | null }).s
+    // 唐三's scope entity survived the rebuild and holds the document's 唐三 again; its 大师 now joins 大师's own.
+    expect(scopeEntities().find((e) => e.label === '唐三')!.id).toBe(tangsan)
+    expect(scopeOf(mentions[`${b}:唐三`][0])).toBe(tangsan)
+    const dashi = scopeOf(mentions[`${b}:大师`][0])
+    expect(dashi).not.toBeNull()
+    expect(dashi).not.toBe(tangsan)
+    expect(scopeOf(mentions[`${a}:大师`][0])).toBe(dashi)
+    // The document-scope relationship is rebuilt between the two document entities.
+    const rels = db.prepare(`SELECT edge_type FROM extracted_relationship WHERE source_document_id = ? AND scope = 'document'`).all(b) as Array<{ edge_type: string }>
+    expect(rels.map((x) => x.edge_type)).toEqual(['TEACHES'])
+    const run = db.prepare(`SELECT status, params_json, result_summary_json FROM document_enrichment_run WHERE document_id = ? AND kind = 'coreference_resolution'`).get(b) as { status: string; params_json: string; result_summary_json: string }
+    expect(run.status).toBe('completed')
+    expect(JSON.parse(run.params_json).trigger).toBe('manual_rerun')
+    expect(JSON.parse(run.result_summary_json).merges_vetoed).toBe(1)
+  })
+})
+
