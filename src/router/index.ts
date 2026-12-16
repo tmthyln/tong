@@ -55,6 +55,12 @@ const router = createRouter({
       component: () => import('../views/WikiPageView.vue'),
     },
     {
+      // Red-link stub: rendered client-side, no page exists yet.
+      path: '/wiki/:scopeId/entity/:entityId',
+      name: 'wiki-stub',
+      component: () => import('../views/WikiStubView.vue'),
+    },
+    {
       path: '/library',
       name: 'library',
       component: () => import('../views/LibraryView.vue'),

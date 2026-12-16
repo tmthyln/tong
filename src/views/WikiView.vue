@@ -192,7 +192,7 @@ watch(
 </script>
 
 <template>
-  <v-container fluid class="pa-6 wiki-index">
+  <div class="wiki-index">
     <div class="d-flex align-center flex-wrap ga-4 mb-2">
       <h1 class="text-h4">Wiki</h1>
       <v-select
@@ -273,6 +273,7 @@ watch(
             <v-text-field v-model="candQuery" prepend-inner-icon="mdi-magnify" label="Filter entities" density="compact" hide-details variant="outlined" style="max-width: 300px" />
             <v-switch v-model="showIneligible" label="Show below threshold" density="compact" hide-details color="primary" />
             <v-spacer />
+            <span v-if="!canEdit" class="text-caption text-medium-emphasis" data-testid="wiki-readonly-hint">Read-only: sign in to generate pages</span>
             <v-btn variant="text" size="small" @click="selectTop(10)">Select top 10</v-btn>
             <v-btn
               color="primary"
@@ -386,10 +387,15 @@ watch(
       </v-window>
     </template>
     <v-progress-linear v-else-if="loading" indeterminate color="primary" />
-  </v-container>
+  </div>
 </template>
 
 <style scoped>
+.wiki-index {
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 20px 32px 80px;
+}
 .zh {
   font-family: 'Noto Serif SC', 'Songti SC', serif;
 }

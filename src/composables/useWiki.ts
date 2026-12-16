@@ -115,6 +115,19 @@ export function useWiki() {
   }
 }
 
+/** What a red link hands to its stub page through history state (the page itself exists only in the browser). */
+// A type alias, not an interface: history state must be assignable to vue-router's HistoryStateValue.
+export type StubState = {
+  entityId: number
+  label: string
+  type: string
+  preferredTranslation: string | null
+  from: { pageId: number; title: string } | null
+}
+export function stubState(t: LinkTarget & { entityId: number }, from: StubState['from'] = null): StubState {
+  return { entityId: t.entityId, label: t.label, type: t.type, preferredTranslation: t.preferredTranslation, from }
+}
+
 /** Display name for an entity: preferred translation with the Chinese label, else the label. */
 export function displayName(label: string, preferred: string | null | undefined): string {
   return preferred ? `${preferred} (${label})` : label

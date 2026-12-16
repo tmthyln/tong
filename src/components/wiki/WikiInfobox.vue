@@ -1,5 +1,6 @@
 <script setup lang="ts">
 /** Graph-built infobox: every value links to its entity and opens its evidence. */
+import { computed, ref } from 'vue'
 import type { InfoboxRow, InfoboxValue } from '../../../shared/wiki/types'
 import type { LinkTarget } from '@/composables/useWiki'
 
@@ -8,7 +9,12 @@ const props = defineProps<{
   subtitle?: string | null
   rows: InfoboxRow[]
   links: Record<string, LinkTarget>
+  /** Show only this many rows until expanded (used when the infobox spans a narrow column). */
+  maxRows?: number
 }>()
+const expanded = ref(false)
+const shown = computed(() => (props.maxRows && !expanded.value ? props.rows.slice(0, props.maxRows) : props.rows))
+const hidden = computed(() => props.rows.length - shown.value.length)
 const emit = defineEmits<{
   evidence: [label: string, value: InfoboxValue]
   link: [target: LinkTarget & { entityId: number }]
@@ -28,7 +34,7 @@ function target(id: number | null): (LinkTarget & { entityId: number }) | null {
     </div>
     <table>
       <tbody>
-        <tr v-for="row in rows" :key="row.label">
+        <tr v-for="row in shown" :key="row.label">
           <th>{{ row.label }}</th>
           <td>
             <span v-for="(v, i) in row.values" :key="i" class="value">
@@ -49,7 +55,12 @@ function target(id: number | null): (LinkTarget & { entityId: number }) | null {
         </tr>
       </tbody>
     </table>
-    <div class="text-caption text-medium-emphasis px-3 pb-2">From the knowledge graph · ◆ evidence</div>
+    <div class="text-caption text-medium-emphasis px-3 pb-2 d-flex">
+      <span>From the knowledge graph · ◆ evidence</span>
+      <v-spacer />
+      <a v-if="hidden > 0" href="#" @click.prevent="expanded = true">Show {{ hidden }} more</a>
+      <a v-else-if="maxRows && expanded" href="#" @click.prevent="expanded = false">Show fewer</a>
+    </div>
   </v-card>
 </template>
 

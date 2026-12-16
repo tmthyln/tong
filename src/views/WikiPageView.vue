@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { diffWords } from 'diff'
 import { useUser } from '@/composables/useUser'
-import { displayName, TYPE_COLORS, useWiki, type LinkTarget, type PageResponse } from '@/composables/useWiki'
+import { stubState, TYPE_COLORS, useWiki, type LinkTarget, type PageResponse } from '@/composables/useWiki'
 import WikiInline from '@/components/wiki/WikiInline.vue'
 import WikiInfobox from '@/components/wiki/WikiInfobox.vue'
 import EvidencePanel, { type EvidenceTarget } from '@/components/wiki/EvidencePanel.vue'
@@ -82,6 +82,7 @@ const references = computed(() => {
 /** Passages the writer was given but did not cite (kept for transparency and omission checks). */
 const consulted = computed(() => (revision.value?.context?.passages ?? []).filter((p) => citeNumbers.value[p.id] === undefined))
 const showConsulted = ref(false)
+const showAbout = ref(false)
 
 // ── links ──
 const labelToEntity = computed(() => {
@@ -91,26 +92,21 @@ const labelToEntity = computed(() => {
   for (const [id, t] of Object.entries(data.value?.links ?? {})) if (!m.has(t.label)) m.set(t.label, Number(id))
   return m
 })
+const selfEntityId = computed(() => data.value?.entity?.id ?? revision.value?.context?.subjectId ?? null)
+/** A link to the page itself renders as plain text, as on Wikipedia. */
+const isSelf = (id: number, t: LinkTarget) => id === selfEntityId.value || (t.pageId !== null && t.pageId === pageId.value)
 function resolveLink(label: string): (LinkTarget & { entityId: number }) | null {
   const id = labelToEntity.value.get(label)
   if (id === undefined) return null
   const t = data.value?.links[id]
-  return t ? { ...t, entityId: id } : null
+  return t && !isSelf(id, t) ? { ...t, entityId: id } : null
 }
-const creatingPage = ref<string | null>(null)
-async function followLink(t: LinkTarget & { entityId: number }) {
+/** Link targets for the infobox, without the page's own entity. */
+const infoboxLinks = computed(() => Object.fromEntries(Object.entries(data.value?.links ?? {}).filter(([id, t]) => !isSelf(Number(id), t))))
+function followLink(t: LinkTarget & { entityId: number }) {
   if (t.pageId) return router.push({ name: 'wiki-page', params: { scopeId: scopeId.value, pageId: t.pageId } })
-  if (!canEdit.value) return
-  if (!window.confirm(`No page for ${displayName(t.label, t.preferredTranslation)} yet. Generate one?`)) return
-  creatingPage.value = t.label
-  try {
-    const { pageIds } = await api.createPages(scopeId.value, [t.entityId])
-    if (pageIds[0]) router.push({ name: 'wiki-page', params: { scopeId: scopeId.value, pageId: pageIds[0] } })
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    creatingPage.value = null
-  }
+  // Red link: a stub page rendered in the browser (nothing is created until someone generates it).
+  return router.push({ name: 'wiki-stub', params: { scopeId: scopeId.value, entityId: t.entityId }, state: { stub: stubState(t, { pageId: pageId.value, title: title.value }) } })
 }
 
 // ── layout: sections → paragraphs (consecutive list items become one list) ──
@@ -179,6 +175,17 @@ const talkOpen = computed({
     router.replace({ query: on ? { ...rest, talk: talkFocus.value ? String(talkFocus.value) : '' } : rest })
   },
 })
+/** Matches the CSS container query below: under 640px the infobox spans the column, so it starts collapsed. */
+const articleCol = ref<HTMLElement | null>(null)
+const narrowColumn = ref(false)
+const columnObserver = new ResizeObserver(([e]) => (narrowColumn.value = !!e && e.contentRect.width <= 640))
+watch(articleCol, (el, old) => {
+  if (old) columnObserver.unobserve(old)
+  if (el) columnObserver.observe(el)
+})
+onBeforeUnmount(() => columnObserver.disconnect())
+/** Evidence or talk open beside the article. */
+const sideOpen = computed(() => !!target.value || talkOpen.value)
 const talkFocus = ref<number | null>(route.query.talk ? Number(route.query.talk) || null : null)
 function openTalkPanel(threadId: number | null = null) {
   talkFocus.value = threadId
@@ -410,9 +417,9 @@ watch(
 </script>
 
 <template>
-  <v-container fluid class="pa-6 wiki-page">
+  <div class="wiki-page" :class="{ 'with-side': sideOpen }">
     <v-breadcrumbs
-      class="pa-0 mb-2"
+      class="pa-0 mb-3 crumbs"
       density="compact"
       :items="[
         { title: 'Wiki', to: { name: 'wiki' } },
@@ -424,112 +431,131 @@ watch(
     <v-progress-linear v-if="loading && !data" indeterminate color="primary" />
 
     <template v-if="page">
-      <div class="d-flex align-center flex-wrap ga-3 mb-1">
-        <h1 class="zh article-title">{{ title }}</h1>
-        <span v-if="subtitle" class="text-h6 text-medium-emphasis">{{ subtitle }}</span>
-        <v-chip :color="TYPE_COLORS[page.entityType] ?? 'grey'" size="small" label>{{ page.entityType }}</v-chip>
-        <v-spacer />
-        <div class="d-flex ga-1 flex-wrap">
-          <v-btn
-            size="small"
-            :variant="talkOpen ? 'flat' : 'tonal'"
-            :color="talkOpen ? 'primary' : undefined"
-            prepend-icon="mdi-forum-outline"
-            :disabled="!revision"
-            data-testid="wiki-talk-toggle"
-            @click="talkOpen ? (talkOpen = false) : openTalkPanel()"
-          >
-            Talk{{ openTalk.length ? ` (${openTalk.length})` : '' }}
-          </v-btn>
-          <v-btn size="small" variant="tonal" prepend-icon="mdi-autorenew" :disabled="!canEdit || busy" data-testid="wiki-regenerate" @click="startRegen('full')">
-            Regenerate
-          </v-btn>
-          <v-btn size="small" variant="text" prepend-icon="mdi-tune-variant" :disabled="!canEdit" @click="startSteering">Steering</v-btn>
-          <v-btn size="small" variant="text" prepend-icon="mdi-history" :disabled="!data?.revisions.length" @click="historyDialog = true">
-            History ({{ data?.revisions.length ?? 0 }})
-          </v-btn>
-          <v-btn size="small" variant="text" icon="mdi-delete-outline" :disabled="!canEdit" title="Delete page" @click="removePage" />
+      <header class="page-head">
+        <div class="title-row">
+          <h1 class="zh article-title">{{ title }}</h1>
+          <span v-if="subtitle" class="title-sub">{{ subtitle }}</span>
+          <v-chip :color="TYPE_COLORS[page.entityType] ?? 'grey'" size="small" label class="align-self-center">{{ page.entityType }}</v-chip>
+          <v-spacer />
+          <div class="d-flex align-center ga-1">
+            <v-btn
+              size="small"
+              :variant="talkOpen ? 'flat' : 'tonal'"
+              :color="talkOpen ? 'primary' : undefined"
+              prepend-icon="mdi-forum-outline"
+              :disabled="!revision"
+              data-testid="wiki-talk-toggle"
+              @click="talkOpen ? (talkOpen = false) : openTalkPanel()"
+            >
+              Talk{{ openTalk.length ? ` (${openTalk.length})` : '' }}
+            </v-btn>
+            <v-btn size="small" variant="tonal" prepend-icon="mdi-autorenew" :disabled="!canEdit || busy" data-testid="wiki-regenerate" @click="startRegen('full')">
+              Regenerate
+            </v-btn>
+            <v-menu location="bottom end">
+              <template #activator="{ props: menu }">
+                <v-btn v-bind="menu" size="small" variant="text" icon="mdi-dots-vertical" title="More" />
+              </template>
+              <v-list density="compact">
+                <v-list-item prepend-icon="mdi-history" :disabled="!data?.revisions.length" @click="historyDialog = true">History ({{ data?.revisions.length ?? 0 }})</v-list-item>
+                <v-list-item prepend-icon="mdi-tune-variant" :disabled="!canEdit" @click="startSteering">Steering{{ page.steering ? ' (on)' : '' }}</v-list-item>
+                <v-list-item prepend-icon="mdi-delete-outline" :disabled="!canEdit" base-color="error" @click="removePage">Delete page</v-list-item>
+              </v-list>
+            </v-menu>
+          </div>
         </div>
-      </div>
-      <div v-if="revision" class="text-caption text-medium-emphasis mb-3">
-        Revision {{ revision.revisionNumber }} · {{ new Date(revision.dateCreated).toLocaleString() }} · {{ revision.model.replace(/^@cf\//, '') }} ·
-        context {{ revision.strategy }} · cites {{ references.length }} of {{ revision.context?.passages.length ?? 0 }} passages
-        <span v-if="page.steering"> · page steering on</span>
-        <span v-if="currentSummary"> · {{ revisionReason(currentSummary) }}</span>
-        <v-btn
-          v-if="previousSummary"
-          size="x-small"
-          :variant="showChanges ? 'tonal' : 'text'"
-          :color="showChanges ? 'success' : undefined"
-          prepend-icon="mdi-file-compare"
-          class="ml-2"
-          @click="showChanges = !showChanges"
-        >
-          {{ showChanges ? `Changes since revision ${previousSummary.revisionNumber}` : 'Show changes' }}
-        </v-btn>
-      </div>
-      <div v-if="openReviews.length && isCurrent" class="reviews-card mb-3">
-        <div class="text-subtitle-2"><v-icon icon="mdi-source-branch" size="small" class="mr-1" />The knowledge graph changed under this page</div>
-        <ReviewItem
-          v-for="r in openReviews"
-          :key="r.id"
-          :review="r"
-          :can-edit="canEdit"
-          :busy="applyingReview === r.id"
-          @apply="applyReview(r.id)"
-          @dismiss="dismissReview(r.id)"
-        />
-      </div>
-
-      <v-alert v-if="busy" type="info" variant="tonal" density="compact" class="mb-3">
-        <template #prepend><v-progress-circular indeterminate size="18" width="2" /></template>
-        Generating{{ revision ? ' a new revision' : '' }}: assembling evidence, writing, then checking every citation. Usually 20–60 s.
-      </v-alert>
-      <v-alert v-if="page.status === 'failed'" type="error" variant="tonal" density="compact" class="mb-3">Generation failed: {{ page.error }}</v-alert>
-      <v-alert v-if="!isCurrent" type="warning" variant="tonal" density="compact" class="mb-3">
-        You are viewing revision {{ revision?.revisionNumber }}, not the current one.
-        <template #append><v-btn size="small" variant="text" @click="router.replace({ query: {} })">Show current</v-btn></template>
-      </v-alert>
-      <v-alert
-        v-if="isCurrent && data?.staleness && (data.staleness.sections.length || data.staleness.newFacts.length)"
-        type="warning"
-        variant="tonal"
-        density="compact"
-        icon="mdi-update"
-        class="mb-3"
-      >
-        <span v-if="data.staleness.sections.length">
-          The knowledge graph changed under {{ data.staleness.sections.length }} section{{ data.staleness.sections.length === 1 ? '' : 's' }} of this page.
-        </span>
-        <span v-if="data.staleness.newFacts.length">
-          {{ data.staleness.newFacts.length }} new fact{{ data.staleness.newFacts.length === 1 ? '' : 's' }} about {{ title }} since this revision.
-        </span>
-        <template #append>
+        <div v-if="revision" class="meta">
+          <span class="text-no-wrap">Revision {{ revision.revisionNumber }} · {{ new Date(revision.dateCreated).toLocaleDateString(undefined, { dateStyle: 'medium' }) }}</span>
+          <span v-if="currentSummary" class="meta-reason" :title="revisionReason(currentSummary)">{{ revisionReason(currentSummary) }}</span>
           <v-btn
-            v-if="data.staleness.sections.length"
-            size="small"
-            variant="tonal"
-            :disabled="!canEdit || busy"
-            :loading="regenerating"
-            @click="regenerate('stale-sections', data.staleness.sections.map((s) => s.ordinal))"
+            v-if="previousSummary"
+            size="x-small"
+            :variant="showChanges ? 'tonal' : 'text'"
+            :color="showChanges ? 'success' : undefined"
+            prepend-icon="mdi-file-compare"
+            @click="showChanges = !showChanges"
           >
-            Rewrite stale sections
+            {{ showChanges ? `Changes since revision ${previousSummary.revisionNumber}` : 'Show changes' }}
           </v-btn>
-        </template>
-      </v-alert>
+          <v-spacer />
+          <span class="checks" title="Every cited sentence is checked against its sources. Click a sentence or a citation to see them.">
+            <span class="text-medium-emphasis">{{ verdictCounts.supported }} supported</span>
+            <span v-if="verdictCounts.partial" class="sentence v-partial">{{ verdictCounts.partial }} partly</span>
+            <span v-if="verdictCounts.unsupported" class="sentence v-unsupported">{{ verdictCounts.unsupported }} unsupported</span>
+            <span v-if="verdictCounts.uncited" class="sentence v-uncited">{{ verdictCounts.uncited }} uncited</span>
+          </span>
+          <v-btn
+            size="x-small"
+            variant="text"
+            :icon="showMarks ? 'mdi-eye-outline' : 'mdi-eye-off-outline'"
+            :title="showMarks ? 'Hide verification marks' : 'Show verification marks'"
+            @click="showMarks = !showMarks"
+          />
+        </div>
+        <div v-if="!canEdit" class="text-caption text-medium-emphasis mt-1">Read-only: sign in to regenerate this page or take part in its talk page.</div>
+      </header>
 
-      <div v-if="!revision && !busy && page.status !== 'failed'" class="text-medium-emphasis pa-6">
-        This page has not been generated yet.
-        <v-btn class="ml-2" color="primary" size="small" :disabled="!canEdit" @click="regenerate('full')">Generate</v-btn>
-      </div>
+      <div class="page-body">
+        <main ref="articleCol" class="article-col">
+          <div v-if="openReviews.length && isCurrent" class="reviews-card mb-4">
+            <div class="text-subtitle-2"><v-icon icon="mdi-source-branch" size="small" class="mr-1" />The knowledge graph changed under this page</div>
+            <ReviewItem
+              v-for="r in openReviews"
+              :key="r.id"
+              :review="r"
+              :can-edit="canEdit"
+              :busy="applyingReview === r.id"
+              @apply="applyReview(r.id)"
+              @dismiss="dismissReview(r.id)"
+            />
+          </div>
 
-      <v-row v-if="revision" dense>
-        <v-col cols="12" :md="target ? 7 : 8" class="article-col">
-          <div class="article" @mouseup="onMouseUp">
-            <div class="infobox-wrap" :class="{ narrow: !!target }">
-              <WikiInfobox :title="title" :subtitle="subtitle" :rows="data?.infobox ?? []" :links="data?.links ?? {}" @evidence="openInfobox" @link="followLink" />
+          <v-alert v-if="busy" type="info" variant="tonal" density="compact" class="mb-4">
+            <template #prepend><v-progress-circular indeterminate size="18" width="2" /></template>
+            Generating{{ revision ? ' a new revision' : '' }}: assembling evidence, writing, then checking every citation. Usually 20–60 s.
+          </v-alert>
+          <v-alert v-if="page.status === 'failed'" type="error" variant="tonal" density="compact" class="mb-4">Generation failed: {{ page.error }}</v-alert>
+          <v-alert v-if="!isCurrent" type="warning" variant="tonal" density="compact" class="mb-4">
+            You are viewing revision {{ revision?.revisionNumber }}, not the current one.
+            <template #append><v-btn size="small" variant="text" @click="router.replace({ query: {} })">Show current</v-btn></template>
+          </v-alert>
+          <v-alert
+            v-if="isCurrent && data?.staleness && (data.staleness.sections.length || data.staleness.newFacts.length)"
+            type="warning"
+            variant="tonal"
+            density="compact"
+            icon="mdi-update"
+            class="mb-4"
+          >
+            <span v-if="data.staleness.sections.length">
+              The knowledge graph changed under {{ data.staleness.sections.length }} section{{ data.staleness.sections.length === 1 ? '' : 's' }} of this page.
+            </span>
+            <span v-if="data.staleness.newFacts.length">
+              {{ data.staleness.newFacts.length }} new fact{{ data.staleness.newFacts.length === 1 ? '' : 's' }} about {{ title }} since this revision.
+            </span>
+            <template #append>
+              <v-btn
+                v-if="data.staleness.sections.length"
+                size="small"
+                variant="tonal"
+                :disabled="!canEdit || busy"
+                :loading="regenerating"
+                @click="regenerate('stale-sections', data.staleness.sections.map((s) => s.ordinal))"
+              >
+                Rewrite stale sections
+              </v-btn>
+            </template>
+          </v-alert>
+
+          <div v-if="!revision && !busy && page.status !== 'failed'" class="text-medium-emphasis py-6">
+            This page has not been generated yet.
+            <v-btn class="ml-2" color="primary" size="small" :disabled="!canEdit" @click="regenerate('full')">Generate</v-btn>
+          </div>
+
+          <article v-if="revision" class="article" @mouseup="onMouseUp">
+            <div class="infobox-wrap">
+              <WikiInfobox :title="title" :subtitle="subtitle" :rows="data?.infobox ?? []" :links="infoboxLinks" :max-rows="narrowColumn ? 4 : undefined" @evidence="openInfobox" @link="followLink" />
             </div>
-
             <section v-for="(sec, si) in sections" :key="sec.ordinal" :data-section="sec.ordinal" class="wiki-section" :class="{ stale: staleByOrdinal.has(sec.ordinal) && isCurrent }">
               <h2 v-if="sec.heading" class="section-heading">
                 {{ sec.heading }}
@@ -643,73 +669,14 @@ watch(
                 </ul>
               </div>
             </section>
-          </div>
-        </v-col>
-
-        <v-col cols="12" :md="target ? 5 : 4">
-          <div class="side">
-            <EvidencePanel
-              v-if="target"
-              :target="target"
-              :context="revision.context"
-              :sections="sections"
-              :cite-numbers="citeNumbers"
-              :subject-id="data?.entity?.id ?? revision.context?.subjectId ?? null"
-              :links="data?.links ?? {}"
-              :scope-id="scopeId"
-              @close="target = null"
-              @focus="focusSentence"
-            />
-            <TalkPanel
-              v-else-if="talkOpen"
-              ref="talkPanel"
-              :page-id="pageId"
-              :revision="isCurrent ? revision : null"
-              :talk="talk"
-              :can-edit="canEdit"
-              :busy="busy"
-              :cite-numbers="citeNumbers"
-              :resolve-link="resolveLink"
-              :focus-thread-id="talkFocus"
-              @close="talkOpen = false"
-              @update="onTalkUpdate"
-              @incorporated="onIncorporated"
-              @regenerate="startRegen('feedback')"
-              @cite="openCitation"
-              @quote="focusQuote"
-              @link="followLink"
-              @error="(m) => (error = m)"
-            />
-            <template v-else>
-              <v-card variant="outlined" class="pa-4 mb-3">
-                <div class="text-subtitle-2 mb-2">Checking this page</div>
-                <p class="text-body-2 mb-2">Click a sentence or a citation to see the source passages behind it. ◆ in the infobox shows the graph evidence for a value.</p>
-                <div class="legend text-body-2">
-                  <div><span class="sentence v-unsupported">wavy red</span> not supported by its citations ({{ verdictCounts.unsupported }})</div>
-                  <div><span class="sentence v-partial">wavy amber</span> partly supported ({{ verdictCounts.partial }})</div>
-                  <div><span class="sentence v-uncited">dotted</span> no citation ({{ verdictCounts.uncited }})</div>
-                  <div class="text-medium-emphasis">{{ verdictCounts.supported }} sentences fully supported</div>
+            <section class="about">
+              <a href="#" class="text-caption" @click.prevent="showAbout = !showAbout">{{ showAbout ? '▾' : '▸' }} About this revision</a>
+              <div v-if="showAbout" class="about-body">
+                <div class="text-caption text-medium-emphasis">
+                  Written by {{ revision.model.replace(/^@cf\//, '') }} from {{ revision.context?.passages.length ?? 0 }} passages (context strategy
+                  {{ revision.strategy }}); it cites {{ references.length }}.<span v-if="page.steering"> Page steering is on.</span>
                 </div>
-                <v-switch v-model="showMarks" label="Show verification marks" density="compact" hide-details color="primary" class="mt-1" />
-              </v-card>
-              <v-card variant="outlined" class="pa-4 mb-3">
-                <div class="d-flex align-center mb-2">
-                  <div class="text-subtitle-2">Talk</div>
-                  <span class="text-caption text-medium-emphasis ml-2">{{ openTalk.length }} open</span>
-                  <v-spacer />
-                  <v-btn size="small" variant="tonal" prepend-icon="mdi-forum-outline" @click="openTalkPanel()">Open talk</v-btn>
-                </div>
-                <p v-if="!openTalk.length" class="text-body-2 text-medium-emphasis">
-                  Select text in the article to discuss it, or use a section’s
-                  <v-icon icon="mdi-comment-plus-outline" size="x-small" /> button. The editor agent answers with evidence and can propose a change.
-                </p>
-                <a v-for="t in openTalk.slice(0, 4)" :key="t.id" href="#" class="talk-peek text-body-2" @click.prevent="openTalkPanel(t.id)">
-                  <v-icon :icon="t.author?.startsWith('agent:') ? 'mdi-robot-outline' : 'mdi-account-outline'" size="x-small" class="mr-1" />{{ t.topic }}
-                  <v-chip v-if="t.status === 'accepted'" size="x-small" color="success" label class="ml-1">accepted</v-chip>
-                </a>
-              </v-card>
-              <v-card v-if="revision.context?.research?.length || revision.context?.crawl?.length || revision.notes" variant="outlined" class="pa-4">
-                <div v-if="revision.context?.research?.length">
+                <div v-if="revision.context?.research?.length" class="mt-3">
                   <div class="text-caption text-medium-emphasis">How the writer researched this page</div>
                   <div v-for="(r, i) in revision.context.research" :key="i" class="research-step">
                     <span class="text-caption text-medium-emphasis">#{{ r.round }}</span>
@@ -735,11 +702,46 @@ watch(
                   <div class="text-caption text-medium-emphasis">Generator’s notes on this revision</div>
                   <div class="text-body-2 notes">{{ revision.notes }}</div>
                 </div>
-              </v-card>
-            </template>
-          </div>
-        </v-col>
-      </v-row>
+              </div>
+            </section>
+          </article>
+        </main>
+
+        <aside v-if="sideOpen && revision" class="side">
+          <EvidencePanel
+            v-if="target"
+            :target="target"
+            :context="revision.context"
+            :sections="sections"
+            :cite-numbers="citeNumbers"
+            :subject-id="data?.entity?.id ?? revision.context?.subjectId ?? null"
+            :links="data?.links ?? {}"
+            :scope-id="scopeId"
+            @close="target = null"
+            @focus="focusSentence"
+          />
+          <TalkPanel
+            v-else
+            ref="talkPanel"
+            :page-id="pageId"
+            :revision="isCurrent ? revision : null"
+            :talk="talk"
+            :can-edit="canEdit"
+            :busy="busy"
+            :cite-numbers="citeNumbers"
+            :resolve-link="resolveLink"
+            :focus-thread-id="talkFocus"
+            @close="talkOpen = false"
+            @update="onTalkUpdate"
+            @incorporated="onIncorporated"
+            @regenerate="startRegen('feedback')"
+            @cite="openCitation"
+            @quote="focusQuote"
+            @link="followLink"
+            @error="(m) => (error = m)"
+          />
+        </aside>
+      </div>
     </template>
 
     <!-- Floating "comment on selection" button -->
@@ -864,46 +866,138 @@ watch(
         </v-card-text>
       </v-card>
     </v-dialog>
-  </v-container>
+  </div>
 </template>
 
 <style scoped>
+/* One reading column, centred; evidence / talk open as a second column beside it. */
+.wiki-page {
+  --article-w: 980px;
+  --side-w: 420px;
+  max-width: calc(var(--article-w) + 64px);
+  margin: 0 auto;
+  padding: 20px 32px 80px;
+}
+.wiki-page.with-side {
+  max-width: calc(var(--article-w) + var(--side-w) + 48px + 64px);
+}
+.page-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 48px;
+  align-items: start;
+}
+.with-side .page-body {
+  grid-template-columns: minmax(0, 1fr) var(--side-w);
+}
+@media (max-width: 1280px) {
+  .wiki-page {
+    --side-w: 380px;
+  }
+  .with-side .page-body {
+    gap: 32px;
+  }
+}
+@media (max-width: 1000px) {
+  .wiki-page {
+    padding: 16px 16px 64px;
+  }
+  .with-side .page-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .zh {
   font-family: 'Noto Serif SC', 'Songti SC', serif;
 }
+.crumbs {
+  font-size: 0.85rem;
+}
+
+/* ── header ── */
+.page-head {
+  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.12);
+  padding-bottom: 10px;
+  margin-bottom: 24px;
+}
+.title-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
 .article-title {
-  font-size: 2rem;
+  font-size: 2.1rem;
   font-weight: 600;
   line-height: 1.2;
 }
+.title-sub {
+  font-family: Georgia, 'Noto Serif', serif;
+  font-size: 1.25rem;
+  color: rgba(var(--v-theme-on-surface), 0.65);
+}
+.meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 6px;
+  font-size: 0.78rem;
+  color: rgba(var(--v-theme-on-surface), 0.6);
+}
+.meta-reason {
+  min-width: 0;
+  max-width: 52ch;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.checks {
+  display: inline-flex;
+  gap: 10px;
+  cursor: help;
+}
+.checks .sentence {
+  cursor: help;
+}
+
+/* ── article ── */
 .article {
   font-family: Georgia, 'Noto Serif', 'Noto Serif SC', serif;
-  font-size: 1.04rem;
-  line-height: 1.7;
-  max-width: 900px;
+  font-size: 1.06rem;
+  line-height: 1.75;
+}
+/* The infobox sizes to the article column (narrower when a side panel is open), not the window. */
+.article-col {
+  container-type: inline-size;
 }
 .infobox-wrap {
   float: right;
-  width: 300px;
-  margin: 0 0 16px 20px;
+  width: 290px;
+  margin: 4px 0 20px 32px;
 }
-.infobox-wrap.narrow {
-  width: 230px;
+@container (max-width: 860px) {
+  .infobox-wrap {
+    width: 250px;
+    margin-left: 24px;
+  }
 }
-@media (max-width: 700px) {
+@container (max-width: 640px) {
   .infobox-wrap {
     float: none;
     width: 100%;
-    margin: 0 0 16px;
+    margin: 0 0 24px;
   }
 }
 .section-heading {
   font-family: Georgia, 'Noto Serif', serif;
   font-weight: 500;
-  font-size: 1.45rem;
-  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.15);
-  margin: 22px 0 8px;
-  padding-bottom: 2px;
+  font-size: 1.5rem;
+  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.12);
+  margin: 1.6em 0 0.6em;
+  padding-bottom: 4px;
+}
+.wiki-section:first-of-type .section-heading {
+  margin-top: 0.4em;
 }
 .section-action {
   opacity: 0;
@@ -914,20 +1008,23 @@ watch(
 }
 .wiki-section p,
 .wiki-section ul {
-  margin-bottom: 0.8em;
+  margin-bottom: 1em;
 }
 .wiki-section ul {
   padding-left: 1.4em;
 }
+.wiki-section li {
+  margin-bottom: 0.25em;
+}
 .wiki-section.stale {
   border-left: 3px solid rgb(var(--v-theme-warning));
-  padding-left: 10px;
+  padding-left: 14px;
 }
 .stale-note {
   font-family: Roboto, sans-serif;
   font-size: 0.8rem;
   color: rgba(var(--v-theme-on-surface), 0.7);
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 .stale-key {
   display: inline-block;
@@ -981,9 +1078,12 @@ watch(
   padding: 10px 14px 4px;
   background: rgba(var(--v-theme-warning), 0.05);
 }
+
+/* ── sources and revision details ── */
 .references {
   clear: both;
   font-size: 0.88rem;
+  line-height: 1.6;
 }
 .references li {
   margin-bottom: 4px;
@@ -1007,32 +1107,15 @@ watch(
   margin-left: 8px;
   color: rgba(var(--v-theme-on-surface), 0.6);
 }
-.side {
-  position: sticky;
-  top: 76px;
-  /* Long panels (talk, evidence) scroll on their own instead of running off the screen. */
-  max-height: calc(100vh - 92px);
-  overflow-y: auto;
-}
-.legend > div {
-  margin-bottom: 2px;
-}
-.talk-peek {
-  display: block;
-  padding: 4px 0;
+.about {
+  margin-top: 28px;
+  padding-top: 10px;
   border-top: 1px solid rgba(var(--v-theme-on-surface), 0.08);
-  color: inherit;
-  text-decoration: none;
+  font-family: Roboto, sans-serif;
+  line-height: 1.5;
 }
-.talk-peek:hover {
-  color: rgb(var(--v-theme-primary));
-}
-.quote {
-  font-size: 0.86rem;
-  border-left: 3px solid rgba(var(--v-theme-on-surface), 0.2);
-  padding-left: 8px;
-  margin: 4px 0;
-  color: rgba(var(--v-theme-on-surface), 0.75);
+.about-body {
+  margin-top: 6px;
 }
 .notes {
   white-space: pre-wrap;
@@ -1046,6 +1129,29 @@ watch(
   display: flex;
   flex-wrap: wrap;
   gap: 4px 10px;
+}
+
+/* ── side column ── */
+.side {
+  position: sticky;
+  top: 76px;
+  /* Long panels (talk, evidence) scroll on their own instead of running off the screen. */
+  max-height: calc(100vh - 92px);
+  overflow-y: auto;
+}
+@media (max-width: 1000px) {
+  .side {
+    position: static;
+    max-height: none;
+  }
+}
+
+.quote {
+  font-size: 0.86rem;
+  border-left: 3px solid rgba(var(--v-theme-on-surface), 0.2);
+  padding-left: 8px;
+  margin: 4px 0;
+  color: rgba(var(--v-theme-on-surface), 0.75);
 }
 .selection-btn {
   position: fixed;
