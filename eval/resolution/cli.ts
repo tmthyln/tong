@@ -150,7 +150,7 @@ export const MODELS = [
   '@cf/openai/gpt-oss-20b',
   '@cf/zai-org/glm-5.3-flash',
   '@cf/zai-org/glm-4.7-flash',
-  '@cf/deepseek-ai/deepseek-v4.1-flash-1017',
+  '@cf/deepseek-ai/deepseek-v4.1-flash-1214',
   '@cf/moonshotai/kimi-k2.6',
   '@cf/qwen/qwen3.8-27b',
   '@cf/qwen/qwen3-30b-a3b-fp8',

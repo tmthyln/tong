@@ -42,6 +42,17 @@ Hit@10 / MRR@10; `--model` forces every call (fallback included) onto one model.
 | backgen, gemma-4-26b (the fallback; before the relevance filters) | 0/59 | 17/59 .10 | 25/59 .25 | 29/59 .26 |
 | probe, deepseek-v4.1-flash | 10/26 .23 | 18/32 .31 | 32/32 .97 | **32/32 .97** |
 
+**2026-12-16, deepseek snapshots** (1017 is retired on 2026-12-28; both rerun on the same code; the vectors column fell from 13 to 7 after the 3+ character idiom re-embedding):
+
+| Set | vectors | llm | **meaning** |
+|---|---|---|---|
+| backgen, deepseek-v4.1-flash-1017 | 7/59 .07 | 32/59 .38 | 33/59 .39 |
+| backgen, deepseek-v4.1-flash-1214 | 7/59 .07 | 32/59 .40 | 32/59 .40 |
+| probe, deepseek-v4.1-flash-1017 | 15/32 .27 | 32/32 .97 | 32/32 .97 |
+| probe, deepseek-v4.1-flash-1214 | 15/32 .27 | 32/32 .96 | 32/32 .96 |
+
+The two snapshots are equal within noise; `MEANING_MODEL` is now 1214.
+
 - **deepseek is clearly better** on the independent set, so it is `MEANING_MODEL`. Its 20 requests/minute account limit (shared with the wiki) is why gemma is the fallback; in production-mode runs, many calls fall back when the limit is busy.
 - **The merged list beats either half everywhere**: neighbours recover entries the LLM misses.
 - **Without the LLM** (`vectors`), results are weak on descriptions. The relevance floor and window (`QUERY_FLOOR`, `RELEVANCE_WINDOW` in `vectors.ts`) trade a few hits (17 → 13 on backgen) for showing nothing on gibberish.

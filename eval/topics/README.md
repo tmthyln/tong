@@ -35,8 +35,11 @@ clusters.
 
 ## Metrics
 
-Each label is judged by two models outside the candidate set (deepseek-v4-pro and
-glm-5.3) on a seeded sample of its cluster's passages.
+Each label is judged by two models on a seeded sample of its cluster's passages.
+Results through 2026-12 (`results/scores/`) used deepseek-v4-pro and glm-5.3, both
+outside the candidate set. deepseek-v4-pro was retired on 2026-11-20 (HTTP 410), so
+the default judges are now glm-5.3 + gpt-oss-120b (`TOPIC_JUDGES=a,b` overrides;
+`TOPIC_SCORES=<dir>` keeps their scores apart from the old ones).
 
 - **descriptive** (1–5): from the label alone, would a reader correctly predict what
   the passages are about, at a useful level of specificity? Also records **generic**:
@@ -55,3 +58,20 @@ glm-5.3) on a seeded sample of its cluster's passages.
   LLM time is the sum of call latencies. Wall time is bounded by the model's rate
   limit: paid-plan models (glm-5.3-flash, kimi) allow 20 requests/min per account,
   and a run makes ~110 naming calls.
+
+## deepseek-v4.1-flash snapshots (2026-12-16)
+
+Workers AI retires `deepseek-v4.1-flash-1017` on 2026-12-28. The 1214 snapshot was
+run once, and 1017 was run again fresh (`--tag rep2`) to show the run-to-run noise.
+All three runs were judged by glm-5.3 + gpt-oss-120b into `results/scores-2026-12/`
+(`TOPIC_SCORES=scores-2026-12`), because deepseek-v4-pro has been retired:
+
+| run | descriptive | faithful | match | embed |
+|---|---|---|---|---|
+| 1017 | 4.70 | 0.946 | 0.980 | 0.829 |
+| 1017 (fresh repeat) | 4.68 | 0.967 | 0.925 | 0.811 |
+| **1214** | **4.72** | 0.962 | 0.945 | 0.829 |
+
+1214 is within 1017's own spread on every metric, so it is now `TOPIC_NAMING_MODEL`.
+These scores are not comparable with the older table above (different judges).
+

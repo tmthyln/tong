@@ -27,9 +27,10 @@ import { embeddingSenses } from './vectors'
 import { MEANING_FALLBACK_MODEL, MEANING_MODEL } from './meaning'
 
 /**
- * deepseek-v4.1-flash: 10/12 on hand-picked reader cases (word boundaries, readings,
- * slang) at 0.5–1.2 s, against gemma-4-26b's 6/10 with 8 s stalls. Its 20 requests a
- * minute are shared with the wiki and Meaning search, so gemma answers when it fails.
+ * deepseek-v4.1-flash (MEANING_MODEL, the 1214 snapshot): 22/23 on eval/reader's Define
+ * cases (word boundaries, readings, slang, classical), as did the retired 1017 snapshot,
+ * against gemma-4-26b's 18/23. Its 20 requests a minute are shared with the wiki,
+ * Meaning search and Explain, so gemma answers when it fails.
  */
 export const DEFINE_MODEL = MEANING_MODEL
 export const DEFINE_FALLBACK_MODEL = MEANING_FALLBACK_MODEL

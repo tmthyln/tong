@@ -22,8 +22,12 @@ import {
 } from './vectors'
 import { definitionMatches } from './basic'
 
-/** deepseek-v4.1-flash: best on descriptions in the probe (MRR .96), ~0.9 s. Re-run eval/dictionary-meaning when changing it. */
-export const MEANING_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1017'
+/**
+ * deepseek-v4.1-flash: best on descriptions in the probe (MRR .96), ~0.9 s. Re-run eval/dictionary-meaning when
+ * changing it. The 1214 snapshot replaced 1017 (retired 2026-12-28) at equal quality: backgen llm 32/59 MRR .40
+ * vs .38, probe .96 vs .97.
+ */
+export const MEANING_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1214'
 /**
  * When MEANING_MODEL fails — usually its 20 requests/minute account limit (a paid
  * model, shared with the wiki), error 3021 — gemma-4-26b answers instead: 300/min,

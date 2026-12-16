@@ -325,7 +325,7 @@ async function buildSilver() {
 
 export const MODELS = [
   '@cf/moonshotai/kimi-k2.6',
-  '@cf/deepseek-ai/deepseek-v4.1-flash-1017',
+  '@cf/deepseek-ai/deepseek-v4.1-flash-1214',
   '@cf/zai-org/glm-5.3-flash',
   '@cf/zai-org/glm-4.7-flash',
   '@cf/google/gemma-4-26b-a4b-it',
@@ -350,7 +350,7 @@ function grid(dataset: string): Array<[string, string, boolean]> {
     cells.push(['ner-all-labels', m, false], ['re-all-labels', m, false], ['joint-ner-re', m, false])
     if (dataset === 'douluo') cells.push(['ner-all-labels-window', m, false])
   }
-  for (const m of ['@cf/moonshotai/kimi-k2.6', '@cf/google/gemma-4-26b-a4b-it', '@cf/zai-org/glm-5.3-flash', '@cf/qwen/qwen3.8-27b', '@cf/deepseek-ai/deepseek-v4.1-flash-1017']) {
+  for (const m of ['@cf/moonshotai/kimi-k2.6', '@cf/google/gemma-4-26b-a4b-it', '@cf/zai-org/glm-5.3-flash', '@cf/qwen/qwen3.8-27b', '@cf/deepseek-ai/deepseek-v4.1-flash-1214']) {
     cells.push(['re-all-labels-evidence', m, false], ['pipeline-ner-re', m, false])
     // Production's own code path; its schema wording is production's, so in-domain only.
     if (dataset === 'douluo') cells.push(['app-pipeline', m, false])

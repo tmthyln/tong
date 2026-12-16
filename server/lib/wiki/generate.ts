@@ -12,8 +12,10 @@ export type { WikiLanguage }
  * Default generator, from eval/wiki (README): deepseek-v4.1-flash had the best
  * citation support (0.99 vs gemma-4-26b 0.95) and wrote ~2.5× longer pages at
  * ~3.5× the cost ($0.0034/page). gemma-4-26b is the cheap option (wiki settings).
+ * The 1214 snapshot replaced 1017 (retired 2026-12-28): same support (0.98), fewer
+ * uncited sentences (0.02 vs 0.04), more links (16 vs 14), shorter pages (626 vs 839 words).
  */
-export const WIKI_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1017'
+export const WIKI_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1214'
 export const WIKI_MAX_TOKENS = 3000
 
 export interface Steering {

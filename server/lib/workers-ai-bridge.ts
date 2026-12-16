@@ -10,9 +10,12 @@ import { withRetry, workersAiClient } from './extraction/llm'
  * Workers AI retired it on 2026-11-20. Of the models still in the catalog,
  * deepseek-v4.1-flash is best or tied on every label metric (4.33 / 0.83 /
  * 0.97) at ~$0.10 per run; glm-4.7-flash is the cheap alternative (4.28 /
- * 0.82 / 0.955 at ~$0.025).
+ * 0.82 / 0.955 at ~$0.025). The 1214 snapshot replaced 1017 (retired 2026-12-28):
+ * re-judged by glm-5.3 + gpt-oss-120b (deepseek-v4-pro, the old judge, is retired),
+ * it is within 1017's own run-to-run spread (descriptive 4.72 vs 4.68–4.70, faithful
+ * .962 vs .946–.967, match .945 vs .925–.980).
  */
-export const TOPIC_NAMING_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1017'
+export const TOPIC_NAMING_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1214'
 
 // Single owner of the virtual hostname: umap.ts uses it as the interception
 // key and injects it into the container as WORKERS_AI_BASE_URL.

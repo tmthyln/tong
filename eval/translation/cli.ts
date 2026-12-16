@@ -305,7 +305,7 @@ function score(force: boolean) {
 
 export const MODELS = [
   '@cf/moonshotai/kimi-k2.6',
-  '@cf/deepseek-ai/deepseek-v4.1-flash-1017',
+  '@cf/deepseek-ai/deepseek-v4.1-flash-1214',
   '@cf/zai-org/glm-5.3-flash',
   '@cf/zai-org/glm-4.7-flash',
   '@cf/google/gemma-4-26b-a4b-it',

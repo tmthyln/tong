@@ -3,7 +3,7 @@ import { dictionaryFixtureDb, insertEntries, sqliteD1 } from '../test/sqlite-d1'
 import { fakeEmbeddingAi, fakeVectorize } from '../test/fake-vectors'
 import type { LlmClient, ChatRequest } from '../extraction/llm'
 import { VectorPlanner, embedAndStoreVectors, forEachVectorSourcePage, loadExistingVectors } from './vector-refresh'
-import { meaningSearch, parseProposals, meaningMessages, normalizeMeaningQuery, salvageCandidates, verifyWords } from './meaning'
+import { meaningSearch, parseProposals, meaningMessages, normalizeMeaningQuery, salvageCandidates, verifyWords, MEANING_MODEL, MEANING_FALLBACK_MODEL } from './meaning'
 
 const ENTRIES = [
   { t: '妻管嚴', s: '妻管严', p: 'qi1 guan3 yan2', d: ['henpecked male'], freq: 20 },
@@ -161,7 +161,7 @@ describe('meaningSearch', () => {
     const res = await meaningSearch(env, { q: 'someone who is afraid of his wife' }, { llm })
     expect(res.degraded).toBe(false)
     expect(res.results[0]).toMatchObject({ simplified: '妻管严', source: 'ai' })
-    expect(llm.calls.map((c) => c.model)).toEqual(['@cf/deepseek-ai/deepseek-v4.1-flash-1017', '@cf/google/gemma-4-26b-a4b-it'])
+    expect(llm.calls.map((c) => c.model)).toEqual([MEANING_MODEL, MEANING_FALLBACK_MODEL])
   })
 
   it('degrades to vector neighbours when the LLM fails', async () => {

@@ -16,8 +16,12 @@
  *                (b) embeddings, judge-free: share of a cluster's chunks whose
  *                nearest label (cosine, embeddinggemma-2) is its own.
  *
- * Two judges outside the candidate set (deepseek-v4-pro, glm-5.3) score every
- * label; scores are averaged and their agreement reported. Passage samples are
+ * Two judges score every label; scores are averaged and their agreement
+ * reported. Results through 2026-12 used deepseek-v4-pro and glm-5.3, both outside
+ * the candidate set; deepseek-v4-pro was retired on 2026-11-20, so the default is
+ * now glm-5.3 + gpt-oss-120b (a candidate itself: discount its own run). Override
+ * with TOPIC_JUDGES=a,b, and write to another folder with TOPIC_SCORES=<dir> so
+ * scores from different judges don't mix. Passage samples are
  * seeded by cluster membership, so models that produced the same cluster are
  * judged on the same passages.
  */
@@ -28,7 +32,10 @@ import { mapLimit } from '../../server/lib/map-limit'
 import { chatCached, embedCached, RESULTS_DIR } from './bridge'
 import { DATA_DIR, type CorpusChunk } from './corpus'
 
-export const JUDGES = ['@cf/deepseek-ai/deepseek-v4-pro-0813', '@cf/zai-org/glm-5.3']
+export const JUDGES = process.env.TOPIC_JUDGES?.split(',').filter(Boolean) ?? ['@cf/zai-org/glm-5.3', '@cf/openai/gpt-oss-120b']
+/** results/<SCORES_DIR>: judged scores (scores/ holds the deepseek-v4-pro + glm-5.3 results). */
+export const SCORES_DIR = process.env.TOPIC_SCORES ?? 'scores'
+
 const SAMPLE = 10
 const MATCH_SAMPLE = 4
 const PASSAGE_CHARS = 220
@@ -220,7 +227,7 @@ export async function judgeAll(models: string[]) {
   const chunks = JSON.parse(readFileSync(join(DATA_DIR, 'corpus.json'), 'utf8')) as CorpusChunk[]
   const vectors = JSON.parse(readFileSync(join(DATA_DIR, 'vectors.json'), 'utf8')) as number[][]
   const runsDir = join(RESULTS_DIR, 'runs')
-  const scoresDir = join(RESULTS_DIR, 'scores')
+  const scoresDir = join(RESULTS_DIR, SCORES_DIR)
   mkdirSync(scoresDir, { recursive: true })
   const files = readdirSync(runsDir).filter((f) => f.endsWith('.json') && (!models.length || models.some((m) => f === `${slug(m)}.json`)))
   for (const f of files) {
@@ -263,7 +270,7 @@ export async function report() {
 }
 
 export function loadScores(): Array<{ model: string; labels: LabelScore[] }> {
-  const dir = join(RESULTS_DIR, 'scores')
+  const dir = join(RESULTS_DIR, SCORES_DIR)
   if (!existsSync(dir)) return []
   return readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(readFileSync(join(dir, f), 'utf8')))
 }

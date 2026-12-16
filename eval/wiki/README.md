@@ -8,9 +8,9 @@ read-only snapshot of the local D1. Nothing is reimplemented.
 ```bash
 npm run eval:wiki -- snapshot                       # copy .wrangler's local D1 → eval/wiki/data/d1.sqlite
 npm run eval:wiki -- run --subjects=10 --reps=2 --name=strategies
-npm run eval:wiki -- run --strategies=kg-cover,mentions --models=@cf/google/gemma-4-26b-a4b-it,@cf/deepseek-ai/deepseek-v4.1-flash-1017 --name=models
+npm run eval:wiki -- run --strategies=kg-cover,mentions --models=@cf/google/gemma-4-26b-a4b-it,@cf/deepseek-ai/deepseek-v4.1-flash-1214 --name=models
 npm run eval:wiki -- table eval/wiki/results/strategies.json
-npm run eval:wiki -- run --strategies=agentic-ablation --models=@cf/deepseek-ai/deepseek-v4.1-flash-1017 --reps=2 --name=agentic-ablation
+npm run eval:wiki -- run --strategies=agentic-ablation --models=@cf/deepseek-ai/deepseek-v4.1-flash-1214 --reps=2 --name=agentic-ablation
 npm run eval:wiki -- talk --subjects=10 --name=talk  # talk pages: critic recall, splice vs regenerate (talk.ts)
 ```
 
@@ -63,6 +63,15 @@ Generators (kg-cover and mentions, 10 pages per cell):
 | kg-cover | gemma-4-26b | 0.95 (0.93–0.98) | 0.05 | 0.98 | 0.90 | 364 | 19 | 0.10 | 26.1 |
 | kg-cover | qwen3.8-27b | 0.95 (0.93–0.97) | 0.08 | 0.96 | 0.74 | 554 | 11 | 0.60 | 30.4 |
 | mentions | qwen3.8-27b | 0.94 (0.91–0.97) | 0.07 | 0.97 | 0.73 | 650 | 9 | 0.59 | 40.7 |
+
+deepseek snapshots, 2026-12-16 (kg-cover, the same 10 subjects; `--name=deepseek-1214`). 1017 is retired on 2026-12-28:
+
+| strategy | model | support (95% CI) | unsup | uncited | cite-prec | fact-cov | words | links | $/100 pages | s/page |
+|---|---|---|---|---|---|---|---|---|---|---|
+| kg-cover | deepseek-v4.1-flash-1017 | 0.98 (0.97–0.99) | 0.00 | 0.04 | 0.99 | 0.84 | 839 | 14 | 0.34 | 13.6 |
+| kg-cover | **deepseek-v4.1-flash-1214** | 0.98 (0.97–0.99) | 0.01 | 0.02 | 0.99 | 0.84 | 626 | 16 | 0.32 | 18.1 |
+
+Same support and coverage. 1214 writes shorter pages with fewer uncited sentences and more links. Its s/page was measured while other evals shared the rate limit. It is now `WIKI_MODEL`.
 
 ### Findings
 
