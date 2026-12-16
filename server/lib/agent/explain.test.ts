@@ -157,3 +157,38 @@ describe('markSelection', () => {
     expect(markSelection('没有。', '走')).toBe('没有。')
   })
 })
+
+describe('explain through the shared LLM client', () => {
+  it('asks EXPLAIN_MODEL for plain text and strips stray reasoning', async () => {
+    const { EXPLAIN_MODEL } = await import('./explain')
+    const { env } = makeEnv({ chunkOrder: 1, context: [{ content: '目标句。' }] })
+    const calls: Array<{ model: string; json?: boolean }> = []
+    const llm = {
+      async chat(req: { model: string; json?: boolean }) {
+        calls.push(req)
+        return { model: req.model, content: '<think>hmm</think>\n Means "so". ', finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, neurons: 0 }, latencyMs: 1 }
+      },
+    }
+    const result = await explainTermInContext(env, { term: '如此', entries: EXPLAIN_ENTRIES, documentId: 1, chunkId: 2 }, { llm })
+    expect(result).toEqual({ ok: true, explanation: 'Means "so".' })
+    expect(calls).toMatchObject([{ model: EXPLAIN_MODEL, json: false }])
+  })
+})
+
+describe('explain model fallback', () => {
+  it('asks EXPLAIN_FALLBACK_MODEL when EXPLAIN_MODEL fails', async () => {
+    const { EXPLAIN_MODEL, EXPLAIN_FALLBACK_MODEL } = await import('./explain')
+    const { env } = makeEnv({ chunkOrder: 1, context: [{ content: '目标句。' }] })
+    const models: string[] = []
+    const llm = {
+      async chat(req: { model: string }) {
+        models.push(req.model)
+        if (req.model === EXPLAIN_MODEL) throw new Error('3021: rate limited')
+        return { model: req.model, content: 'ok', finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, neurons: 0 }, latencyMs: 1 }
+      },
+    }
+    const result = await explainTermInContext(env, { term: '如此', entries: EXPLAIN_ENTRIES, documentId: 1, chunkId: 2 }, { llm })
+    expect(result).toEqual({ ok: true, explanation: 'ok' })
+    expect(models).toEqual([EXPLAIN_MODEL, EXPLAIN_FALLBACK_MODEL])
+  })
+})

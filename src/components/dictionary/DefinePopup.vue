@@ -10,6 +10,7 @@ import DictPronunciation from '../DictPronunciation.vue'
 import { useTranslationAgent } from '../../composables/useTranslationAgent'
 import type { DefineResponse, DefineStep, DictEntry } from '../../types/dictionary'
 import type { ExplainParams } from '../../types/agent'
+import { explainRequest, pickedEntry } from '../../../shared/dictionary/explain-request'
 
 const props = defineProps<{
   term: string
@@ -83,11 +84,7 @@ watch(() => [props.term, props.before, props.after], run)
 const ai = computed(() => res.value?.ai ?? null)
 const contextEntries = computed(() => (res.value?.context ?? []).flatMap((p) => p.entries))
 /** The entry the AI settled on, wherever it came from. */
-const picked = computed<DictEntry | null>(() => {
-  const id = ai.value?.entryId
-  if (id == null || !res.value) return null
-  return [...res.value.entries, ...contextEntries.value, ...(res.value.aiEntry ? [res.value.aiEntry] : [])].find((e) => e.id === id) ?? null
-})
+const picked = computed<DictEntry | null>(() => (res.value ? pickedEntry(res.value) : null))
 /** The AI read the selection as part of a longer word (电冰箱 for 冰). */
 const pickedWord = computed(() => (picked.value && !res.value?.entries.some((e) => e.id === picked.value!.id) ? picked.value : null))
 /** The selection's own entries, the one that fits first. */
@@ -119,26 +116,7 @@ function sensesFor(e: DictEntry): number[] | null {
 // ── Explain ─────────────────────────────────────────────────────────────────
 
 function explainParams(documentId: number, chunkId: number): ExplainParams {
-  const top = picked.value
-  const entries = [...(top ? [top] : []), ...ownEntries.value.filter((e) => e.id !== top?.id)]
-  const phrase = !entries.length && parts.value
-  return {
-    term: props.term,
-    entries: phrase ? parts.value!.flatMap((p) => p.entries.slice(0, 1)) : entries,
-    documentId,
-    chunkId,
-    before: props.before,
-    after: props.after,
-    resolved: {
-      word: ai.value?.word,
-      split: ai.value?.split,
-      senses: top && ai.value?.senses.length ? ai.value.senses.map((i) => top.definitions[i]!).filter(Boolean) : undefined,
-      gloss: aiGloss.value?.gloss ?? undefined,
-      parts: phrase
-        ? parts.value!.map((p) => p.entries[0] ?? { traditional: p.text, simplified: p.text, pinyin: '', definitions: [] })
-        : undefined,
-    },
-  }
+  return { term: props.term, documentId, chunkId, before: props.before, after: props.after, ...explainRequest(res.value!) }
 }
 
 async function explain() {

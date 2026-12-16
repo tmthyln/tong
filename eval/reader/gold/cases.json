@@ -1,0 +1,151 @@
+{
+  "description": "Reader selections for Define (does the cascade settle on the right word / reading / sense?) and Explain (is the in-context explanation right and useful?). `anchor` locates the selection: a snippet containing `term` once, found in the local dev DB's chunks (the 斗罗大陆 chapters) or in `text`. define.expect: entry (the entry that fits: `word`, optionally `pinyin` and a `sense` regex over the senses picked), split (the selection cuts across words), gloss (no CEDICT entry fits: the AI's gloss matches `gloss`).",
+  "cases": [
+    {
+      "id": "dou-dipper", "term": "斗", "anchor": "那斗大的唐字",
+      "define": { "expect": "entry", "word": "斗", "pinyin": "dou3", "sense": "dipper|cup|measure|peck" },
+      "explain": { "key": "斗 dǒu is the dry measure / dipper; 斗大 = 'as big as a dou (peck measure)', i.e. huge — the 唐 character on his chest is very large.", "pitfalls": "Reading it as dòu 'fight'; calling 斗 a measure word counting the character." }
+    },
+    {
+      "id": "moguoyu", "term": "莫过于", "anchor": "最有名的门派莫过于唐门",
+      "define": { "expect": "entry", "word": "莫过于" },
+      "explain": { "key": "莫过于 = 'nothing surpasses / is none other than'; with 最…莫过于X it means 'the most famous sect is (none other than) the Tang Sect'.", "pitfalls": "Literal 'not pass by'; missing the 最…莫过于 superlative frame." }
+    },
+    {
+      "id": "men-menpai", "term": "门", "anchor": "最有名的门派莫过于",
+      "define": { "expect": "entry", "word": "门派" },
+      "explain": { "key": "Here 门 is part of 门派 'sect, school (of martial arts)'; 门 alone means gate/door but also sect/school, which is the sense behind 门派.", "pitfalls": "Explaining 门 as a physical door or gate here." }
+    },
+    {
+      "id": "yichou", "term": "一筹", "anchor": "尚超过十八层地狱一筹",
+      "explain": { "key": "超过…一筹 = 'surpass by a notch' (筹 = counting chip); hyperbole: the 19 seconds of falling outdo even the 18 levels of hell by one.", "pitfalls": "'one plan/strategy'; missing the comparison with 十八层地狱." }
+    },
+    {
+      "id": "yudubai", "term": "鱼肚白", "anchor": "一抹淡淡的鱼肚白色",
+      "explain": { "key": "鱼肚白 'fish-belly white' is the pale whitish colour of the eastern sky at first light (dawn).", "pitfalls": "Literal fish; not linking it to daybreak." }
+    },
+    {
+      "id": "jingran", "term": "竟然", "anchor": "他眼眸中竟然闪烁着",
+      "explain": { "key": "竟然 = 'unexpectedly, to one's surprise'; the narrator marks the purple glint in the boy's eyes as surprising.", "pitfalls": "Treating it as 'finally' or 'actually (in fact)' without the surprise." }
+    },
+    {
+      "id": "da-jichu", "term": "打", "anchor": "他依旧在打基础",
+      "define": { "expect": "entry", "word": ["打", "打基础"] },
+      "explain": { "key": "打 here is the light verb in 打基础 'to lay a foundation'; he is still at the basic stage of his training.", "pitfalls": "'hit/beat'." }
+    },
+    {
+      "id": "zaiheshi", "term": "再合适不过", "anchor": "用来打造暗器再合适不过",
+      "explain": { "key": "再…不过 is a superlative frame: 'couldn't be more suitable'; the iron is ideal for forging hidden weapons.", "pitfalls": "Reading 不过 as 'but/only'; 'suitable again'." }
+    },
+    {
+      "id": "nadeqi", "term": "拿得起", "anchor": "居然拿得起锤子",
+      "explain": { "key": "Potential complement: 拿 + 得 + 起 = 'able to lift (it) up'; 居然 adds surprise that a child can lift the hammer.", "pitfalls": "Treating 得 as 'obtain' or 'must'." }
+    },
+    {
+      "id": "liangshi", "term": "两世为人", "anchor": "对于两世为人的他来说",
+      "explain": { "key": "'Having lived two lives' — Tang San has a previous life (he transmigrated); even so he cannot shake the fear of his father.", "pitfalls": "'two generations'; 'being a person for two worlds' without the reincarnation sense." }
+    },
+    {
+      "id": "zuzu", "term": "足足", "anchor": "男孩儿足足试了半天",
+      "explain": { "key": "足足 = 'fully, a whole' — stresses how long it took (a good while) before he managed to withdraw the spirit.", "pitfalls": "'foot' or 'enough' only." }
+    },
+    {
+      "id": "dingdang", "term": "叮当响", "anchor": "家里穷的叮当响",
+      "explain": { "key": "穷得叮当响 = 'dirt poor' (so poor only clinking coins / bare pots remain); the 的 stands for the complement marker 得.", "pitfalls": "Literal ringing sound in the house." }
+    },
+    {
+      "id": "laoda", "term": "老大", "anchor": "这所谓的七舍老大",
+      "define": { "expect": "entry", "word": "老大", "sense": "leader|boss|head" },
+      "explain": { "key": "老大 = boss / leader of the group: Tang San has just become head of dorm room 7; 所谓的 'so-called' makes it a bit ironic.", "pitfalls": "'eldest child' or 'very old'." }
+    },
+    {
+      "id": "guofu", "term": "果腹", "anchor": "简单果腹还是没问题的",
+      "explain": { "key": "果腹 (literary) = 'fill the stomach, stave off hunger'; his home-made flatbread is enough to keep from going hungry.", "pitfalls": "'fruit' + 'belly' literally." }
+    },
+    {
+      "id": "hang-bank", "term": "行", "anchor": "我明天要去银行取钱", "text": "我明天要去银行取钱。",
+      "define": { "expect": "entry", "word": "银行" }
+    },
+    {
+      "id": "bing-fridge", "term": "冰", "anchor": "把牛奶放进电冰箱里吧", "text": "把牛奶放进电冰箱里吧。",
+      "define": { "expect": "entry", "word": "电冰箱" }
+    },
+    {
+      "id": "le-aspect", "term": "了", "anchor": "我已经吃了饭", "text": "我已经吃了饭，不饿。",
+      "define": { "expect": "entry", "word": "了", "pinyin": "le5" }
+    },
+    {
+      "id": "gan-dry", "term": "干", "anchor": "衣服已经干了", "text": "衣服已经干了，可以收了。",
+      "define": { "expect": "entry", "word": "干", "sense": "dry" }
+    },
+    {
+      "id": "dei-must", "term": "得", "anchor": "你得早点儿走", "text": "你得早点儿走。",
+      "define": { "expect": "entry", "word": "得", "pinyin": "dei3" }
+    },
+    {
+      "id": "chang-long", "term": "长", "anchor": "她的头发很长", "text": "她的头发很长。",
+      "define": { "expect": "entry", "word": "长", "pinyin": "chang2" }
+    },
+    {
+      "id": "yisi-interesting", "term": "意思", "anchor": "这个人真有意思", "text": "这个人真有意思。",
+      "define": { "expect": "entry", "word": "有意思" }
+    },
+    {
+      "id": "xuesheng-college", "term": "学生", "anchor": "他是一名大学生", "text": "他是一名大学生，学习很努力。",
+      "define": { "expect": "entry", "word": "大学生" }
+    },
+    {
+      "id": "yanjiu-research", "term": "研究", "anchor": "正在研究生命的起源", "text": "科学家们正在研究生命的起源。",
+      "define": { "expect": "entry", "word": "研究" }
+    },
+    {
+      "id": "shenghuo-split", "term": "生活", "anchor": "这次学生活动", "text": "这次学生活动很成功。",
+      "define": { "expect": "split" }
+    },
+    {
+      "id": "renmin-split", "term": "人民", "anchor": "关系到个人民主", "text": "这关系到个人民主的问题。",
+      "define": { "expect": "split" }
+    },
+    {
+      "id": "heshang-split", "term": "和尚", "anchor": "我和尚未见面的朋友", "text": "我和尚未见面的朋友来了。",
+      "define": { "expect": "split" }
+    },
+    {
+      "id": "shizhang-split", "term": "市长", "anchor": "南京市长江大桥", "text": "南京市长江大桥很有名。",
+      "define": { "expect": "split" }
+    },
+    {
+      "id": "juejuezi", "term": "绝绝子", "anchor": "蛋糕真是绝绝子", "text": "这家店的蛋糕真是绝绝子！",
+      "define": { "expect": "gloss", "gloss": "amazing|awesome|incredible|excellent|great|best|top" },
+      "explain": { "key": "Internet slang: 绝绝子 = 'absolutely amazing'; 绝 'peerless, superb' doubled for emphasis plus the cute suffix 子; praising the cake.", "pitfalls": "'extinct/cut off'; treating 子 as 'child'." }
+    },
+    {
+      "id": "fanersai", "term": "凡尔赛", "anchor": "又在朋友圈凡尔赛了", "text": "他又在朋友圈凡尔赛了，晒自己的新车。",
+      "define": { "expect": "entry", "word": "凡尔赛", "sense": "humblebrag|boastful" },
+      "explain": { "key": "Slang: 凡尔赛 used as a verb = 'humblebrag' (feigned modesty that is really showing off), here about posting his new car on WeChat Moments.", "pitfalls": "The palace of Versailles literally." }
+    },
+    {
+      "id": "juanwang", "term": "卷王", "anchor": "真是个卷王", "text": "他每天加班到半夜，真是个卷王。",
+      "define": { "expect": "gloss", "gloss": "compet|overachiev|work|grind|involution|hustl" },
+      "explain": { "key": "Slang: 卷王 'king of involution' — someone who over-competes / overworks (from 内卷); he works overtime until midnight every day.", "pitfalls": "'roll king'; 'scroll'." }
+    },
+    {
+      "id": "yue-classical", "term": "说", "anchor": "不亦说乎", "text": "学而时习之，不亦说乎？有朋自远方来，不亦乐乎？",
+      "define": { "expect": "gloss", "gloss": "pleas|delight|happ|joy|glad" },
+      "explain": { "key": "Classical Chinese: 说 is read yuè and means 悦 'pleased, delighted' — 'Is it not a pleasure to learn and practise it often?' (Analects 1.1).", "pitfalls": "'to speak/say'; reading shuō." }
+    },
+    {
+      "id": "ba-disposal", "term": "把", "anchor": "他把书看完了", "text": "他把书看完了，才去睡觉。",
+      "define": { "expect": "entry", "word": "把", "pinyin": "ba3", "sense": "object|before the verb" },
+      "explain": { "key": "把 marks the disposal construction: it moves the object 书 before the verb 看完, stressing that the book got read to the end.", "pitfalls": "'to hold/grasp' or a classifier here." }
+    },
+    {
+      "id": "baozai", "term": "包", "anchor": "包在我身上", "text": "这事儿你就别操心了，包在我身上！",
+      "explain": { "key": "包在我身上 = 'leave it to me / I'll take care of it'; 包 = take charge of, guarantee.", "pitfalls": "'wrap' or 'bag' literally." }
+    },
+    {
+      "id": "xiatiao", "term": "下调", "anchor": "央行宣布下调存款准备金率", "text": "央行宣布下调存款准备金率0.5个百分点，以释放长期流动性。",
+      "explain": { "key": "下调 = 'to lower, adjust downward' (a rate or price); the central bank cuts the reserve requirement ratio by 0.5 percentage points.", "pitfalls": "'transfer down' (diào) sense confusion; 'investigate'." }
+    }
+  ]
+}
