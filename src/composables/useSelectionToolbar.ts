@@ -3,15 +3,25 @@ import type { Ref, ComputedRef } from 'vue'
 import type { Document, Entity } from '../types/document'
 import { useTranslationAgent } from './useTranslationAgent'
 
-interface DictEntry {
-  id: number
-  traditional: string
-  simplified: string
-  pinyin: string
-  definitions: string[]
-}
-
 const POPUP_W = 320
+/** Characters of surrounding text sent with a Define (server/lib/dictionary/define.ts CONTEXT_CHARS). */
+const CONTEXT_CHARS = 80
+
+/** The chunk text just before and after a range (the selection's context for Define and Explain). */
+function rangeContext(container: Element | null, range: Range): { before: string; after: string } {
+  if (!container) return { before: '', after: '' }
+  try {
+    const pre = window.document.createRange()
+    pre.selectNodeContents(container)
+    pre.setEnd(range.startContainer, range.startOffset)
+    const post = window.document.createRange()
+    post.selectNodeContents(container)
+    post.setStart(range.endContainer, range.endOffset)
+    return { before: pre.toString().slice(-CONTEXT_CHARS), after: post.toString().slice(0, CONTEXT_CHARS) }
+  } catch {
+    return { before: '', after: '' }
+  }
+}
 
 export function useSelectionToolbar(
   document: Ref<Document | null>,
@@ -25,14 +35,12 @@ export function useSelectionToolbar(
     y:                    0,
     text:                 '',
     mode:                 'actions' as 'actions' | 'dictionary' | 'entity' | 'entity-pref' | 'entity-create',
-    results:              [] as DictEntry[],
+    /** Chunk text around the selection (Define reads the word in its sentence). */
+    before:               '',
+    after:                '',
     loading:              false,
     error:                null as string | null,
     chunkId:              null as number | null,
-    explanation:          null as string | null,
-    explainLoading:       false,
-    disambiguateLoading:  false,
-    disambiguatedEntryId: null as number | null,
     entitySummaryLoading: false as boolean,
     entitySummary:        null as string | null,
     prefTransInput:       '',
@@ -193,13 +201,20 @@ export function useSelectionToolbar(
       const anchorEl = node.nodeType === Node.TEXT_NODE ? node.parentElement : node as Element
       if (anchorEl?.closest('.translation-chunk-input')) return
 
-      const text = sel.toString().trim()
+      const raw = sel.toString()
+      const text = raw.trim()
       const selRect = sel.getRangeAt(0).getBoundingClientRect()
 
       const el = anchorEl?.closest('[data-chunk-id]')
       const chunkId = el ? Number(el.getAttribute('data-chunk-id')) : null
 
       const range = sel.getRangeAt(0)
+      const context = rangeContext(el ?? null, range)
+      // trim() moved the selection's edges: keep the context next to the text itself.
+      const lead = raw.length - raw.trimStart().length
+      const trail = raw.length - raw.trimEnd().length
+      const before = context.before + raw.slice(0, lead)
+      const after = raw.slice(raw.length - trail) + context.after
       const entitySpans = el?.querySelectorAll<HTMLElement>('.entity-underline') ?? []
       const selectionOverlapsEntity = [...entitySpans].some(span => range.intersectsNode(span))
 
@@ -209,9 +224,8 @@ export function useSelectionToolbar(
       toolbarDragged.value = false
       toolbar.value = {
         show: true, x, y, text,
-        mode: 'actions', results: [], loading: false, error: null,
-        chunkId, explanation: null, explainLoading: false,
-        disambiguateLoading: false, disambiguatedEntryId: null,
+        mode: 'actions', before, after, loading: false, error: null,
+        chunkId,
         entitySummaryLoading: false, entitySummary: null,
         prefTransInput: '', prefTransLoading: false, prefTransQueued: null,
         createEntityTypes: [], createEntityType: '', createEntityLoading: false,
@@ -233,15 +247,17 @@ export function useSelectionToolbar(
     const chunkEl = target.closest('[data-chunk-id]')
     const chunkId = chunkEl ? Number(chunkEl.getAttribute('data-chunk-id')) : null
     const rect = target.getBoundingClientRect()
+    const span = window.document.createRange()
+    span.selectNodeContents(target)
+    const { before, after } = rangeContext(chunkEl, span)
     toolbarDragged.value = false
     toolbar.value = {
       show: true,
       x: rect.left + rect.width / 2,
       y: rect.top,
       text: activeEntityText.value ?? '',
-      mode: 'actions', results: [], loading: false, error: null,
-      chunkId, explanation: null, explainLoading: false,
-      disambiguateLoading: false, disambiguatedEntryId: null,
+      mode: 'actions', before, after, loading: false, error: null,
+      chunkId,
       entitySummaryLoading: false, entitySummary: null,
       prefTransInput: '', prefTransLoading: false, prefTransQueued: null,
       createEntityTypes: [], createEntityType: '', createEntityLoading: false,
@@ -251,93 +267,24 @@ export function useSelectionToolbar(
 
   // ── API actions ───────────────────────────────────────────────────────────
 
-  async function lookupInDictionary() {
+  /** Open the Define popup (DefinePopup.vue runs the lookup and Explain). */
+  function lookupInDictionary() {
+    toolbarDragged.value = false
     toolbar.value.mode = 'dictionary'
-    toolbar.value.loading = true
     toolbar.value.error = null
-    toolbar.value.results = []
-    toolbar.value.explanation = null
-    toolbar.value.explainLoading = false
-    toolbar.value.disambiguateLoading = false
-    toolbar.value.disambiguatedEntryId = null
-    try {
-      const res = await fetch(`/api/dictionary/search?q=${encodeURIComponent(toolbar.value.text)}&headwords=1`)
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = await res.json() as { results: DictEntry[] }
-      toolbar.value.results = data.results
-      agent.recordAction({
-        type: 'lookup',
-        term: toolbar.value.text,
-        documentId: document.value?.id ?? null,
-        chunkId: toolbar.value.chunkId,
-        at: new Date().toISOString(),
-      })
-    } catch (e) {
-      toolbar.value.error = e instanceof Error ? e.message : 'Lookup failed'
-    } finally {
-      toolbar.value.loading = false
-      await nextTick()
-      clampToViewport()
-    }
+    agent.recordAction({
+      type: 'lookup',
+      term: toolbar.value.text,
+      documentId: document.value?.id ?? null,
+      chunkId: toolbar.value.chunkId,
+      at: new Date().toISOString(),
+    })
   }
 
-  async function explainInContext() {
-    const { text, results, chunkId } = toolbar.value
-    if (!document.value || chunkId == null) return
-    const documentId = document.value.id
-    toolbar.value.explainLoading = true
-    toolbar.value.error = null
-    agent.recordAction({ type: 'explain_requested', term: text, documentId, chunkId, at: new Date().toISOString() })
-    try {
-      // Prefer the agent (it also gains context); fall back to the standalone route.
-      const viaAgent = await agent.explain({ term: text, entries: results, documentId, chunkId })
-      if (viaAgent) {
-        toolbar.value.explanation = viaAgent.explanation
-      } else {
-        const res = await fetch('/api/dictionary/explain', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ term: text, entries: results, documentId, chunkId }),
-        })
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        const data = await res.json() as { explanation: string }
-        toolbar.value.explanation = data.explanation
-      }
-    } catch (e) {
-      toolbar.value.error = e instanceof Error ? e.message : 'Explain failed'
-    } finally {
-      toolbar.value.explainLoading = false
-    }
-  }
-
-  async function disambiguate() {
-    const { text, results, chunkId } = toolbar.value
-    if (!document.value || chunkId == null) return
-    const documentId = document.value.id
-    toolbar.value.disambiguateLoading = true
-    toolbar.value.error = null
-    agent.recordAction({ type: 'disambiguate_requested', term: text, documentId, chunkId, at: new Date().toISOString() })
-    try {
-      const viaAgent = await agent.disambiguate({ term: text, entries: results, documentId, chunkId })
-      if (viaAgent) {
-        toolbar.value.disambiguatedEntryId = viaAgent.entryId ?? null
-        toolbar.value.explanation = viaAgent.explanation
-      } else {
-        const res = await fetch('/api/dictionary/disambiguate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ term: text, entries: results, documentId, chunkId }),
-        })
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        const data = await res.json() as { explanation: string; entryId: number }
-        toolbar.value.disambiguatedEntryId = data.entryId
-        toolbar.value.explanation = data.explanation
-      }
-    } catch (e) {
-      toolbar.value.error = e instanceof Error ? e.message : 'Disambiguate failed'
-    } finally {
-      toolbar.value.disambiguateLoading = false
-    }
+  /** Keep the popup on screen after its content changed size. */
+  async function reclamp() {
+    await nextTick()
+    clampToViewport()
   }
 
   async function summarizeEntity() {
@@ -491,12 +438,7 @@ export function useSelectionToolbar(
     }
   }
 
-  // Re-clamp whenever the explanation or entity summary loads (popup height grows).
-  watch(() => toolbar.value.explanation, async (val) => {
-    if (!val) return
-    await nextTick()
-    clampToViewport()
-  })
+  // Re-clamp whenever the entity summary loads (popup height grows).
   watch(() => toolbar.value.entitySummary, async (val) => {
     if (!val) return
     await nextTick()
@@ -525,8 +467,7 @@ export function useSelectionToolbar(
     onContentClick,
     onContentDblClick,
     lookupInDictionary,
-    explainInContext,
-    disambiguate,
+    reclamp,
     summarizeEntity,
     openPrefTranslation,
     setPreferredTranslation,

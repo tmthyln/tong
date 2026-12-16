@@ -51,6 +51,26 @@ describe('explainTermInContext', () => {
     expect(promptArgs.messages[1].content).toContain('目标句。')
   })
 
+  it('marks the selected occurrence and threads what Define resolved into the prompt', async () => {
+    const { env, run } = makeEnv({
+      chunkOrder: 5,
+      context: [{ content: '他走了。银行今天不开门，他只好走了。' }],
+      aiResponse: '…',
+    })
+    await explainTermInContext(env, {
+      term: '走',
+      entries: [{ traditional: '走', simplified: '走', pinyin: 'zou3', definitions: ['to walk', 'to leave'] }],
+      documentId: 1,
+      chunkId: 2,
+      before: '他只好',
+      after: '了。',
+      resolved: { senses: ['to leave'] },
+    })
+    const prompt = (run.mock.calls[0][1] as { messages: { content: string }[] }).messages[1].content
+    expect(prompt).toContain('他走了。银行今天不开门，他只好【走】了。')
+    expect(prompt).toContain('the sense that applies here: to leave')
+  })
+
   it('returns a 404 result and skips the model when the chunk is missing', async () => {
     const { env, run } = makeEnv({ chunkOrder: null })
 
@@ -125,5 +145,15 @@ describe('disambiguateTerm', () => {
 
     expect(result).toEqual({ ok: false, status: 404, error: 'Chunk not found' })
     expect(run).not.toHaveBeenCalled()
+  })
+})
+
+describe('markSelection', () => {
+  it('marks the occurrence before/after point to, or a unique one', async () => {
+    const { markSelection } = await import('./explain')
+    expect(markSelection('他走了，又走了。', '走', '又', '了。')).toBe('他走了，又【走】了。')
+    expect(markSelection('他走了。', '走')).toBe('他【走】了。')
+    expect(markSelection('他走了，又走了。', '走')).toBe('他走了，又走了。')
+    expect(markSelection('没有。', '走')).toBe('没有。')
   })
 })

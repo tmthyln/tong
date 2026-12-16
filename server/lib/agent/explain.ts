@@ -25,9 +25,28 @@ export interface DisambiguateEntry extends ExplainEntry {
 
 export interface ExplainParams {
   term: string
+  /** Dictionary entries, the one that fits first (Define puts its resolved entry there). */
   entries: ExplainEntry[]
   documentId: number
   chunkId: number
+  /** Text just before / after the selection: marks which occurrence is meant. */
+  before?: string
+  after?: string
+  /** What Define resolved the selection to. */
+  resolved?: ExplainResolution
+}
+
+export interface ExplainResolution {
+  /** The word the selection belongs to as used here (the selection, or a longer word). */
+  word?: string
+  /** The selection cuts across words here; `word` lists them. */
+  split?: boolean
+  /** Senses of entries[0] that apply here (Define's AI step). */
+  senses?: string[]
+  /** An AI gloss, when CEDICT has no entry that fits. */
+  gloss?: string
+  /** The selection is a phrase: its words, in order. */
+  parts?: ExplainEntry[]
 }
 
 export interface DisambiguateParams {
@@ -80,38 +99,68 @@ function formatEntry(e: ExplainEntry): string {
   return `${e.traditional} (${e.pinyin}): ${e.definitions.join('; ')}`
 }
 
-/** Explain how `term` is used in its surrounding context (1–2 sentences). */
+/** Wrap the selected occurrence of `term` in 【】 when before/after (or uniqueness) locate it in the text. */
+export function markSelection(text: string, term: string, before = '', after = ''): string {
+  for (const n of [12, 6, 3, 0]) {
+    const b = before.slice(-n)
+    const a = after.slice(0, n)
+    const probe = b + term + a
+    const at = text.indexOf(probe)
+    // Only an occurrence the probe pins down (unique in the text).
+    if (at >= 0 && text.indexOf(probe, at + 1) < 0) {
+      const i = at + b.length
+      return `${text.slice(0, i)}【${term}】${text.slice(i + term.length)}`
+    }
+  }
+  return text
+}
+
+function resolutionText(term: string, entries: ExplainEntry[], resolved: ExplainResolution | undefined): string {
+  const top = entries[0]
+  if (resolved?.split && resolved.word) {
+    return `In this text "${term}" is not one word: it cuts across ${resolved.word.split(' ').join(' + ')}.${top ? `\nOn its own: ${formatEntry(top)}` : ''}`
+  }
+  if (resolved?.parts?.length) {
+    return `A phrase; its words:\n${resolved.parts.map((p) => (p.definitions.length ? formatEntry(p) : `${p.traditional}: (not in the dictionary)`)).join('\n')}`
+  }
+  if (!top) return resolved?.gloss ? `Not in the dictionary. Suggested gloss: ${resolved.gloss}` : '(no dictionary entry)'
+  const word = resolved?.word && resolved.word !== term ? `As used here, "${term}" is part of the word ${resolved.word}.\n` : ''
+  const senses = resolved?.senses?.length
+    ? `${top.traditional} (${top.pinyin}), the sense that applies here: ${resolved.senses.join('; ')}\nAll senses: ${top.definitions.join('; ')}`
+    : formatEntry(top)
+  return word + senses
+}
+
+/** Explain what `term` means where the learner selected it, building on the definition shown (2–3 sentences). */
 export async function explainTermInContext(
   env: Env,
   params: ExplainParams,
 ): Promise<ExplainResult> {
-  const { term, entries, documentId, chunkId } = params
+  const { term, entries, documentId, chunkId, resolved } = params
 
   const contextText = await fetchContextWindow(env, documentId, chunkId)
   if (contextText === null) return { ok: false, status: 404, error: 'Chunk not found' }
 
-  const topEntry = entries[0]
   const otherEntries = entries.slice(1, 5)
-  const topEntryText = topEntry ? formatEntry(topEntry) : term
   const otherEntriesText =
     otherEntries.length > 0 ? otherEntries.map(formatEntry).join('\n') : '(none)'
+  const marked = markSelection(contextText, term, params.before, params.after)
+  const where = marked !== contextText ? ' (marked 【】 in the text)' : ''
 
   const messages = [
     { role: 'system' as const, content: TUTOR_SYSTEM_PROMPT },
     {
       role: 'user' as const,
-      content: `The learner selected: "${term}"
+      content: `The learner selected "${term}"${where} and has read this definition:
+${resolutionText(term, entries, resolved)}
 
-Dictionary entry shown:
-${topEntryText}
-
-Other returned entries (not shown to learner):
+Other dictionary entries for it:
 ${otherEntriesText}
 
 Text:
-${contextText}
+${marked}
 
-In 1–2 sentences, explain how "${term}" is used here. Skip anything obvious from the dictionary gloss.`,
+In 2–3 sentences, explain what "${term}" means in this sentence, building on the definition above: which sense applies and why, and how it works here (grammatical role, nuance or connotation, a set phrase or construction it is part of; for a phrase, how its words combine). Do not repeat the definition word for word.`,
     },
   ]
 
@@ -119,7 +168,7 @@ In 1–2 sentences, explain how "${term}" is used here. Skip anything obvious fr
   const result = await env.AI.run(EXPLAIN_MODEL as any, {
     messages,
     temperature: 0.3,
-    max_tokens: 250,
+    max_tokens: 300,
   })
 
   const explanation = (result as { response?: string }).response ?? ''

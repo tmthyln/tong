@@ -117,3 +117,42 @@ export interface MeaningResponse {
   hiddenNames?: number
   error?: string
 }
+
+// ── Define (the reader's selection popup; server/lib/dictionary/define.ts) ──
+
+export type DefineReason = 'miss' | 'gaps' | 'pieces' | 'readings' | 'senses' | 'weak' | 'boundary' | 'names'
+
+export interface DefinePart {
+  text: string
+  /** [] for text no entry covers. */
+  entries: DictEntry[]
+}
+
+export interface DefineStep {
+  step: 'headword' | 'context' | 'segment' | 'ai'
+  outcome: 'hit' | 'miss' | 'error'
+  detail?: string
+}
+
+export interface DefineResponse {
+  term: string
+  entries: DictEntry[]
+  parts: DefinePart[] | null
+  context: DefinePart[] | null
+  reasons: DefineReason[]
+  needsAi: boolean
+  ai?: {
+    word: string
+    entryId: number | null
+    /** 0-based indexes into the entry's definitions. */
+    senses: number[]
+    gloss: string | null
+    /** The selection cuts across words here; `word` lists them. */
+    split?: boolean
+    model: string
+  }
+  aiEntry?: DictEntry
+  aiError?: string
+  steps: DefineStep[]
+  error?: string
+}

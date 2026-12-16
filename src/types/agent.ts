@@ -72,9 +72,21 @@ export interface DictEntry {
 
 export interface ExplainParams {
   term: string
+  /** The entry that fits first. */
   entries: DictEntry[]
   documentId: number
   chunkId: number
+  /** Text just before / after the selection: marks which occurrence is meant. */
+  before?: string
+  after?: string
+  /** What Define resolved the selection to (server/lib/agent/explain.ts ExplainResolution). */
+  resolved?: {
+    word?: string
+    split?: boolean
+    senses?: string[]
+    gloss?: string
+    parts?: Array<Pick<DictEntry, 'traditional' | 'simplified' | 'pinyin' | 'definitions'>>
+  }
 }
 
 export interface DisambiguateParams extends ExplainParams {

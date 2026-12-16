@@ -3,8 +3,7 @@ import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { useLocalStorage } from '@vueuse/core'
 import { marked } from 'marked'
-import DictHeadword from '../components/DictHeadword.vue'
-import DictPronunciation from '../components/DictPronunciation.vue'
+import DefinePopup from '../components/dictionary/DefinePopup.vue'
 import { useUser } from '../composables/useUser'
 import { useTranslation } from '../composables/useTranslation'
 import { useSelectionToolbar } from '../composables/useSelectionToolbar'
@@ -268,8 +267,7 @@ const {
   onContentClick,
   onContentDblClick,
   lookupInDictionary,
-  explainInContext,
-  disambiguate,
+  reclamp,
   summarizeEntity,
   openPrefTranslation,
   setPreferredTranslation,
@@ -936,93 +934,18 @@ onUnmounted(() => {
         </div>
       </v-card>
 
-      <!-- Dictionary mode: results inline -->
-      <v-card v-else elevation="8" rounded="lg" style="width: 320px;">
-        <div class="d-flex align-center px-3 pt-2 pb-1 popup-header" @pointerdown="onHeaderPointerDown">
-          <span class="text-body-1 font-weight-medium">{{ toolbar.text }}</span>
-          <v-spacer />
-          <v-btn icon="mdi-close" variant="text" size="x-small" @click="toolbar.show = false" @pointerdown.stop />
-        </div>
-        <v-divider />
-
-        <div style="max-height: 340px; overflow-y: auto;">
-          <div v-if="toolbar.loading" class="d-flex justify-center py-5">
-            <v-progress-circular indeterminate color="primary" size="24" />
-          </div>
-
-          <v-alert
-            v-else-if="toolbar.error"
-            type="error"
-            variant="tonal"
-            density="compact"
-            class="ma-2"
-            :text="toolbar.error"
-          />
-
-          <div
-            v-else-if="toolbar.results.length === 0"
-            class="text-center py-5 text-medium-emphasis text-body-2"
-          >
-            No entries found
-          </div>
-
-          <div
-            v-for="entry in toolbar.results"
-            :key="entry.id"
-            class="dict-popup-entry"
-            :class="{ 'dict-popup-entry--selected': entry.id === toolbar.disambiguatedEntryId }"
-          >
-            <div class="d-flex align-baseline ga-2 mb-1 flex-wrap">
-              <DictHeadword :traditional="entry.traditional" :simplified="entry.simplified" :query-text="toolbar.text" v-slot="{ primary, secondary, swap }">
-                <span class="text-h6 font-weight-light dict-primary" style="line-height: 1.1;" @click="swap">{{ primary }}</span>
-                <span v-if="secondary" class="text-caption text-disabled dict-primary" @click="swap">{{ secondary }}</span>
-              </DictHeadword>
-              <DictPronunciation :pinyin="entry.pinyin" v-slot="{ text, all, cycle }">
-                <span
-                  class="text-body-2 text-primary font-weight-medium"
-                  :style="all.length > 1 ? 'cursor: pointer' : ''"
-                  @click.stop="cycle"
-                >{{ text }}</span>
-              </DictPronunciation>
-            </div>
-            <div class="text-body-2 text-medium-emphasis">
-              <span v-for="(def, i) in entry.definitions" :key="i">
-                <span class="text-disabled mr-1" style="font-size: 0.7rem;">{{ i + 1 }}.</span>{{ def
-                }}<span v-if="i < entry.definitions.length - 1" class="mx-2 text-disabled">·</span>
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <template v-if="!toolbar.loading && !toolbar.error && toolbar.results.length > 0">
-          <v-divider />
-          <div class="px-3 py-2 d-flex ga-1">
-            <v-btn
-              size="small"
-              variant="text"
-              prepend-icon="mdi-lightbulb-outline"
-              :disabled="toolbar.explainLoading || toolbar.disambiguateLoading"
-              @click="explainInContext"
-            >
-              Explain
-            </v-btn>
-            <v-btn
-              v-if="toolbar.results.length > 1"
-              size="small"
-              variant="text"
-              prepend-icon="mdi-help-circle-outline"
-              :disabled="toolbar.disambiguateLoading || toolbar.explainLoading"
-              @click="disambiguate"
-            >
-              Disambiguate
-            </v-btn>
-          </div>
-          <v-progress-linear v-if="toolbar.explainLoading || toolbar.disambiguateLoading" indeterminate color="primary" />
-          <div v-if="toolbar.explanation" class="text-body-2 pa-3">
-            {{ toolbar.explanation }}
-          </div>
-        </template>
-      </v-card>
+      <!-- Dictionary mode: Define runs dictionary → context → AI (DefinePopup.vue) -->
+      <DefinePopup
+        v-else
+        :term="toolbar.text"
+        :before="toolbar.before"
+        :after="toolbar.after"
+        :document-id="document?.id ?? null"
+        :chunk-id="toolbar.chunkId"
+        @close="toolbar.show = false"
+        @drag-start="onHeaderPointerDown"
+        @resize="reclamp"
+      />
 
     </div>
   </Teleport>
@@ -1295,25 +1218,6 @@ onUnmounted(() => {
 
 .popup-header:active {
   cursor: grabbing;
-}
-
-.dict-primary {
-  cursor: pointer;
-  user-select: none;
-}
-
-.dict-popup-entry {
-  padding: 10px 14px;
-  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-}
-
-.dict-popup-entry:last-child {
-  border-bottom: none;
-}
-
-.dict-popup-entry--selected {
-  background: rgba(var(--v-theme-primary), 0.08);
-  border-radius: 4px;
 }
 
 .document-content :deep(.entity-underline) {

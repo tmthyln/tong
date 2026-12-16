@@ -3,12 +3,13 @@ import charIdsRoutes from './char-ids'
 import {
   explainTermInContext,
   disambiguateTerm,
-  type ExplainEntry,
+  type ExplainParams,
   type DisambiguateEntry,
 } from '../lib/agent/explain'
 import { basicSearch, sequenceSearch } from '../lib/agent/dictionary-search'
 import { similarEntries } from '../lib/dictionary/vectors'
 import { meaningSearch, type MeaningKind } from '../lib/dictionary/meaning'
+import { defineTerm } from '../lib/dictionary/define'
 
 const dictionaryRoutes = new Hono<{ Bindings: Env }>()
 
@@ -66,17 +67,31 @@ dictionaryRoutes.get('/meaning', async (c) => {
   }, { waitUntil: (p) => c.executionCtx.waitUntil(p) }))
 })
 
+// POST /api/dictionary/define — "Define" for a selection in the reader: exact headword,
+// then a word-boundary check in context, then segmentation, then (with ai) an LLM that
+// picks the word, entry and senses that fit the sentence. See server/lib/dictionary/define.ts.
+//
+// Request body: { term, before?, after? (surrounding text, up to 80 chars each), ai? }
+// Returns { term, entries, parts, context, reasons, needsAi, ai?, aiEntry?, aiError?, steps, error? }.
+dictionaryRoutes.post('/define', async (c) => {
+  const body = await c.req.json<{ term?: unknown; before?: unknown; after?: unknown; ai?: unknown }>().catch(() => ({}) as Record<string, unknown>)
+  const str = (v: unknown) => (typeof v === 'string' ? v : undefined)
+  const res = await defineTerm(c.env, {
+    term: str(body.term),
+    before: str(body.before),
+    after: str(body.after),
+    ai: body.ai === true,
+  }, { waitUntil: (p) => c.executionCtx.waitUntil(p) })
+  return c.json(res, res.error ? 400 : 200)
+})
+
 // POST /api/dictionary/explain
 //
-// Request body: { term, entries, documentId, chunkId }
+// Request body: { term, entries, documentId, chunkId, before?, after?, resolved? }
+//   (before/after mark the selected occurrence; resolved = what Define settled on)
 // Returns: { explanation: string }
 dictionaryRoutes.post('/explain', async (c) => {
-  const body = await c.req.json<{
-    term: string
-    entries: ExplainEntry[]
-    documentId: number
-    chunkId: number
-  }>()
+  const body = await c.req.json<ExplainParams>()
 
   const result = await explainTermInContext(c.env, body)
   if (!result.ok) return c.json({ error: result.error }, result.status)
