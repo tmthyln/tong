@@ -87,6 +87,92 @@ export async function fetchGutenbergText(
 }
 
 // ---------------------------------------------------------------------------
+// Catalog search
+// ---------------------------------------------------------------------------
+
+/** One book in a catalog search result. */
+export interface GutenbergSearchResult {
+  id: number
+  /** As the catalog shows it; non-English books carry a "(Chinese)"-style suffix. */
+  title: string
+  author: string | null
+  url: string
+}
+
+export interface GutenbergSearchPage {
+  query: string
+  results: GutenbergSearchResult[]
+  /** `start` for the next page, or null on the last page. */
+  nextStart: number | null
+}
+
+/**
+ * Catalog search URL. Uses Gutenberg's own OPDS feed: third-party JSON mirrors
+ * (Gutendex) sit behind bot challenges that server-side fetches can't pass.
+ * `chineseOnly` adds the catalog's `l.zh` language filter, which also works on
+ * its own (an empty query then lists every Chinese book, most popular first).
+ */
+export function gutenbergSearchUrl(query: string, chineseOnly: boolean, start = 1): string {
+  const q = [chineseOnly ? 'l.zh' : '', query.trim()].filter(Boolean).join(' ')
+  const params = new URLSearchParams({ query: q })
+  if (start > 1) params.set('start_index', String(start))
+  return `${GUTENBERG_ORIGIN}/ebooks/search.opds/?${params}`
+}
+
+function decodeXmlEntities(s: string): string {
+  return s.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (whole, ent: string) => {
+    const lower = ent.toLowerCase()
+    if (lower === 'amp') return '&'
+    if (lower === 'lt') return '<'
+    if (lower === 'gt') return '>'
+    if (lower === 'quot') return '"'
+    if (lower === 'apos') return "'"
+    const code = lower.startsWith('#x') ? parseInt(lower.slice(2), 16) : parseInt(lower.slice(1), 10)
+    return Number.isFinite(code) && code <= 0x10ffff ? String.fromCodePoint(code) : whole
+  })
+}
+
+function xmlText(block: string, tag: string): string | null {
+  const m = block.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`))
+  return m ? decodeXmlEntities(m[1]).replace(/\s+/g, ' ').trim() : null
+}
+
+/**
+ * Parse an OPDS (Atom) search feed. Entries that aren't books (the "No records
+ * found." placeholder links to the catalog root) are skipped. An entry's
+ * `<content>` is its author, or "N downloads" when the book has none.
+ */
+export function parseGutenbergSearchFeed(xml: string): Omit<GutenbergSearchPage, 'query'> {
+  const results: GutenbergSearchResult[] = []
+  const seen = new Set<number>()
+  for (const [, entry] of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+    const id = xmlText(entry, 'id')?.match(/\/ebooks\/(\d+)\.opds$/)
+    const title = xmlText(entry, 'title')
+    if (!id || !title) continue
+    const ebookId = Number(id[1])
+    if (seen.has(ebookId)) continue
+    seen.add(ebookId)
+    const content = xmlText(entry, 'content')
+    const author = content && !/^\d[\d,]* downloads?$/.test(content) ? content : null
+    results.push({ id: ebookId, title, author, url: `${GUTENBERG_ORIGIN}/ebooks/${ebookId}` })
+  }
+  const next = xml.match(/<link\b[^>]*\brel="next"[^>]*>/)?.[0].match(/start_index=(\d+)/)
+  return { results, nextStart: next ? Number(next[1]) : null }
+}
+
+export async function searchGutenberg(
+  query: string,
+  { chineseOnly = true, start = 1 }: { chineseOnly?: boolean; start?: number } = {},
+  fetchImpl: typeof fetch = fetch
+): Promise<GutenbergSearchPage> {
+  if (!query.trim() && !chineseOnly) throw new WebpageImportError('Enter a title, author or subject to search for')
+  const page = await fetchWebpage(new URL(gutenbergSearchUrl(query, chineseOnly, start)), fetchImpl)
+  const xml = decodeHtml(new Uint8Array(page.data), page.charset ?? 'utf-8')
+  if (!/<feed\b/.test(xml)) throw new WebpageImportError('Project Gutenberg search returned an unexpected response', 502)
+  return { query: query.trim(), ...parseGutenbergSearchFeed(xml) }
+}
+
+// ---------------------------------------------------------------------------
 // Header / boilerplate
 // ---------------------------------------------------------------------------
 

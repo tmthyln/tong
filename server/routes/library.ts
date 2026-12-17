@@ -13,7 +13,14 @@ import {
   WebpageImportError,
   type FetchedWebpage,
 } from '../lib/webpage'
-import { fetchGutenbergText, MAX_GUTENBERG_CHAPTERS, parseGutenbergId, parseGutenbergText, splitChapters } from '../lib/gutenberg'
+import {
+  fetchGutenbergText,
+  MAX_GUTENBERG_CHAPTERS,
+  parseGutenbergId,
+  parseGutenbergText,
+  searchGutenberg,
+  splitChapters,
+} from '../lib/gutenberg'
 import { importBook } from '../lib/book-import'
 import { removeOverlaps } from '../lib/entity-extraction'
 import { getUserId, userType } from '../lib/auth'
@@ -1463,6 +1470,22 @@ libraryRoutes.post('/document/url', async (c) => {
 // Import a Project Gutenberg book as a new root-level `book` collection, one
 // document per chapter (chapters are detected from heading lines; a book with
 // none becomes a single document).
+// Search the Project Gutenberg catalog (proxied: gutenberg.org sends no CORS
+// headers). `chinese=0` searches every language; otherwise only Chinese books,
+// and an empty query lists them all, most popular first.
+libraryRoutes.get('/gutenberg/search', async (c) => {
+  const query = c.req.query('q') ?? ''
+  const chineseOnly = c.req.query('chinese') !== '0'
+  const start = Number(c.req.query('start') ?? 1)
+  if (!Number.isInteger(start) || start < 1) return c.json({ error: 'Invalid start' }, 400)
+  try {
+    return c.json(await searchGutenberg(query, { chineseOnly, start }))
+  } catch (err) {
+    if (err instanceof WebpageImportError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
 libraryRoutes.post('/gutenberg', async (c) => {
   const body = await c.req
     .json<{ url?: unknown; knowledgeScopeId?: unknown }>()

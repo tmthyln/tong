@@ -566,17 +566,77 @@ const gutenbergUrl = ref('')
 const gutenbergScopeId = ref<number | null>(null)
 const importingGutenberg = ref(false)
 const gutenbergError = ref<string | null>(null)
+const gutenbergMode = ref<'search' | 'url'>('search')
+
+// Catalog search (proxied through /api/library/gutenberg/search).
+interface GutenbergSearchResult {
+  id: number
+  title: string
+  author: string | null
+  url: string
+}
+const gutenbergQuery = ref('')
+const gutenbergChineseOnly = ref(true)
+const gutenbergResults = ref<GutenbergSearchResult[]>([])
+const gutenbergNextStart = ref<number | null>(null)
+const gutenbergSearching = ref(false)
+const gutenbergSearched = ref(false)
+const gutenbergSelected = ref<GutenbergSearchResult | null>(null)
+let gutenbergSearchSeq = 0
+
+async function searchGutenbergCatalog(more = false) {
+  const query = gutenbergQuery.value.trim()
+  if (!query && !gutenbergChineseOnly.value) {
+    gutenbergResults.value = []
+    gutenbergNextStart.value = null
+    gutenbergSearched.value = false
+    return
+  }
+  const seq = ++gutenbergSearchSeq
+  const params = new URLSearchParams({ q: query, chinese: gutenbergChineseOnly.value ? '1' : '0' })
+  if (more && gutenbergNextStart.value) params.set('start', String(gutenbergNextStart.value))
+  gutenbergSearching.value = true
+  gutenbergError.value = null
+  try {
+    const response = await fetch(`/api/library/gutenberg/search?${params}`)
+    const result = await response.json()
+    if (seq !== gutenbergSearchSeq) return
+    if (!response.ok) throw new Error(result.error || 'Search failed')
+    const page = result as { results: GutenbergSearchResult[]; nextStart: number | null }
+    if (more) {
+      const seen = new Set(gutenbergResults.value.map((r) => r.id))
+      gutenbergResults.value = [...gutenbergResults.value, ...page.results.filter((r) => !seen.has(r.id))]
+    } else {
+      gutenbergResults.value = page.results
+      gutenbergSelected.value = null
+    }
+    gutenbergNextStart.value = page.nextStart
+    gutenbergSearched.value = true
+  } catch (err) {
+    if (seq === gutenbergSearchSeq) gutenbergError.value = err instanceof Error ? err.message : 'Search failed'
+  } finally {
+    if (seq === gutenbergSearchSeq) gutenbergSearching.value = false
+  }
+}
+
+const canSubmitGutenberg = computed(() =>
+  gutenbergMode.value === 'search' ? gutenbergSelected.value !== null : gutenbergUrl.value.trim() !== ''
+)
 
 async function openGutenbergDialog() {
   gutenbergUrl.value = ''
   gutenbergScopeId.value = null
   gutenbergError.value = null
+  gutenbergSelected.value = null
   gutenbergDialog.value = true
+  // Start with the catalog's Chinese books so there is something to pick from.
+  if (!gutenbergSearched.value && !gutenbergSearching.value) void searchGutenbergCatalog()
   await fetchScopes()
 }
 
 async function submitGutenbergImport() {
-  const url = gutenbergUrl.value.trim()
+  const url =
+    gutenbergMode.value === 'search' ? (gutenbergSelected.value?.url ?? '') : gutenbergUrl.value.trim()
   if (!url) return
 
   importingGutenberg.value = true
@@ -882,14 +942,99 @@ async function submitGutenbergImport() {
     </v-dialog>
 
     <!-- Import from Project Gutenberg Dialog -->
-    <v-dialog v-model="gutenbergDialog" max-width="560" :persistent="importingGutenberg">
+    <v-dialog v-model="gutenbergDialog" max-width="640" :persistent="importingGutenberg">
       <v-card>
         <v-card-title>Import from Project Gutenberg</v-card-title>
         <v-card-text>
           <v-alert v-if="gutenbergError" type="error" density="compact" class="mb-4">
             {{ gutenbergError }}
           </v-alert>
+          <v-tabs v-model="gutenbergMode" density="compact" class="mb-4" :disabled="importingGutenberg">
+            <v-tab value="search" data-testid="gutenberg-tab-search">Search</v-tab>
+            <v-tab value="url" data-testid="gutenberg-tab-url">URL or number</v-tab>
+          </v-tabs>
+          <div v-if="gutenbergMode === 'search'" class="mb-2">
+            <v-text-field
+              v-model="gutenbergQuery"
+              label="Title, author or subject"
+              placeholder="紅樓夢, Wu Cheng'en, poetry…"
+              variant="outlined"
+              density="comfortable"
+              autofocus
+              :disabled="importingGutenberg"
+              :loading="gutenbergSearching"
+              append-inner-icon="mdi-magnify"
+              hide-details
+              data-testid="gutenberg-search-input"
+              @keyup.enter="searchGutenbergCatalog()"
+              @click:append-inner="searchGutenbergCatalog()"
+            />
+            <v-checkbox
+              v-model="gutenbergChineseOnly"
+              label="Chinese books only"
+              density="compact"
+              hide-details
+              :disabled="importingGutenberg"
+              data-testid="gutenberg-chinese-only"
+              @update:model-value="searchGutenbergCatalog()"
+            />
+            <v-list
+              v-if="gutenbergResults.length"
+              density="compact"
+              class="border rounded"
+              style="max-height: 300px; overflow-y: auto"
+              data-testid="gutenberg-search-results"
+            >
+              <v-list-item
+                v-for="book in gutenbergResults"
+                :key="book.id"
+                :active="gutenbergSelected?.id === book.id"
+                color="primary"
+                :disabled="importingGutenberg"
+                data-testid="gutenberg-search-result"
+                @click="gutenbergSelected = book"
+              >
+                <v-list-item-title>{{ book.title }}</v-list-item-title>
+                <v-list-item-subtitle>{{ book.author ?? 'Unknown author' }} · #{{ book.id }}</v-list-item-subtitle>
+                <template #append>
+                  <v-btn
+                    :href="book.url"
+                    target="_blank"
+                    rel="noopener"
+                    icon="mdi-open-in-new"
+                    variant="text"
+                    size="small"
+                    title="Open on gutenberg.org"
+                    @click.stop
+                  />
+                </template>
+              </v-list-item>
+              <v-list-item v-if="gutenbergNextStart" class="text-center">
+                <v-btn
+                  variant="text"
+                  size="small"
+                  :loading="gutenbergSearching"
+                  data-testid="gutenberg-search-more"
+                  @click="searchGutenbergCatalog(true)"
+                >
+                  Load more
+                </v-btn>
+              </v-list-item>
+            </v-list>
+            <div
+              v-else-if="gutenbergSearched && !gutenbergSearching"
+              class="text-body-2 text-medium-emphasis py-2"
+              data-testid="gutenberg-search-empty"
+            >
+              No books found.
+            </div>
+            <div class="text-caption text-medium-emphasis mt-2">
+              The book is split into chapters and added as a new book collection at the root of the library, one
+              document per chapter.
+            </div>
+          </div>
           <v-text-field
+            v-else
             v-model="gutenbergUrl"
             label="Book URL or ebook number"
             placeholder="https://www.gutenberg.org/ebooks/23962"
@@ -921,7 +1066,7 @@ async function submitGutenbergImport() {
           <v-btn
             color="primary"
             :loading="importingGutenberg"
-            :disabled="!gutenbergUrl.trim()"
+            :disabled="!canSubmitGutenberg"
             data-testid="import-gutenberg-submit"
             @click="submitGutenbergImport"
           >

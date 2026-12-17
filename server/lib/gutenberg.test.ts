@@ -3,9 +3,12 @@ import {
   chapterDocument,
   chapterFilename,
   fetchGutenbergText,
+  gutenbergSearchUrl,
   matchHeading,
   parseGutenbergId,
+  parseGutenbergSearchFeed,
   parseGutenbergText,
+  searchGutenberg,
   splitChapters,
   unwrapText,
 } from './gutenberg'
@@ -193,5 +196,108 @@ describe('fetchGutenbergText', () => {
     await expect(fetchGutenbergText(1, fetchImpl as unknown as typeof fetch)).rejects.toThrow(
       /plain-text edition of ebook #1/
     )
+  })
+})
+
+// Trimmed from a real https://www.gutenberg.org/ebooks/search.opds/ response.
+const FEED = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+<id>http://www.gutenberg.org/ebooks/search.opds/?query=l.zh</id>
+<title>Books:  Language: Chinese </title>
+<link rel="self" title="This Page" type="application/atom+xml;profile=opds-catalog" href="/ebooks/search.opds/?query=l.zh"/>
+<link rel="next" title="Next Page" type="application/atom+xml;profile=opds-catalog" href="/ebooks/search.opds/?query=l.zh&amp;start_index=26"/>
+<opensearch:itemsPerPage>25</opensearch:itemsPerPage>
+<entry>
+<id>https://www.gutenberg.org/ebooks/23962.opds</id>
+<title>西遊記 (Chinese)</title>
+<content type="text">Cheng'en Wu</content>
+<link type="image/png" rel="http://opds-spec.org/image/thumbnail" href="data:image/png;base64,iVBORw0KGgo="/>
+</entry>
+<entry>
+<id>https://www.gutenberg.org/ebooks/1342.opds</id>
+<title>Pride &amp; Prejudice</title>
+<content type="text">Jane Austen</content>
+</entry>
+<entry>
+<id>https://www.gutenberg.org/ebooks/23962.opds</id>
+<title>西遊記 (Chinese)</title>
+<content type="text">Cheng'en Wu</content>
+</entry>
+<entry>
+<id>https://www.gutenberg.org/ebooks/7.opds</id>
+<title>The World&#x2019;s Greatest Books</title>
+<content type="text">1,495 downloads</content>
+</entry>
+</feed>`
+
+const EMPTY_FEED = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<entry><id>https://www.gutenberg.org/ebooks.opds/</id><title>No records found.</title></entry>
+</feed>`
+
+describe('gutenbergSearchUrl', () => {
+  it('adds the Chinese language filter', () => {
+    expect(gutenbergSearchUrl(' 紅樓夢 ', true)).toBe(
+      'https://www.gutenberg.org/ebooks/search.opds/?query=l.zh+%E7%B4%85%E6%A8%93%E5%A4%A2'
+    )
+  })
+
+  it('searches every language and pages with start_index', () => {
+    expect(gutenbergSearchUrl('pride prejudice', false, 26)).toBe(
+      'https://www.gutenberg.org/ebooks/search.opds/?query=pride+prejudice&start_index=26'
+    )
+  })
+})
+
+describe('parseGutenbergSearchFeed', () => {
+  it('reads books, authors and the next page', () => {
+    expect(parseGutenbergSearchFeed(FEED)).toEqual({
+      results: [
+        { id: 23962, title: '西遊記 (Chinese)', author: "Cheng'en Wu", url: 'https://www.gutenberg.org/ebooks/23962' },
+        { id: 1342, title: 'Pride & Prejudice', author: 'Jane Austen', url: 'https://www.gutenberg.org/ebooks/1342' },
+        { id: 7, title: 'The World\u2019s Greatest Books', author: null, url: 'https://www.gutenberg.org/ebooks/7' },
+      ],
+      nextStart: 26,
+    })
+  })
+
+  it('skips the "No records found." placeholder', () => {
+    expect(parseGutenbergSearchFeed(EMPTY_FEED)).toEqual({ results: [], nextStart: null })
+  })
+})
+
+describe('searchGutenberg', () => {
+  const xml = (body: string) =>
+    new Response(new TextEncoder().encode(body), {
+      status: 200,
+      headers: { 'content-type': 'application/atom+xml; charset=UTF-8' },
+    })
+
+  it('fetches the OPDS feed and parses it', async () => {
+    const fetchImpl = vi.fn(async (_url: string) => xml(FEED))
+    const page = await searchGutenberg('西遊', {}, fetchImpl as unknown as typeof fetch)
+    expect(fetchImpl.mock.calls[0][0]).toBe(gutenbergSearchUrl('西遊', true))
+    expect(page.query).toBe('西遊')
+    expect(page.results.map((r) => r.id)).toEqual([23962, 1342, 7])
+    expect(page.nextStart).toBe(26)
+  })
+
+  it('lists all Chinese books for an empty query', async () => {
+    const fetchImpl = vi.fn(async (_url: string) => xml(EMPTY_FEED))
+    await searchGutenberg('', { chineseOnly: true }, fetchImpl as unknown as typeof fetch)
+    expect(fetchImpl.mock.calls[0][0]).toBe('https://www.gutenberg.org/ebooks/search.opds/?query=l.zh')
+  })
+
+  it('rejects an empty query across all languages without fetching', async () => {
+    const fetchImpl = vi.fn(async (_url: string) => xml(FEED))
+    await expect(searchGutenberg('  ', { chineseOnly: false }, fetchImpl as unknown as typeof fetch)).rejects.toThrow(
+      WebpageImportError
+    )
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('rejects a response that is not a feed', async () => {
+    const fetchImpl = vi.fn(async (_url: string) => xml('<html>Just a moment...</html>'))
+    await expect(searchGutenberg('x', {}, fetchImpl as unknown as typeof fetch)).rejects.toThrow(/unexpected response/)
   })
 })
