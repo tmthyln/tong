@@ -77,6 +77,53 @@ test.describe('import from Project Gutenberg', () => {
     expect(searches.at(-1)?.get('chinese')).toBe('0')
   })
 
+  test('creates a knowledge scope inline and imports into it', async ({ page }) => {
+    // Signed in (public users can't create scopes); scope list and create are mocked.
+    await page.route('**/api/auth/me', (route) =>
+      route.fulfill({ json: { userId: 'user:e2e', userType: 'authenticated' } })
+    )
+    let scopes: { id: number; name: string; parentId: number | null; children: never[] }[] = []
+    let createdBody: unknown = null
+    await page.route('**/api/knowledge-scope', async (route) => {
+      if (route.request().method() === 'POST') {
+        createdBody = route.request().postDataJSON()
+        scopes = [{ id: 77, name: '四大名著', parentId: null, children: [] }]
+        await route.fulfill({ status: 201, json: { id: 77, name: '四大名著', parentId: null } })
+      } else {
+        await route.fulfill({ json: { tree: scopes } })
+      }
+    })
+    let importBody: unknown = null
+    await page.route('**/api/library/gutenberg', async (route) => {
+      importBody = route.request().postDataJSON()
+      await route.fulfill({ status: 201, json: IMPORTED })
+    })
+
+    await page.goto('/library')
+    await page.getByTestId('import-gutenberg-button').click()
+    await page.getByTestId('gutenberg-search-result').first().click()
+
+    const picker = page.getByRole('dialog').getByTestId('scope-picker')
+    await picker.locator('input').fill('四大名著')
+    await page.getByTestId('scope-picker-create').click()
+    await expect(picker.locator('.v-autocomplete__selection')).toHaveText('四大名著')
+    expect(createdBody).toEqual({ name: '四大名著' })
+
+    await page.getByTestId('import-gutenberg-submit').click()
+    await expect(page.getByText('Imported “西遊記” as 100 chapter documents. Processing started.')).toBeVisible()
+    expect(importBody).toEqual({ url: 'https://www.gutenberg.org/ebooks/23962', knowledgeScopeId: 77 })
+  })
+
+  test('public users can pick but not create scopes', async ({ page }) => {
+    await page.route('**/api/auth/me', (route) => route.fulfill({ json: { userId: 'public', userType: 'public' } }))
+    await page.goto('/library')
+    await page.getByTestId('import-gutenberg-button').click()
+    const picker = page.getByRole('dialog').getByTestId('scope-picker')
+    await picker.locator('input').fill('a scope that does not exist')
+    await expect(page.getByText('No matching scopes')).toBeVisible()
+    await expect(page.getByTestId('scope-picker-create')).toHaveCount(0)
+  })
+
   test('rejects a non-Gutenberg URL via the real API and keeps the dialog open', async ({ page }) => {
     await page.goto('/library')
     await page.getByTestId('import-gutenberg-button').click()

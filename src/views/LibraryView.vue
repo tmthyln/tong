@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
+import KnowledgeScopePicker from '@/components/KnowledgeScopePicker.vue'
 
 interface Document {
   id: number
@@ -1047,17 +1048,13 @@ async function submitGutenbergImport() {
             data-testid="import-gutenberg-input"
             @keyup.enter="submitGutenbergImport"
           />
-          <v-autocomplete
+          <KnowledgeScopePicker
             v-model="gutenbergScopeId"
             :items="scopeOptions"
-            item-title="display"
-            item-value="id"
             label="Knowledge scope (optional)"
-            variant="outlined"
-            clearable
             placeholder="None"
             :disabled="importingGutenberg"
-            no-data-text="No knowledge scopes yet — create one in Knowledge Scopes"
+            @created="fetchScopes"
           />
         </v-card-text>
         <v-card-actions>
@@ -1099,16 +1096,12 @@ async function submitGutenbergImport() {
             variant="outlined"
             class="mb-4"
           />
-          <v-autocomplete
+          <KnowledgeScopePicker
             v-model="newFolderScopeId"
-            :items="scopeOptions"
-            item-title="display"
-            item-value="id"
             label="Knowledge scope affinity (optional)"
-            variant="outlined"
-            clearable
             placeholder="None"
-            no-data-text="No knowledge scopes yet — create one in Knowledge Scopes"
+            :items="scopeOptions"
+            @created="fetchScopes"
           />
           <p class="text-caption text-medium-emphasis">
             Documents added to this folder without a scope of their own inherit this scope (nearest
@@ -1201,17 +1194,13 @@ async function submitGutenbergImport() {
               Knowledge scope is permanent once set and cannot be changed.
             </p>
           </template>
-          <v-autocomplete
+          <KnowledgeScopePicker
             v-else
             v-model="selectedScopeId"
-            :items="scopeOptions"
-            item-title="display"
-            item-value="id"
             label="Select knowledge scope"
-            variant="outlined"
-            clearable
             placeholder="No scope (document only)"
-            no-data-text="No knowledge scopes yet — create one in Knowledge Scopes"
+            :items="scopeOptions"
+            @created="fetchScopes"
           />
         </v-card-text>
         <v-card-actions>
@@ -1248,16 +1237,12 @@ async function submitGutenbergImport() {
             class="mb-4"
             @keyup.enter="renameFolder"
           />
-          <v-autocomplete
+          <KnowledgeScopePicker
             v-model="renameFolderScopeId"
-            :items="scopeOptions"
-            item-title="display"
-            item-value="id"
             label="Knowledge scope affinity (optional)"
-            variant="outlined"
-            clearable
             placeholder="None"
-            no-data-text="No knowledge scopes yet — create one in Knowledge Scopes"
+            :items="scopeOptions"
+            @created="fetchScopes"
           />
           <p class="text-caption text-medium-emphasis">
             Documents added to this folder without a scope of their own inherit this scope (nearest
