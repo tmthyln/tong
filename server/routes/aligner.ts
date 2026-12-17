@@ -1,9 +1,9 @@
 import { Hono } from 'hono'
 import { getUserId, userType } from '../lib/auth'
 import { classifyRow, followUpIssues, parseClassification, sha256Hex, type AlignmentRow } from '../lib/alignment-store'
-import { estimateUsd, JUDGE_CAP_USD, judgeTargets } from '../lib/alignment-judge'
+import { estimateUsd, JUDGE_CAP_USD, judgeFor, judgeTargets } from '../lib/alignment-judge'
 import { startEnrichmentRun } from '../lib/enrichment-run'
-import { CLEF_MODEL } from '../../shared/alignment/clef'
+import { JUDGES, type JudgeName } from '../../shared/alignment/clef'
 
 /**
  * Word-aligner assets for the in-browser runtime (`src/aligner/`): the ONNX model bundle and onnxruntime-web's WASM
@@ -144,14 +144,14 @@ alignerRoutes.put('/chunk/:chunkId', async (c) => {
   return c.json({ ok: true, classification })
 })
 
-/** Groups the clef judge would still judge in a document's stored alignments, and the estimated cost. */
-async function judgeEstimate(db: D1Database, documentId: number) {
+/** Groups the judge would still judge in a document's stored alignments, and the estimated cost. */
+async function judgeEstimate(db: D1Database, documentId: number, judge: JudgeName) {
   const { results } = await db.prepare(
     `SELECT a.classification FROM chunk_alignment a JOIN text_chunk t ON t.id = a.text_chunk_id
      WHERE t.source_document_id = ? AND a.classification IS NOT NULL AND a.source_text IS NOT NULL`,
   ).bind(documentId).all<{ classification: string }>()
   const groups = results.reduce((n, r) => n + judgeTargets(parseClassification(r.classification)!).length, 0)
-  return { chunks: results.length, groups, usd: Math.round(estimateUsd(groups) * 1e4) / 1e4 }
+  return { chunks: results.length, groups, usd: Math.round(estimateUsd(groups, judge) * 1e4) / 1e4 }
 }
 
 interface JudgeRunRow {
@@ -167,15 +167,17 @@ async function latestJudgeRun(db: D1Database, documentId: number) {
     summary: r.result_summary_json ? (JSON.parse(r.result_summary_json) as Record<string, unknown>) : null }
 }
 
-// GET /api/aligner/document/:id/judge — what a clef judgement of the document would cost now, and the latest run.
+// GET /api/aligner/document/:id/judge — which judge runs, what judging the document would cost now, and the latest run.
 alignerRoutes.get('/document/:id/judge', async (c) => {
   const id = parseInt(c.req.param('id'), 10)
   if (isNaN(id)) return c.json({ error: 'Invalid document ID' }, 400)
-  const [estimate, run] = await Promise.all([judgeEstimate(c.env.DB, id), latestJudgeRun(c.env.DB, id)])
-  return c.json({ estimate, capUsd: JUDGE_CAP_USD, run })
+  const judge = judgeFor(c.env)
+  const [estimate, run] = await Promise.all([judgeEstimate(c.env.DB, id, judge), latestJudgeRun(c.env.DB, id)])
+  return c.json({ judge: { name: judge, label: JUDGES[judge].label }, estimate, capUsd: JUDGE_CAP_USD, run })
 })
 
-// POST /api/aligner/document/:id/judge — judge the document's stored alignments with clef (JudgeAlignmentWorkflow),
+// POST /api/aligner/document/:id/judge — judge the document's stored alignments (JudgeAlignmentWorkflow; GLiDE when
+// FASTINO_API_KEY is set, else clef),
 // capped at JUDGE_CAP_USD per run. Only chunks aligned in the browser (and stored) are judged.
 alignerRoutes.post('/document/:id/judge', async (c) => {
   const userId = getUserId(c)
@@ -186,13 +188,14 @@ alignerRoutes.post('/document/:id/judge', async (c) => {
   if (run?.status === 'in_progress' && Date.now() - Date.parse(run.startedAt) < 60 * 60 * 1000) {
     return c.json({ error: 'A judgement of this document is already running', run }, 409)
   }
-  const estimate = await judgeEstimate(c.env.DB, id)
+  const judge = judgeFor(c.env)
+  const estimate = await judgeEstimate(c.env.DB, id, judge)
   if (!estimate.groups) return c.json({ error: 'Nothing to judge: align the document first (or it is already judged)', estimate }, 400)
   const runId = await startEnrichmentRun(c.env.DB, {
-    documentId: id, kind: 'alignment_judgement', model: CLEF_MODEL,
+    documentId: id, kind: 'alignment_judgement', model: JUDGES[judge].model,
     params: { capUsd: JUDGE_CAP_USD, estimate, userId }, ontology: [],
   })
-  await c.env.JUDGE_ALIGNMENT_WORKFLOW.create({ params: { documentId: id, userId, runId, capUsd: JUDGE_CAP_USD } })
+  await c.env.JUDGE_ALIGNMENT_WORKFLOW.create({ params: { documentId: id, userId, runId, capUsd: JUDGE_CAP_USD, judge } })
   return c.json({ runId, estimate, capUsd: JUDGE_CAP_USD }, 202)
 })
 

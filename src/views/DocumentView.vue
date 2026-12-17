@@ -528,7 +528,7 @@ onUnmounted(() => {
             <v-card max-width="380" class="pa-3 judge-card">
               <div class="text-subtitle-2 mb-1">Check meaning</div>
               <div class="text-body-2 mb-2">
-                A decision model (clef) judges every aligned word group of this document for mistranslations; flagged ones go
+                A decision model ({{ judgeInfo?.judge?.label ?? 'GLiDE 27B' }}) judges every aligned word group of this document for mistranslations; flagged ones go
                 to the translation agent. Chunks not yet aligned are aligned first.
               </div>
               <v-alert v-if="!judgeSignedIn" type="info" variant="tonal" density="compact" class="text-body-2 mb-2">

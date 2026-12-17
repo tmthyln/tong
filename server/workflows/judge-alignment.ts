@@ -1,13 +1,14 @@
 /**
- * Judge a whole document's stored alignments with clef (on demand: POST /api/aligner/document/:id/judge).
+ * Judge a whole document's stored alignments with the mistranslation judge (on demand: POST /api/aligner/document/:id/judge;
+ * GLiDE over Fastino's API when FASTINO_API_KEY is set, else clef on Workers AI: the route picks it and passes it here).
  *
  * One step per chunk: judge its not-yet-judged aligned content groups (concurrency 8), merge the verdicts into the
- * stored classification, and hand new mistranslations to the user's translation agent. Spend is metered from clef's
+ * stored classification, and hand new mistranslations to the user's translation agent. Spend is metered from the judge's
  * reported input tokens and capped per run (JUDGE_CAP_USD); once the cap is near, the remaining groups are left
  * unjudged and the run is marked truncated. Recorded as a `alignment_judgement` enrichment run.
  */
 import { WorkflowEntrypoint, WorkflowStep, WorkflowEvent } from 'cloudflare:workers'
-import { CLEF_MODEL, CLEF_PRICE_PER_M, CLEF_TOKENS_PER_GROUP } from '../../shared/alignment/clef'
+import { JUDGES, type JudgeName } from '../../shared/alignment/clef'
 import { applyVerdicts, judgeGroup, judgeTargets, mapLimitUntil, type Verdict } from '../lib/alignment-judge'
 export { JUDGE_CAP_USD } from '../lib/alignment-judge'
 import { followUpIssues, parseClassification, type AlignmentRow } from '../lib/alignment-store'
@@ -21,6 +22,8 @@ export interface JudgeAlignmentParams {
   userId: string
   runId: number
   capUsd: number
+  /** Absent in runs started before GLiDE: those were clef. */
+  judge?: JudgeName
 }
 
 interface ChunkResult {
@@ -34,6 +37,7 @@ interface ChunkResult {
 export class JudgeAlignmentWorkflow extends WorkflowEntrypoint<Env, JudgeAlignmentParams> {
   async run(event: WorkflowEvent<JudgeAlignmentParams>, step: WorkflowStep) {
     const { documentId, userId, runId, capUsd } = event.payload
+    const judge = event.payload.judge ?? 'clef'
     try {
       const chunks = await step.do('list-chunks', async () => {
         const { results } = await this.env.DB.prepare(
@@ -49,7 +53,7 @@ export class JudgeAlignmentWorkflow extends WorkflowEntrypoint<Env, JudgeAlignme
       for (const ch of chunks) {
         const remaining = capUsd - spent
         const r = await step.do(`judge-chunk-${ch.id}`, { retries: { limit: 2, delay: '5 seconds', backoff: 'exponential' } },
-          () => this.judgeChunk(ch.id, ch.model, userId, remaining))
+          () => this.judgeChunk(ch.id, ch.model, userId, remaining, judge))
         results.push(r)
         spent += r.usd
         if (r.truncated) break
@@ -68,7 +72,7 @@ export class JudgeAlignmentWorkflow extends WorkflowEntrypoint<Env, JudgeAlignme
     }
   }
 
-  private async judgeChunk(chunkId: number, model: string, userId: string, budgetUsd: number): Promise<ChunkResult> {
+  private async judgeChunk(chunkId: number, model: string, userId: string, budgetUsd: number, judge: JudgeName): Promise<ChunkResult> {
     const row = await this.env.DB.prepare('SELECT * FROM chunk_alignment WHERE text_chunk_id = ? AND model = ?')
       .bind(chunkId, model).first<AlignmentRow>()
     const c = parseClassification(row?.classification ?? null)
@@ -76,18 +80,19 @@ export class JudgeAlignmentWorkflow extends WorkflowEntrypoint<Env, JudgeAlignme
     const a = JSON.parse(row.alignment) as { srcWords: Span[]; tgtWords: Span[]; links: Link[] }
     const targets = judgeTargets(c)
     let tokens = 0
-    const usd = () => (tokens * CLEF_PRICE_PER_M) / 1e6
-    // stop before a request could take the run over the cap (each group ~CLEF_TOKENS_PER_GROUP tokens, CONCURRENCY in flight)
-    const margin = (CONCURRENCY * CLEF_TOKENS_PER_GROUP * CLEF_PRICE_PER_M) / 1e6
+    const { pricePerM, tokensPerGroup } = JUDGES[judge]
+    const usd = () => (tokens * pricePerM) / 1e6
+    // stop before a request could take the run over the cap (each group ~tokensPerGroup tokens, CONCURRENCY in flight)
+    const margin = (CONCURRENCY * tokensPerGroup * pricePerM) / 1e6
     const overBudget = () => usd() + margin > budgetUsd
     const verdicts = await mapLimitUntil(targets, CONCURRENCY, overBudget, async (k): Promise<Verdict> => {
-      const v = await judgeGroup(this.env.AI, row.source_text!, row.target_text!, a.srcWords, a.tgtWords, c.groups[k]!)
+      const v = await judgeGroup(this.env, judge, row.source_text!, row.target_text!, a.srcWords, a.tgtWords, c.groups[k]!)
       tokens += v.tokens
       return { k, type: v.type, p: v.p, pShift: v.pShift }
     })
     const truncated = verdicts.length < targets.length
     if (verdicts.length) {
-      const next = applyVerdicts(c, verdicts, row.source_text, row.target_text, a.srcWords, a.tgtWords, new Date().toISOString())
+      const next = applyVerdicts(c, verdicts, row.source_text, row.target_text, a.srcWords, a.tgtWords, new Date().toISOString(), judge)
       await this.env.DB.prepare('UPDATE chunk_alignment SET classification = ? WHERE text_chunk_id = ? AND model = ?')
         .bind(JSON.stringify(next), chunkId, model).run()
       try {
@@ -104,4 +109,3 @@ export class JudgeAlignmentWorkflow extends WorkflowEntrypoint<Env, JudgeAlignme
   }
 }
 
-export { CLEF_MODEL as JUDGE_MODEL }

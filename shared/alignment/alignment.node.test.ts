@@ -1,6 +1,7 @@
 /**
  * Alignment classification vs the research repo's LLM benchmark (100 zh-en pairs with gold group types;
- * fixtures/classify-bench.json from ../cross-lingual-alignment scripts/web/export_tong_classify.py).
+ * fixtures/classify-bench.json from ../cross-lingual-alignment scripts/web/export_tong_classify.py; its glide_samples
+ * from scripts/web/export_tong_judge.py).
  */
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
@@ -21,7 +22,11 @@ interface Sample {
   id: string; group: number; type: string; state: string; questions: Record<string, unknown>
   answers: Record<string, Record<string, number> | number>; cal: { type: string; p_shifted: number }
 }
-const fx = JSON.parse(readFileSync(new URL('./fixtures/classify-bench.json', import.meta.url), 'utf8')) as { records: Rec[]; clef_samples: Sample[] }
+/** The same groups as clef_samples (same prompt), with GLiDE's answers (scripts/web/export_tong_judge.py). */
+type JudgeSample = Omit<Sample, 'state' | 'questions'>
+const fx = JSON.parse(readFileSync(new URL('./fixtures/classify-bench.json', import.meta.url), 'utf8')) as {
+  records: Rec[]; clef_samples: Sample[]; glide_samples: JudgeSample[]
+}
 
 /** Tokens -> text + spans, joined as the research repo's `join_text` (zh without spaces, en with). */
 function joined(toks: string[], lang: string): { text: string; spans: Span[] } {
@@ -148,7 +153,7 @@ describe('entity and untranslated checks', () => {
   })
 })
 
-describe('clef judge prompt + calibrated readout (parity with the research repo)', () => {
+describe('judge prompt + calibrated readouts (parity with the research repo)', () => {
   it('builds the exact single_gloss_back state and questions', () => {
     for (const s of fx.clef_samples) {
       const r = fx.records.find((x) => x.id === s.id)!
@@ -159,14 +164,18 @@ describe('clef judge prompt + calibrated readout (parity with the research repo)
     }
   })
 
-  it('reproduces the calibrated readout', () => {
+  it.each([
+    ['clef', fx.clef_samples],
+    ['glide', fx.glide_samples],
+  ] as const)('reproduces the %s calibrated readout', (judge, samples: readonly JudgeSample[]) => {
+    expect(samples.map((s) => `${s.id}:${s.group}`)).toEqual(fx.clef_samples.map((s) => `${s.id}:${s.group}`))
     let agree = 0
-    for (const s of fx.clef_samples) {
-      const out = readout(simplifyAnswers(s.answers))
-      expect(out.type).toBe(s.cal.type === 'shifted' ? 'shifted' : s.cal.type)
+    for (const s of samples) {
+      const out = readout(simplifyAnswers(s.answers), judge)
+      expect(out.type).toBe(s.cal.type)
       expect(out.pShift).toBeCloseTo(s.cal.p_shifted, 6)
       if (out.type === s.type) agree++
     }
-    expect(agree).toBeGreaterThan(fx.clef_samples.length / 2)
+    expect(agree).toBeGreaterThan(samples.length / 2)
   })
 })

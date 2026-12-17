@@ -1,7 +1,7 @@
 /** Deterministic classification of one alignment: groups + structural types + checks. Runs in the browser and the Worker. */
 import { entityIssues, numberIssues, untranslatedIssues } from './checks'
 import { buildGroups } from './groups'
-import { structuralType } from './structural'
+import { isJudged, structuralType } from './structural'
 import { MISTRANSLATION_MIN_P } from './clef'
 import type { AlignmentClassification, AlignmentGroup, AlignmentIssue, ClassifyInput } from './types'
 
@@ -29,13 +29,13 @@ function confident(c: AlignmentClassification, i: AlignmentIssue): boolean {
 }
 
 /**
- * Re-run the deterministic part on top of an earlier classification of the same alignment, keeping the clef judge's
+ * Re-run the deterministic part on top of an earlier classification of the same alignment, keeping the judge's
  * types and mistranslation issues (they only change when the judge runs again).
  */
 export function reclassify(inp: ClassifyInput, prev: AlignmentClassification | null): AlignmentClassification {
   const next = classifyAlignment(inp)
   if (!prev?.judged) return next
-  const judged = new Map(prev.groups.filter((g) => g.by === 'clef').map((g) => [`${g.src.join(',')}>${g.tgt.join(',')}`, g]))
+  const judged = new Map(prev.groups.filter(isJudged).map((g) => [`${g.src.join(',')}>${g.tgt.join(',')}`, g]))
   return {
     ...next,
     groups: next.groups.map((g) => judged.get(`${g.src.join(',')}>${g.tgt.join(',')}`) ?? g),

@@ -9,7 +9,7 @@
  */
 import { isStop } from './lexicon'
 import type { RawGroup } from './groups'
-import type { GroupType } from './types'
+import type { AlignmentGroup, GroupType } from './types'
 
 export function structuralType(g: RawGroup, src: readonly string[], tgt: readonly string[], srcLang: string, tgtLang: string): GroupType {
   const sAll = g.src.length > 0 && g.src.every((i) => isStop(src[i]!, srcLang))
@@ -20,7 +20,12 @@ export function structuralType(g: RawGroup, src: readonly string[], tgt: readonl
   return 'equivalent'
 }
 
-/** Aligned groups worth a semantic judgement (clef): both sides present and not grammar-only. */
+/** Aligned groups worth a semantic judgement (the mistranslation judge): both sides present and not grammar-only. */
 export function isContentGroup(g: RawGroup, type: GroupType): boolean {
   return g.src.length > 0 && g.tgt.length > 0 && type !== 'function'
+}
+
+/** Typed by a mistranslation judge (any of them) rather than the structural rules. */
+export function isJudged(g: { by: AlignmentGroup['by'] }): boolean {
+  return g.by !== 'rule'
 }

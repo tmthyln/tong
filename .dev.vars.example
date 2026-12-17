@@ -1,0 +1,4 @@
+# Copy to .dev.vars (gitignored) for local secrets; deployed Workers use `npx wrangler secret put <NAME>`.
+
+# Check meaning judge: GLiDE 27B over Fastino's API (https://fastino.ai). Without it the judge falls back to clef on Workers AI.
+FASTINO_API_KEY=

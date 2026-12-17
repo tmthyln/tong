@@ -15,9 +15,10 @@ export interface AlignmentGroup {
   src: number[] // word indices, ascending
   tgt: number[]
   type: GroupType
-  /** Who decided the type: the structural rules, or the clef judge (which overrides rules on aligned content groups). */
-  by: 'rule' | 'clef'
-  /** clef only: calibrated probability of the chosen type, and of `shifted` (mistranslation). */
+  /** Who decided the type: the structural rules, or a mistranslation judge (`JudgeName` in clef.ts; it overrides rules
+   * on aligned content groups). */
+  by: 'rule' | 'clef' | 'glide'
+  /** Judged only: calibrated probability of the chosen type, and of `shifted` (mistranslation). */
   p?: number
   pShift?: number
 }
@@ -36,7 +37,7 @@ export interface AlignmentClassification {
   version: 1
   groups: AlignmentGroup[]
   issues: AlignmentIssue[]
-  /** Set once the clef judge has run on this alignment. */
+  /** Set once a judge has run on this alignment (`model` = the latest run's). */
   judged?: { model: string; at: string; groups: number }
 }
 

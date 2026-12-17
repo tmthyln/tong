@@ -13,8 +13,8 @@ import { wordAtOffset } from '../aligner/words'
 import { useAligner } from './useAligner'
 import { MODEL_ID } from '../aligner/config'
 import { classifyAlignment, confidentIssues, reclassify } from '../../shared/alignment/classify'
-import { isContentGroup } from '../../shared/alignment/structural'
-import { CLEF_PRICE_PER_M, CLEF_TOKENS_PER_GROUP, MISTRANSLATION_MIN_P } from '../../shared/alignment/clef'
+import { isContentGroup, isJudged } from '../../shared/alignment/structural'
+import { DEFAULT_JUDGE, JUDGES, MISTRANSLATION_MIN_P, type JudgeName } from '../../shared/alignment/clef'
 import { useUser } from './useUser'
 import type { AlignmentClassification, AlignmentIssue, GroupType } from '../../shared/alignment/types'
 
@@ -36,6 +36,8 @@ const TYPE_NOTE: Partial<Record<GroupType, string>> = {
 }
 
 export interface JudgeInfo {
+  /** The judge the server will run (absent from older servers: clef). */
+  judge?: { name: JudgeName; label: string }
   estimate: { chunks: number; groups: number; usd: number }
   capUsd: number
   run: {
@@ -68,7 +70,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   const visible = new Set<number>()
   /** Pending PUTs of freshly computed alignments (the judge must wait for them to be stored). */
   const pendingPuts = new Set<Promise<unknown>>()
-  /** Latest clef-judge estimate / run for the document, and the in-browser part of starting one. */
+  /** Latest judge estimate / run for the document, and the in-browser part of starting one. */
   const judge = ref<JudgeInfo | null>(null)
   const judgeBusy = ref<'aligning' | 'judging' | null>(null)
   const alignAllProgress = ref<{ done: number; total: number } | null>(null)
@@ -145,7 +147,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     paintSelection()
   }
 
-  /** Re-read stored alignments (after the clef judge ran) and apply their classifications to the chunks shown. */
+  /** Re-read stored alignments (after the judge ran) and apply their classifications to the chunks shown. */
   async function refreshStored() {
     const doc = document.value
     if (!doc) return
@@ -178,7 +180,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       if (row && row.model === MODEL_ID && row.sourceHash === sh && row.targetHash === th) {
         const alignment: TextAlignment = { model: row.model, ...row.alignment }
         aligner.prime(src, tgt, alignment)
-        // Re-run the deterministic rules (they may have improved since this was stored), keeping the stored clef verdicts.
+        // Re-run the deterministic rules (they may have improved since this was stored), keeping the stored judge verdicts.
         const fresh = reclassify(classifyInput(id, src, tgt, alignment), row.classification ?? null)
         await setEntry(id, { src, tgt, alignment, classification: fresh })
         // Re-send when the stored copy is missing (stored before migration 0023 added texts) or out of date, so the
@@ -222,7 +224,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
 
   /**
    * Typed highlights from each shown chunk's classification: omissions (source) and additions (translation) underlined,
-   * issues and judged mistranslations marked on both sides, partial / paraphrase (clef) marked lightly.
+   * issues and judged mistranslations marked on both sides, partial / paraphrase (judge) marked lightly.
    */
   function paintClassification() {
     const sets: Record<string, Range[]> = { 'align-omission': [], 'align-addition': [], 'align-issue': [], 'align-partial': [] }
@@ -269,7 +271,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     if (!g || !base) return null
     const confident = g.type !== 'shifted' || (g.pShift ?? 1) >= MISTRANSLATION_MIN_P
     const label = confident ? base : 'Possibly mistranslated (low confidence)'
-    return { text: g.by === 'clef' && g.p != null ? `${label} (${Math.round((g.type === 'shifted' ? g.pShift ?? g.p : g.p) * 100)}%)` : label, issue: g.type === 'shifted' && confident }
+    return { text: isJudged(g) && g.p != null ? `${label} (${Math.round((g.type === 'shifted' ? g.pShift ?? g.p : g.p) * 100)}%)` : label, issue: g.type === 'shifted' && confident }
   }
 
   /** Pointer over a source chunk or an aligned draft: highlight the word under it and its counterparts. */
@@ -444,10 +446,11 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       aligned++
       groups += e.classification.groups.filter((g) => g.by === 'rule' && isContentGroup(g, g.type)).length
     }
-    return { groups, chunks: aligned, pendingChunks: pending, usd: (groups * CLEF_TOKENS_PER_GROUP * CLEF_PRICE_PER_M) / 1e6 }
+    const spec = JUDGES[judge.value?.judge?.name ?? DEFAULT_JUDGE]
+    return { groups, chunks: aligned, pendingChunks: pending, usd: (groups * spec.tokensPerGroup * spec.pricePerM) / 1e6 }
   })
 
-  /** Clef judgement of the whole document: align what is missing, start the run, wait for it, show the verdicts. */
+  /** Judgement of the whole document: align what is missing, start the run, wait for it, show the verdicts. */
   async function startJudge() {
     const doc = document.value
     if (!doc || judgeBusy.value) return

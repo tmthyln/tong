@@ -1,23 +1,65 @@
 /**
- * The clef mistranslation judge's prompt and readout (pure; the Worker makes the Workers AI call).
+ * The mistranslation judge's prompt and readout (pure; the Worker makes the call, server/lib/alignment-judge.ts).
  *
- * Prompt = the research repo's `single_gloss_back` variant (xla.clef_prompts, selected in
+ * Prompt = the research repo's `single_gloss_back` variant (xla.clef_prompts, selected for clef in
  * docs/clef_refinement_distillation.md): the sentence pair with the group's words in [[ ]], the marked words repeated on
  * their own lines (the main gain: the judge answers for the span, not the sentence), one 5-way question and a literal
- * back-translation yes/no. Readout = `cal-transfer`: logistic regression on the answer logits, fitted on the benchmark's
- * tuning half (clef-calibrator.json, written by scripts/web/export_tong_classify.py). Held-out half: macro-F1 0.732,
- * mistranslation P .72 / R .78 (raw argmax: .59 / .70). ~540 input tokens per group, $0.24 / M tokens on full clef.
+ * back-translation yes/no. Both judges below are SystemOne decision models and take this exact request. Readout =
+ * `cal-transfer`: logistic regression on the answer logits, fitted per judge on the benchmark's tuning half.
+ *
+ * Judges, on the benchmark's aligned content groups (what Tong judges; 2026-12-17, cross-lingual-alignment caches):
+ * - `glide` (default): Fastino GLiDE 27B over Fastino's API, $0.04 / M input tokens. Mistranslation issues (type shifted,
+ *   p >= 0.6) grouped 5-fold CV P .97 / R .82, held-out half P 1.00 / R .71; content-type macro-F1 0.73.
+ *   glide-calibrator.json from scripts/web/export_tong_judge.py.
+ * - `clef`: @cf/cloudflare/clef 27B on Workers AI, $0.24 / M. Same issue rule: CV P .97 / R .74, held-out .85 / .81;
+ *   macro-F1 0.64. clef-calibrator.json from scripts/web/export_tong_classify.py. Used when FASTINO_API_KEY is not set.
+ * The issue-recall difference is within noise (39 benchmark mistranslations); GLiDE is ~6x cheaper and better on the
+ * partial / paraphrase marks.
  */
-import calibrator from './clef-calibrator.json'
+import clefCalibrator from './clef-calibrator.json'
+import glideCalibrator from './glide-calibrator.json'
 import type { GroupType, Span } from './types'
 
-export const CLEF_MODEL = '@cf/cloudflare/clef'
-export const CLEF_PRICE_PER_M = 0.24 // USD per 1M input tokens (output is free)
-export const CLEF_TOKENS_PER_GROUP = 620 // research mean 543 on the benchmark; ~625 on Tong's fiction (production, 2026-12-03)
+export interface Calibrator {
+  features: string[]
+  logit_eps: number
+  mean: number[]
+  scale: number[]
+  classes: string[]
+  coef: number[][]
+  intercept: number[]
+}
+
+export type JudgeName = 'glide' | 'clef'
+
+export interface JudgeSpec {
+  name: JudgeName
+  /** Model id as the provider names it (stored as the run's / classification's model). */
+  model: string
+  label: string
+  pricePerM: number // USD per 1M input tokens (output is free for both)
+  tokensPerGroup: number // for estimates and the spend margin; actual spend is metered from reported usage
+  calibrator: Calibrator
+}
+
+export const JUDGES: Record<JudgeName, JudgeSpec> = {
+  // benchmark mean 550 tokens per content group (clef 608); scaled like clef's benchmark -> Tong fiction ratio
+  glide: { name: 'glide', model: 'fastino/GLiDE', label: 'GLiDE 27B (Fastino)', pricePerM: 0.04, tokensPerGroup: 580, calibrator: glideCalibrator },
+  // research mean 543 on the benchmark; ~625 on Tong's fiction (production, 2026-12-03)
+  clef: { name: 'clef', model: '@cf/cloudflare/clef', label: 'Clef 27B (Workers AI)', pricePerM: 0.24, tokensPerGroup: 620, calibrator: clefCalibrator },
+}
+
+/** The judge a run uses when its provider key is configured (the server falls back to clef without FASTINO_API_KEY). */
+export const DEFAULT_JUDGE: JudgeName = 'glide'
+
+
+export const CLEF_MODEL = JUDGES.clef.model
+
 /**
  * A judged `shifted` group becomes an issue (shown as one, followed up by the agent) only at this calibrated
- * p(mistranslation). Benchmark held-out half: argmax alone P .72 / R .78; p >= 0.6 P .95 / R .78 (true positives all
- * >= 0.68, false positives mostly 0.38-0.56). Below it the group is shown as a low-confidence "possible" mark.
+ * p(mistranslation). Clef, benchmark held-out half: argmax alone P .72 / R .78; p >= 0.6 P .95 / R .78 (true positives
+ * all >= 0.68, false positives mostly 0.38-0.56). Grouped CV over all pairs: 0.6 is on the plateau for both judges
+ * (0.5-0.6 give the same flags; 0.7+ loses recall). Below it the group is shown as a low-confidence "possible" mark.
  */
 export const MISTRANSLATION_MIN_P = 0.6
 
@@ -122,8 +164,9 @@ const logit = (p: number, eps: number) => {
   return Math.log(q / (1 - q))
 }
 
-/** Calibrated type probabilities for an aligned group from clef's answers. */
-export function readout(ans: ClefAnswers, hasSrc = true, hasTgt = true): { type: GroupType; p: number; pShift: number; probs: Record<string, number> } {
+/** Calibrated type probabilities for an aligned group from a judge's answers, through that judge's calibrator. */
+export function readout(ans: ClefAnswers, judge: JudgeName, hasSrc = true, hasTgt = true): { type: GroupType; p: number; pShift: number; probs: Record<string, number> } {
+  const calibrator = JUDGES[judge].calibrator
   const flat: Record<string, number> = {}
   for (const [q, a] of Object.entries(ans)) {
     if (typeof a === 'number') flat[q] = a
