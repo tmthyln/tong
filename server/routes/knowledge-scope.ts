@@ -132,7 +132,11 @@ knowledgeScopeRoutes.patch('/:id', async (c) => {
 })
 
 // DELETE /api/knowledge-scope/:id
-// Cascades child scopes + scope-level entities/relationships; detaches documents.
+// Deletes the scope and its child scopes with their scope-level entities and
+// relationships, and detaches their documents; documents keep their own
+// extraction. Document entities are detached from the scope entities first:
+// parent_id cascades, so deleting a scope entity would otherwise delete every
+// document entity under it and every chunk mention under those.
 knowledgeScopeRoutes.delete('/:id', async (c) => {
   if (userType(getUserId(c)) === 'public') {
     return c.json({ error: 'Unauthorized' }, 401)
@@ -146,7 +150,16 @@ knowledgeScopeRoutes.delete('/:id', async (c) => {
     .first()
   if (!scope) return c.json({ error: 'Scope not found' }, 404)
 
-  await c.env.DB.prepare('DELETE FROM knowledge_scope WHERE id = ?').bind(id).run()
+  const subtree = `WITH RECURSIVE sub(id) AS (
+      SELECT ? UNION SELECT k.id FROM knowledge_scope k JOIN sub ON k.parent_id = sub.id
+    ) SELECT id FROM sub`
+  const scopeEntities = `SELECT id FROM extracted_entity WHERE scope = 'scope' AND knowledge_scope_id IN (${subtree})`
+  await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE extracted_entity SET parent_id = NULL WHERE parent_id IN (${scopeEntities})`).bind(id),
+    c.env.DB.prepare(`DELETE FROM extracted_relationship WHERE knowledge_scope_id IN (${subtree})`).bind(id),
+    c.env.DB.prepare(`DELETE FROM extracted_entity WHERE scope = 'scope' AND knowledge_scope_id IN (${subtree})`).bind(id),
+    c.env.DB.prepare('DELETE FROM knowledge_scope WHERE id = ?').bind(id),
+  ])
 
   return new Response(null, { status: 204 })
 })

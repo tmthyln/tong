@@ -22,7 +22,7 @@ export type CreateEntityResult =
   | { ok: true; ids: number[] }
   | { ok: false; status: 400 | 404 | 422; error: string }
 
-export type DeleteEntityResult = { ok: true } | { ok: false; status: 404; error: string }
+export type DeleteEntityResult = { ok: true } | { ok: false; status: 400 | 404; error: string }
 
 export interface EntitySearchHit {
   id: number
@@ -78,16 +78,23 @@ export async function createEntityFromText(
   return { ok: true, ids: insertedIds }
 }
 
-/** Delete an entity, its document-scoped parent (if any), children, and relationships. */
+/**
+ * Delete a document's entity: a chunk mention takes its document entity (if
+ * any) with it, plus that entity's other mentions and their relationships. The
+ * root is never a scope entity — a document entity's parent is one, and
+ * deleting it would reach every document of the scope — so scope entities are
+ * refused; the orphan trigger drops one when its last member goes.
+ */
 export async function deleteEntityCascade(env: Env, entityId: number): Promise<DeleteEntityResult> {
   const entity = await env.DB
-    .prepare('SELECT id, parent_id FROM extracted_entity WHERE id = ?')
+    .prepare('SELECT id, parent_id, scope FROM extracted_entity WHERE id = ?')
     .bind(entityId)
-    .first<{ id: number; parent_id: number | null }>()
+    .first<{ id: number; parent_id: number | null; scope: string }>()
 
   if (!entity) return { ok: false, status: 404, error: 'Entity not found' }
+  if (entity.scope === 'scope') return { ok: false, status: 400, error: 'Scope entities cannot be deleted here' }
 
-  const rootId = entity.parent_id ?? entity.id
+  const rootId = entity.scope === 'chunk' ? (entity.parent_id ?? entity.id) : entity.id
 
   await env.DB.batch([
     env.DB

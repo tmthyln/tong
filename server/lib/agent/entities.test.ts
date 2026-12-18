@@ -70,13 +70,13 @@ describe('createEntityFromText', () => {
 
 describe('deleteEntityCascade', () => {
   it('returns 404 when the entity does not exist', async () => {
-    const env = dbFromRoutes([{ match: 'SELECT id, parent_id FROM extracted_entity', first: null }])
+    const env = dbFromRoutes([{ match: 'SELECT id, parent_id, scope FROM extracted_entity', first: null }])
     expect(await deleteEntityCascade(env, 5)).toEqual({ ok: false, status: 404, error: 'Entity not found' })
   })
 
   it('cascades the delete and returns ok', async () => {
     const batch = vi.fn().mockResolvedValue([])
-    const env = dbFromRoutes([{ match: 'SELECT id, parent_id FROM extracted_entity', first: { id: 5, parent_id: null } }], batch)
+    const env = dbFromRoutes([{ match: 'SELECT id, parent_id, scope FROM extracted_entity', first: { id: 5, parent_id: null, scope: 'chunk' } }], batch)
     expect(await deleteEntityCascade(env, 5)).toEqual({ ok: true })
     expect(batch).toHaveBeenCalledTimes(1)
   })

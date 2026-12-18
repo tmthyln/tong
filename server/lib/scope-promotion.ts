@@ -326,6 +326,9 @@ export async function promoteDocumentToScope(
     }
     if (g.members.length === 0) continue
     // Mint a scope entity; label by the most frequent label among members (first seen on ties).
+    // It belongs to no document (source_document_id NULL): that FK cascades, and
+    // deleting the trigger document would take the scope entity and, through
+    // parent_id, every other document's members and mentions with it.
     const labels = [...g.members.map((m) => m.label), ...ids.map((id) => triggerById.get(id)!.label)]
     const counts = new Map<string, number>()
     for (const l of labels) counts.set(l, (counts.get(l) ?? 0) + 1)
@@ -333,10 +336,10 @@ export async function promoteDocumentToScope(
     const inserted = await env.DB.prepare(
       `INSERT INTO extracted_entity
          (source_document_id, source_chunk_id, entity_type, extracted_text, label, scope, knowledge_scope_id)
-       VALUES (?, NULL, ?, NULL, ?, 'scope', ?)
+       VALUES (NULL, NULL, ?, NULL, ?, 'scope', ?)
        RETURNING id`,
     )
-      .bind(triggerDocumentId, g.members[0].entity_type, label, knowledgeScopeId)
+      .bind(g.members[0].entity_type, label, knowledgeScopeId)
       .first<{ id: number }>()
     if (!inserted) continue
     await setParent(env, inserted.id, [...memberIds, ...ids])
