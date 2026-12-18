@@ -26,7 +26,13 @@ export function useTranslation(
   const draftMenuOpen = ref<Record<number, boolean>>({})
   const diffEditorRefs: Record<number, HTMLElement | null> = {}
 
-  const { recordAction } = useTranslationAgent()
+  const { recordAction, onDraftApplied } = useTranslationAgent()
+
+  /** Listeners for a chunk's draft changed by the user (saved) or the agent (suggestion accepted): not MT drafts. */
+  const draftChangeListeners = new Set<(chunkId: number, content: string) => void>()
+  function onDraftChanged(fn: (chunkId: number, content: string) => void) {
+    draftChangeListeners.add(fn)
+  }
 
   function initTranslations() {
     if (!document.value) return
@@ -40,11 +46,12 @@ export function useTranslation(
 
   async function saveTranslation(chunkId: number) {
     saveStatus.value[chunkId] = 'saving'
+    const content = translations.value[chunkId] ?? ''
     try {
       const res = await fetch(`/api/library/chunk/${chunkId}/translation`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: translations.value[chunkId] }),
+        body: JSON.stringify({ content }),
       })
       if (res.status === 401) {
         delete saveStatus.value[chunkId]
@@ -70,6 +77,7 @@ export function useTranslation(
       }
 
       saveStatus.value[chunkId] = 'saved'
+      for (const fn of draftChangeListeners) fn(chunkId, content)
       setTimeout(() => {
         if (saveStatus.value[chunkId] === 'saved') delete saveStatus.value[chunkId]
       }, 2000)
@@ -164,7 +172,24 @@ export function useTranslation(
     if (doc && translationMode.value) initTranslations()
   })
 
+  // A translation suggestion accepted (agent panel / inline): show the new draft unless the user has unsaved edits there.
+  const offDraftApplied = onDraftApplied((d) => {
+    const chunk = document.value?.id === d.documentId ? document.value.chunks.find(c => c.id === d.chunkId) : undefined
+    if (!chunk) return
+    if (!chunk.availableTranslationDrafts.includes(d.draftNumber)) chunk.availableTranslationDrafts.push(d.draftNumber)
+    chunk.translation = d.content
+    chunk.translationTranslator = d.translator
+    chunk.translationDateLastModified = d.dateLastModified
+    if (d.chunkId in translations.value && !saveTimers.value[d.chunkId] && !compareState.value[d.chunkId]) {
+      translations.value[d.chunkId] = d.content
+      currentDraftIndices.value[d.chunkId] = chunk.availableTranslationDrafts.indexOf(d.draftNumber) + 1
+    }
+    computeOverview()
+    for (const fn of draftChangeListeners) fn(d.chunkId, d.content)
+  })
+
   onUnmounted(() => {
+    offDraftApplied()
     for (const timer of Object.values(saveTimers.value)) clearTimeout(timer)
   })
 
@@ -183,5 +208,6 @@ export function useTranslation(
     startCompare,
     exitCompare,
     onDiffInput,
+    onDraftChanged,
   }
 }

@@ -9,6 +9,7 @@ import type {
   DisambiguateResult,
   ResolveAction,
   ResolveSuggestionResult,
+  AppliedDraft,
   SuggestionPayload,
 } from '@/types/agent'
 
@@ -95,10 +96,20 @@ async function resolveSuggestion(
 ): Promise<ResolveSuggestionResult | null> {
   if (!client) return null
   try {
-    return await client.call<ResolveSuggestionResult>('resolveSuggestion', [id, action, payload])
+    const r = await client.call<ResolveSuggestionResult>('resolveSuggestion', [id, action, payload])
+    if (r.ok && r.draft) for (const fn of draftListeners) fn(r.draft)
+    return r
   } catch {
     return null
   }
+}
+
+const draftListeners = new Set<(d: AppliedDraft) => void>()
+
+/** Call `fn` whenever accepting a suggestion writes a translation draft; returns the unsubscribe function. */
+function onDraftApplied(fn: (d: AppliedDraft) => void): () => void {
+  draftListeners.add(fn)
+  return () => draftListeners.delete(fn)
 }
 
 /** Explain via the agent; returns null on failure so callers can fall back to the route. */
@@ -152,6 +163,7 @@ export function useTranslationAgent() {
     recordAction,
     flushActions,
     resolveSuggestion,
+    onDraftApplied,
     explain,
     disambiguate,
     investigate,

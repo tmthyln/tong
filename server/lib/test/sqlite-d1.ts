@@ -109,3 +109,26 @@ export function insertIds(db: DatabaseSync, chars: Record<string, string | null>
     build(root.get(ch)!, arity[cs[0]!]!)
   }
 }
+
+/** In-memory database with every migration applied, in order. */
+export function migratedDb(): DatabaseSync {
+  const db = new DatabaseSync(':memory:')
+  for (const f of readdirSync(MIGRATIONS).filter((f) => f.endsWith('.sql')).sort()) {
+    db.exec(readFileSync(join(MIGRATIONS, f), 'utf8'))
+  }
+  return db
+}
+
+/** Insert a document with the given chunk texts; returns its id and the chunk ids in order. */
+export function insertDocument(db: DatabaseSync, chunks: string[]): { documentId: number; chunkIds: number[] } {
+  const { id: documentId } = db.prepare(
+    `INSERT INTO document (original_doc_location, original_doc_filename, original_doc_mimetype, original_doc_content_hash, date_uploaded)
+     VALUES ('r2://test', 'test.md', 'text/markdown', 'hash', '2026-01-01') RETURNING id`,
+  ).get() as { id: number }
+  const ins = db.prepare(
+    `INSERT INTO text_chunk (source_document_id, chunk_order, extracted_doc_start_index, extracted_doc_end_index, content, char_count, unique_char_count)
+     VALUES (?, ?, 0, ?, ?, ?, ?) RETURNING id`,
+  )
+  const chunkIds = chunks.map((c, i) => (ins.get(documentId, i, c.length, c, c.length, new Set(c).size) as { id: number }).id)
+  return { documentId, chunkIds }
+}

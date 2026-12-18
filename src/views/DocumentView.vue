@@ -255,6 +255,7 @@ const {
   startCompare,
   exitCompare,
   onDiffInput,
+  onDraftChanged,
 } = useTranslation(document, computeOverview, documentMode)
 
 const {
@@ -304,7 +305,10 @@ const {
   judgeBusy,
   alignAllProgress,
   startJudge,
+  alignInBackground,
 } = useAlignmentView(document, translations, translationMode)
+// Human and agent edits are aligned (and stored) automatically; MT drafts only when shown in the alignment view.
+onDraftChanged((chunkId, content) => void alignInBackground(chunkId, content))
 
 const similarDocs = ref<SimilarDoc[] | null>(null)
 const similarLoading = ref(false)
@@ -528,8 +532,8 @@ onUnmounted(() => {
             <v-card max-width="380" class="pa-3 judge-card">
               <div class="text-subtitle-2 mb-1">Check meaning</div>
               <div class="text-body-2 mb-2">
-                A decision model ({{ judgeInfo?.judge?.label ?? 'GLiDE 27B' }}) judges every aligned word group of this document for mistranslations; flagged ones go
-                to the translation agent. Chunks not yet aligned are aligned first.
+                A decision model ({{ judgeInfo?.judge?.label ?? 'GLiDE 27B' }}) judges every aligned word group of this document for mistranslations; flagged ones,
+                and the alignment checks' issues, go to the translation agent. Chunks not yet aligned are aligned first.
               </div>
               <v-alert v-if="!judgeSignedIn" type="info" variant="tonal" density="compact" class="text-body-2 mb-2">
                 Sign in (account menu, top right) to run the check: it stores its results and spends on your account.

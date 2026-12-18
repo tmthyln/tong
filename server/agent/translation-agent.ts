@@ -235,7 +235,7 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
     const outcome = await this.applySuggestion(suggestion, payload)
     if (!outcome.ok) return { ok: false, error: outcome.error }
     this.markSuggestion(id, 'accepted')
-    return { ok: true, status: 'accepted', outcome: outcome.message }
+    return { ok: true, status: 'accepted', outcome: outcome.message, ...(outcome.draft ? { draft: outcome.draft } : {}) }
   }
 
   private markSuggestion(id: string, status: SuggestionStatus): void {
@@ -246,7 +246,7 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
   private async applySuggestion(
     s: Suggestion,
     payload?: { translation?: string },
-  ): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
+  ): Promise<{ ok: true; message: string; draft?: AppliedDraft } | { ok: false; error: string }> {
     const p = s.payload
     const at = new Date().toISOString()
 
@@ -257,7 +257,10 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
         this.appendActions([
           { type: 'translation_saved', documentId: p.documentId, chunkId: p.chunkId, draftNumber, at },
         ])
-        return { ok: true, message: `Wrote draft ${draftNumber} for chunk ${p.chunkId}.` }
+        return {
+          ok: true, message: `Wrote draft ${draftNumber} for chunk ${p.chunkId}.`,
+          draft: { documentId: p.documentId, chunkId: p.chunkId, draftNumber, content, translator: 'ai:agent', dateLastModified: at },
+        }
       }
       case 'entity-create': {
         const r = await createEntityFromText(this.env, {
@@ -504,6 +507,11 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
   }
 }
 
+/** A translation draft written by accepting a suggestion (so an open document can show and align it). */
+export interface AppliedDraft {
+  documentId: number; chunkId: number; draftNumber: number; content: string; translator: string; dateLastModified: string
+}
+
 export type ResolveSuggestionResult =
-  | { ok: true; status: SuggestionStatus; outcome?: string }
+  | { ok: true; status: SuggestionStatus; outcome?: string; draft?: AppliedDraft }
   | { ok: false; error: string }

@@ -2,7 +2,10 @@
  * Word-alignment view of the translation grid: each chunk's draft is shown as text aligned to the source (click to
  * edit); hovering a word on either side highlights its counterparts, and source words with no counterpart in the draft
  * are underlined. Alignments come from the server when the source and draft are unchanged, else from the in-browser
- * aligner (computed for chunks as they scroll into view, then stored).
+ * aligner (computed for chunks as they scroll into view, then stored). For signed-in users the aligner also starts in
+ * the background when a document opens, every chunk's current draft without an up-to-date stored alignment is aligned
+ * and stored (`alignDocument`), and drafts the user saves or accepts from the agent are aligned as they change
+ * (`alignInBackground`), view on or off.
  */
 import { computed, nextTick, onUnmounted, ref, shallowRef, triggerRef, watch, type Ref } from 'vue'
 import type { Document } from '../types/document'
@@ -68,6 +71,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   let stored = new Map<number, StoredRow>()
   let storedLoad: { docId: number; done: Promise<void> } | null = null
   const visible = new Set<number>()
+  /** Per chunk, the newest draft handed to `alignAndStore` (saved, accepted from the agent, or current on open). */
+  const latestDraft = new Map<number, string>()
   /** Pending PUTs of freshly computed alignments (the judge must wait for them to be stored). */
   const pendingPuts = new Set<Promise<unknown>>()
   /** Latest judge estimate / run for the document, and the in-browser part of starting one. */
@@ -198,11 +203,107 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     } catch (e) {
       if (String(e) !== 'Error: cancelled') console.warn('[aligner]', e)
     } finally {
-      const s = new Set(computing.value)
-      s.delete(id)
-      computing.value = s
+      doneComputing(id, tgt)
     }
   }
+
+  /**
+   * One alignment per chunk runs at a time (`computing`), and requests for a busy chunk are not queued: when a run ends,
+   * catch up with whatever changed meanwhile — a newer saved/accepted draft to store, or a different draft on screen
+   * for the view. Only on a text change, so a failing alignment is not retried in a loop.
+   */
+  function doneComputing(id: number, done: string) {
+    const s = new Set(computing.value)
+    s.delete(id)
+    computing.value = s
+    const want = latestDraft.get(id)
+    if (want != null && want !== done) void alignInBackground(id, want)
+    else if (on.value && visible.has(id) && (translations.value[id] ?? '') !== done) void ensure(id)
+  }
+
+  /**
+   * Align chunk `id` against draft `tgt` and store it, view on or off, unless an up-to-date alignment is stored (or the
+   * chunk is being aligned already). Signed-in users only: the public user cannot store. Rejects with 'cancelled' when
+   * the aligner's queue is cleared.
+   */
+  async function alignAndStore(id: number, tgt: string) {
+    const doc = document.value
+    if (!doc || !signedIn.value || aligner.status.value === 'error') return
+    const src = sourceEl(id)?.textContent ?? '' // the rendered source (the grid renders in every mode), as the view hashes it
+    if (!src.trim() || !tgt.trim()) return
+    latestDraft.set(id, tgt)
+    if (computing.value.has(id)) return // the run in progress picks up `tgt` when it ends (afterCompute)
+    computing.value = new Set(computing.value).add(id)
+    try {
+      await loadStored(doc.id)
+      const [sh, th] = await Promise.all([sha256Hex(src), sha256Hex(tgt)])
+      const row = stored.get(id)
+      if (row && row.model === MODEL_ID && row.sourceHash === sh && row.targetHash === th) return
+      const alignment = await aligner.align(src, tgt)
+      if (latestDraft.get(id) !== tgt) return // superseded while aligning: don't store over the newer draft
+      stored.set(id, { chunkId: id, model: alignment.model, sourceHash: sh, targetHash: th,
+        alignment: { srcWords: alignment.srcWords, tgtWords: alignment.tgtWords, links: alignment.links } })
+      if (on.value) await setEntry(id, { src, tgt, alignment, classification: classifyLocally(id, src, tgt, alignment) })
+      save(id, src, tgt, sh, th, alignment)
+    } finally {
+      doneComputing(id, tgt)
+    }
+  }
+
+  /** A draft changed by the user or the agent: align and store it now, so stored alignments keep up with edits. */
+  async function alignInBackground(id: number, tgt: string) {
+    try {
+      await alignAndStore(id, tgt)
+    } catch (e) {
+      if (String(e) !== 'Error: cancelled') console.warn('[aligner]', e)
+    }
+  }
+
+  /**
+   * Document opened: align every chunk's current draft that has no up-to-date stored alignment, one chunk at a time
+   * (the aligner runs newest request first, so chunks the view asks for meanwhile go ahead). Stops when the document
+   * changes or the view unmounts; a chunk whose request was cancelled (view switched off) is asked for again.
+   */
+  let passGen = 0
+  async function alignDocument() {
+    const gen = ++passGen
+    const doc = document.value
+    if (!doc || !signedIn.value) return
+    await loadStored(doc.id)
+    for (const c of doc.chunks) {
+      for (;;) {
+        if (gen !== passGen || document.value?.id !== doc.id || aligner.status.value === 'error') return
+        if (editingChunkId.value === c.id) break // unsaved; aligned when saved (onDraftChanged)
+        try {
+          await alignAndStore(c.id, translations.value[c.id] ?? c.translation ?? '')
+          break
+        } catch (e) {
+          if (String(e) === 'Error: cancelled') continue
+          console.warn('[aligner]', e)
+          break
+        }
+      }
+    }
+  }
+
+  // On opening a document (and once the user is known to be signed in): start the aligner in the background, so its
+  // first use does not wait for the model, then fill in missing alignments. Deferred until the browser is idle, so the
+  // document renders first (the pass reads the rendered source text). The public user's model loads only for the view.
+  let idleHandle: number | null = null
+  const whenIdle = (fn: () => void) =>
+    typeof requestIdleCallback === 'function' ? requestIdleCallback(fn, { timeout: 3000 }) : window.setTimeout(fn, 1500)
+  const cancelIdle = (h: number) => (typeof cancelIdleCallback === 'function' ? cancelIdleCallback(h) : clearTimeout(h))
+  watch([() => document.value?.id, signedIn, on], ([id, signed, v], prev) => {
+    if (id == null || !(signed || v)) return
+    aligner.preload()
+    const [prevId, prevSigned] = prev ?? []
+    if (!signed || (id === prevId && signed === prevSigned)) return // only the view toggled
+    if (idleHandle != null) cancelIdle(idleHandle)
+    idleHandle = whenIdle(() => {
+      idleHandle = null
+      void alignDocument()
+    })
+  }, { immediate: true })
 
   /** Store an alignment with its texts; the server classifies it, and its classification replaces the local one. */
   function save(id: number, src: string, tgt: string, sh: string, th: string, alignment: TextAlignment) {
@@ -395,6 +496,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   })
 
   onUnmounted(() => {
+    passGen++
+    if (idleHandle != null) cancelIdle(idleHandle)
     observer?.disconnect()
     window.document.removeEventListener('selectionchange', paintSelection)
     setHighlight('align-selection', [])
@@ -518,5 +621,6 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     startEdit,
     stopEdit,
     registerAlignmentSource: registerSource,
+    alignInBackground,
   }
 }

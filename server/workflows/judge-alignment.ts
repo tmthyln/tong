@@ -91,16 +91,20 @@ export class JudgeAlignmentWorkflow extends WorkflowEntrypoint<Env, JudgeAlignme
       return { k, type: v.type, p: v.p, pShift: v.pShift }
     })
     const truncated = verdicts.length < targets.length
+    let next = c
     if (verdicts.length) {
-      const next = applyVerdicts(c, verdicts, row.source_text, row.target_text, a.srcWords, a.tgtWords, new Date().toISOString(), judge)
+      next = applyVerdicts(c, verdicts, row.source_text, row.target_text, a.srcWords, a.tgtWords, new Date().toISOString(), judge)
       await this.env.DB.prepare('UPDATE chunk_alignment SET classification = ? WHERE text_chunk_id = ? AND model = ?')
         .bind(JSON.stringify(next), chunkId, model).run()
-      try {
-        await followUpIssues(this.env, userId, chunkId, model, row.source_text, row.target_text, next,
-          JSON.parse(row.followed_up ?? '[]') as string[], 'clef')
-      } catch (err) {
-        console.error('[judge] agent follow-up failed', chunkId, err) // the judgement itself is stored; don't retry the step for this
-      }
+    }
+    // The run is the only path from alignment issues to the agent (stored alignments are not followed up): hand over the
+    // deterministic checks' issues too, including in chunks with nothing left to judge. ('clef' tags the meaning judge's
+    // issues, whichever model ran.)
+    try {
+      await followUpIssues(this.env, userId, chunkId, model, row.source_text, row.target_text, next,
+        JSON.parse(row.followed_up ?? '[]') as string[], verdicts.length ? 'clef' : 'checks')
+    } catch (err) {
+      console.error('[judge] agent follow-up failed', chunkId, err) // the judgement itself is stored; don't retry the step for this
     }
     return {
       chunkId, judged: verdicts.length, usd: usd(), truncated,

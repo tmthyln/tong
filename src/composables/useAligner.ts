@@ -1,6 +1,6 @@
 /**
  * Page-side client of the word-aligner worker (`src/aligner/worker.ts`): a singleton that starts the worker on first
- * use, queues requests one at a time (newest first, so the chunk the user is looking at wins), and memoizes results.
+ * use (or `preload()`), queues requests one at a time (newest first, so the chunk the user is looking at wins), and memoizes results.
  */
 import { ref, readonly } from 'vue'
 import type { TextAlignment, WorkerReply } from '../aligner/protocol'
@@ -123,6 +123,17 @@ function align(src: string, tgt: string, srcLang = 'zh', tgtLang = 'en'): Promis
   return p
 }
 
+/**
+ * Start the worker (model download into Cache Storage, then ORT sessions) ahead of the first alignment, so it is ready
+ * when one is wanted. No-op once started or failed, and when the browser asks to save data.
+ */
+function preload() {
+  if (status.value !== 'idle') return
+  const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+  if (conn?.saveData) return
+  ensureWorker()
+}
+
 /** Seed the memo with a stored alignment so it is not recomputed. */
 function prime(src: string, tgt: string, a: TextAlignment, srcLang = 'zh', tgtLang = 'en') {
   memo.set(`${srcLang}\u0000${tgtLang}\u0000${src}\u0000${tgt}`, Promise.resolve(a))
@@ -139,6 +150,6 @@ function cancelPending() {
 export function useAligner() {
   return {
     status: readonly(status), progress: readonly(progress), device: readonly(device), error: readonly(error),
-    align, prime, cancelPending,
+    align, prime, cancelPending, preload,
   }
 }

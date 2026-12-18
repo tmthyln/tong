@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { getUserId, userType } from '../lib/auth'
-import { classifyRow, followUpIssues, parseClassification, sha256Hex, type AlignmentRow } from '../lib/alignment-store'
+import { classifyRow, parseClassification, sha256Hex, type AlignmentRow } from '../lib/alignment-store'
 import { estimateUsd, JUDGE_CAP_USD, judgeFor, judgeTargets } from '../lib/alignment-judge'
 import { startEnrichmentRun } from '../lib/enrichment-run'
 import { JUDGES, type JudgeName } from '../../shared/alignment/clef'
@@ -102,7 +102,8 @@ const MAX_TEXT = 50_000
 
 // PUT /api/aligner/chunk/:chunkId — store (replace) the chunk's alignment for a model, with the texts it was computed on
 // ({ ...StoredAlignment, sourceText, targetText }). Classifies it (shared/alignment; a clef judgement of the same texts is
-// kept), hands new issues to the user's translation agent, and returns { ok, classification }.
+// kept) and returns { ok, classification }. Issues reach the translation agent only from a judge run (Check meaning),
+// which the user starts: alignments are stored automatically on every human or agent edit.
 alignerRoutes.put('/chunk/:chunkId', async (c) => {
   const userId = getUserId(c)
   if (userType(userId) === 'public') return c.json({ error: 'Unauthorized' }, 401)
@@ -136,11 +137,6 @@ alignerRoutes.put('/chunk/:chunkId', async (c) => {
   ).bind(parsed.model, sh, th, row.alignment, new Date().toISOString(), sourceText, targetText,
     classification ? JSON.stringify(classification) : null, row.followed_up, chunkId).run()
   if (!meta.changes) return c.json({ error: 'Not found' }, 404)
-  c.executionCtx.waitUntil(
-    followUpIssues(c.env, userId, chunkId, parsed.model, sourceText, targetText, classification,
-      JSON.parse(row.followed_up ?? '[]') as string[], 'checks')
-      .catch((err: unknown) => console.error('[alignment] agent follow-up failed', err)),
-  )
   return c.json({ ok: true, classification })
 })
 

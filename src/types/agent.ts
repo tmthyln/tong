@@ -97,8 +97,13 @@ export type ExplainResult = { ok: true; explanation: string } | { ok: false; sta
 export type DisambiguateResult =
   | { ok: true; explanation: string; entryId: number | undefined }
   | { ok: false; status: number; error: string }
+/** A translation draft written by accepting a suggestion (so an open document can show and align it). */
+export interface AppliedDraft {
+  documentId: number; chunkId: number; draftNumber: number; content: string; translator: string; dateLastModified: string
+}
+
 export type ResolveSuggestionResult =
-  | { ok: true; status: SuggestionStatus; outcome?: string }
+  | { ok: true; status: SuggestionStatus; outcome?: string; draft?: AppliedDraft }
   | { ok: false; error: string }
 
 export type ResolveAction = 'accept' | 'dismiss' | 'answer'
