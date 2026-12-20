@@ -30,7 +30,12 @@ import { fetchVectorsByIds } from '../lib/chunk-vectors'
 import { extractTermsFromText } from '../lib/text-terms'
 import { runScopePromotion } from '../lib/scope-promotion-run'
 import { rerunDocumentCoreference } from '../lib/agent/entities'
-import { computeProcessingStatus, type EnrichmentRunSummary } from '../lib/enrichment-run'
+import {
+  computeProcessingStatus,
+  processingFailures,
+  type EnrichmentRunSummary,
+  type ProcessingFailure,
+} from '../lib/enrichment-run'
 
 const libraryRoutes = new Hono<{ Bindings: Env }>()
 
@@ -59,6 +64,33 @@ export function nearestAncestorAffinity(
     cursor = folder.parent_id
   }
   return null
+}
+
+// Would re-parenting folderId under newParentId create a cycle? True when the
+// new parent is the folder itself or one of its descendants: climbing from the
+// new parent reaches the folder. Null (the root) never does. Cycle-safe.
+export function wouldCreateFolderCycle(
+  folders: Pick<FolderAffinityRow, 'id' | 'parent_id'>[],
+  folderId: number,
+  newParentId: number | null
+): boolean {
+  const parentOf = new Map(folders.map((r) => [r.id, r.parent_id]))
+  const seen = new Set<number>()
+  let cursor: number | null = newParentId
+  while (cursor !== null && !seen.has(cursor)) {
+    if (cursor === folderId) return true
+    seen.add(cursor)
+    cursor = parentOf.get(cursor) ?? null
+  }
+  return false
+}
+
+// A folder id from a request body: undefined (absent), null (the root) or a
+// positive integer; anything else is invalid.
+function parseFolderIdField(value: unknown): number | null | undefined | 'invalid' {
+  if (value === undefined) return undefined
+  if (value === null) return null
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 'invalid'
 }
 
 // Document → knowledge-scope assignment is permanent: once a document has a
@@ -255,30 +287,43 @@ libraryRoutes.get('/document', async (c) => {
 
   const docIds = documents.map((d) => d.id)
   const statusByDocId = new Map<number, ReturnType<typeof computeProcessingStatus>>()
+  const failuresByDocId = new Map<number, ProcessingFailure[]>()
   if (docIds.length > 0) {
     const placeholders = docIds.map(() => '?').join(', ')
     const runsResult = await c.env.DB.prepare(
-      `SELECT document_id, id, kind, status, started_at
+      `SELECT document_id, id, kind, status, started_at, error
        FROM document_enrichment_run
        WHERE document_id IN (${placeholders})`
     )
       .bind(...docIds)
-      .all<{ document_id: number; id: number; kind: string; status: string; started_at: string }>()
+      .all<{
+        document_id: number
+        id: number
+        kind: string
+        status: string
+        started_at: string
+        error: string | null
+      }>()
 
     const runsByDoc = new Map<number, EnrichmentRunSummary[]>()
     for (const r of runsResult.results) {
       const list = runsByDoc.get(r.document_id) ?? []
-      list.push({ id: r.id, kind: r.kind, status: r.status, startedAt: r.started_at })
+      list.push({ id: r.id, kind: r.kind, status: r.status, startedAt: r.started_at, error: r.error })
       runsByDoc.set(r.document_id, list)
     }
     for (const id of docIds) {
-      statusByDocId.set(id, computeProcessingStatus(runsByDoc.get(id) ?? []))
+      const runs = runsByDoc.get(id) ?? []
+      const status = computeProcessingStatus(runs)
+      statusByDocId.set(id, status)
+      if (status === 'failed') failuresByDocId.set(id, processingFailures(runs))
     }
   }
 
   const documentsWithStatus = documents.map((d) => ({
     ...d,
     processing_status: statusByDocId.get(d.id) ?? 'pending',
+    // Which preprocessing steps failed (and why), when the status is failed.
+    processing_failures: failuresByDocId.get(d.id) ?? [],
   }))
 
   return c.json({
@@ -1128,12 +1173,13 @@ libraryRoutes.get('/folder', async (c) => {
   return c.json({ folders })
 })
 
-// Create a new folder
+// Create a new folder, at the root or inside parentId
 libraryRoutes.post('/folder', async (c) => {
   const body = await c.req.json<{
     name: string
     groupType: string
     knowledgeScopeId?: number | null
+    parentId?: number | null
   }>()
 
   if (!body.name || body.name.trim() === '') {
@@ -1145,6 +1191,13 @@ libraryRoutes.post('/folder', async (c) => {
     return c.json({ error: `Invalid folder type. Must be one of: ${validTypes.join(', ')}` }, 400)
   }
 
+  const parentField = parseFolderIdField(body.parentId)
+  if (parentField === 'invalid') return c.json({ error: 'Invalid parentId' }, 400)
+  const parentId = parentField ?? null
+  if (parentId !== null && !(await folderExists(c.env.DB, parentId))) {
+    return c.json({ error: 'Parent folder not found' }, 404)
+  }
+
   const knowledgeScopeId = body.knowledgeScopeId ?? null
   if (knowledgeScopeId !== null) {
     const scope = await c.env.DB.prepare('SELECT id FROM knowledge_scope WHERE id = ?')
@@ -1154,9 +1207,9 @@ libraryRoutes.post('/folder', async (c) => {
   }
 
   const result = await c.env.DB.prepare(
-    'INSERT INTO document_group (name, parent_id, group_type, knowledge_scope_id) VALUES (?, NULL, ?, ?) RETURNING id'
+    'INSERT INTO document_group (name, parent_id, group_type, knowledge_scope_id) VALUES (?, ?, ?, ?) RETURNING id'
   )
-    .bind(body.name.trim(), body.groupType, knowledgeScopeId)
+    .bind(body.name.trim(), parentId, body.groupType, knowledgeScopeId)
     .first<{ id: number }>()
 
   if (!result) {
@@ -1164,46 +1217,73 @@ libraryRoutes.post('/folder', async (c) => {
   }
 
   return c.json(
-    { id: result.id, name: body.name.trim(), groupType: body.groupType, knowledgeScopeId },
+    { id: result.id, name: body.name.trim(), groupType: body.groupType, knowledgeScopeId, parentId },
     201
   )
 })
 
-// Rename folder
+// Rename a folder, change its scope affinity, or move it (parentId; null =
+// root). Moving never touches documents: a document's knowledge scope is
+// permanent once set, and those without one keep inheriting from their
+// nearest ancestor folder, wherever that now is. Everything is validated
+// before anything is written.
 libraryRoutes.patch('/folder/:id', async (c) => {
   const id = parseInt(c.req.param('id'), 10)
   if (isNaN(id)) {
     return c.json({ error: 'Invalid folder ID' }, 400)
   }
 
-  const body = await c.req.json<{ name?: string; knowledgeScopeId?: number | null }>()
+  const body = await c.req.json<{
+    name?: string
+    knowledgeScopeId?: number | null
+    parentId?: number | null
+  }>()
 
-  const folder = await c.env.DB.prepare('SELECT id FROM document_group WHERE id = ?')
-    .bind(id)
-    .first()
-
-  if (!folder) {
+  if (!(await folderExists(c.env.DB, id))) {
     return c.json({ error: 'Folder not found' }, 404)
   }
 
-  if (body.name !== undefined) {
-    if (body.name.trim() === '') {
-      return c.json({ error: 'Folder name is required' }, 400)
+  if (body.name !== undefined && body.name.trim() === '') {
+    return c.json({ error: 'Folder name is required' }, 400)
+  }
+
+  if (body.knowledgeScopeId !== undefined && body.knowledgeScopeId !== null) {
+    const scope = await c.env.DB.prepare('SELECT id FROM knowledge_scope WHERE id = ?')
+      .bind(body.knowledgeScopeId)
+      .first()
+    if (!scope) return c.json({ error: 'Knowledge scope not found' }, 404)
+  }
+
+  const parentId = parseFolderIdField(body.parentId)
+  if (parentId === 'invalid') return c.json({ error: 'Invalid parentId' }, 400)
+  if (parentId !== undefined && parentId !== null) {
+    const rows = await c.env.DB.prepare('SELECT id, parent_id FROM document_group').all<{
+      id: number
+      parent_id: number | null
+    }>()
+    if (!rows.results.some((r) => r.id === parentId)) {
+      return c.json({ error: 'Parent folder not found' }, 404)
     }
+    if (wouldCreateFolderCycle(rows.results, id, parentId)) {
+      return c.json({ error: 'A folder cannot be moved into itself or one of its subfolders' }, 400)
+    }
+  }
+
+  if (body.name !== undefined) {
     await c.env.DB.prepare('UPDATE document_group SET name = ? WHERE id = ?')
       .bind(body.name.trim(), id)
       .run()
   }
 
   if (body.knowledgeScopeId !== undefined) {
-    if (body.knowledgeScopeId !== null) {
-      const scope = await c.env.DB.prepare('SELECT id FROM knowledge_scope WHERE id = ?')
-        .bind(body.knowledgeScopeId)
-        .first()
-      if (!scope) return c.json({ error: 'Knowledge scope not found' }, 404)
-    }
     await c.env.DB.prepare('UPDATE document_group SET knowledge_scope_id = ? WHERE id = ?')
       .bind(body.knowledgeScopeId, id)
+      .run()
+  }
+
+  if (parentId !== undefined) {
+    await c.env.DB.prepare('UPDATE document_group SET parent_id = ? WHERE id = ?')
+      .bind(parentId, id)
       .run()
   }
 
