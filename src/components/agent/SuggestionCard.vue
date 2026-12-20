@@ -39,18 +39,22 @@ const accept = () =>
 const dismiss = () => run('dismiss')
 const answerQuestion = (text: string) => run('answer', { answer: text })
 
-/** The proposal as word changes to the current draft (removed / added / kept runs). */
-const diff = computed(() => {
-  const base = props.currentDraft?.trim()
-  if (props.suggestion.payload.kind !== 'translation' || !base) return null
-  return diffWords(base, editedTranslation.value).map((c) => ({ text: c.value, type: c.added ? 'added' : c.removed ? 'removed' : 'same' }))
-})
-
 /** A proposal much shorter than the draft it replaces is usually a phrase, not a translation of the passage. */
 const muchShorter = computed(() => {
   const base = props.currentDraft?.trim() ?? ''
   return base.length >= 40 && editedTranslation.value.trim().length < base.length * 0.5
 })
+
+/**
+ * The proposal as word changes to the current draft (removed / added / kept runs) — not when it replaces nearly all of
+ * it: a wall of struck-through text would bury the proposal (the warning says what accepting does).
+ */
+const diff = computed(() => {
+  const base = props.currentDraft?.trim()
+  if (props.suggestion.payload.kind !== 'translation' || !base || muchShorter.value) return null
+  return diffWords(base, editedTranslation.value).map((c) => ({ text: c.value, type: c.added ? 'added' : c.removed ? 'removed' : 'same' }))
+})
+
 
 const location = computed(() => {
   const s = props.suggestion
@@ -88,7 +92,7 @@ const KIND_META: Record<Suggestion['kind'], { icon: string; label: string; color
       <template v-if="suggestion.payload.kind === 'translation'">
         <div v-if="suggestion.payload.rationale" class="text-body-2 mb-1">{{ suggestion.payload.rationale }}</div>
         <v-alert v-if="muchShorter" type="warning" variant="tonal" density="compact" class="text-body-2 my-1">
-          Much shorter than the current draft: accepting replaces the whole passage's draft with this text.
+          <span class="text-high-emphasis">Much shorter than the current draft: accepting replaces the whole passage's draft with this text.</span>
         </v-alert>
         <v-textarea
           v-if="editing"
