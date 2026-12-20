@@ -19,6 +19,9 @@ import {
   addSuggestion,
   setSuggestionStatus,
   findSuggestion,
+  findPendingDuplicate,
+  pruneResolved,
+  translationSuggestionProblem,
   type Suggestion,
   type SuggestionPayload,
   type SuggestionStatus,
@@ -40,6 +43,7 @@ import {
   shouldConsider,
   summarizeRecentActions,
   buildProactivePrompt,
+  MAX_PENDING_FOR_PROACTIVE,
 } from '../lib/agent/proactivity'
 import { tool } from 'ai'
 import { z } from 'zod'
@@ -79,6 +83,17 @@ type OnChatOptions = Parameters<AIChatAgent<Env>['onChatMessage']>[1]
  * Instance name = userId (see `server/index.ts` routing). The class is a thin
  * orchestration shell; logic lives in testable functions under `server/lib/agent/`.
  */
+/** A pending suggestion in a line, for the proactive prompt's "already waiting" list. */
+function describePending(s: Suggestion): string {
+  const p = s.payload
+  switch (p.kind) {
+    case 'question': return `question: ${p.question}`
+    case 'translation': return `new translation for chunk ${p.chunkId}`
+    case 'entity-create': return `create ${p.entityType} entity "${p.text}" in chunk ${p.chunkId}`
+    case 'entity-delete': return `delete entity ${p.label ?? p.entityId}`
+  }
+}
+
 export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
   initialState: TranslationAgentState = { focus: INITIAL_FOCUS, status: 'idle', suggestions: [], branches: [] }
 
@@ -91,7 +106,7 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
         userId: this.name,
         documentId: this.state.focus.documentId ?? undefined,
       }),
-      ...createUserFacingTools({ addSuggestion: (payload) => this.queueSuggestion(payload) }),
+      ...this.userFacingTools(),
     }
 
     const result = streamText({
@@ -107,8 +122,25 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
     return result.toUIMessageStreamResponse()
   }
 
-  /** Append a suggestion to synced state (used by user-facing tools). Returns its id. */
+  /** The user-facing tools, with suggestions queued in synced state and chunk translations checked against the chunk. */
+  private userFacingTools() {
+    return createUserFacingTools({
+      addSuggestion: (payload) => this.queueSuggestion(payload),
+      checkTranslation: async (documentId, chunkId, translation) => {
+        const chunk = await this.env.DB.prepare(
+          `SELECT c.content AS source,
+             (SELECT t.content FROM translation_chunk t WHERE t.text_chunk_id = c.id ORDER BY t.draft_number DESC LIMIT 1) AS draft
+           FROM text_chunk c WHERE c.id = ? AND c.source_document_id = ?`,
+        ).bind(chunkId, documentId).first<{ source: string; draft: string | null }>()
+        return translationSuggestionProblem(translation, chunk)
+      },
+    })
+  }
+
+  /** Append a suggestion to synced state (used by user-facing tools). Returns its id (an identical pending one's, if any). */
   private queueSuggestion(payload: SuggestionPayload, originBranchId: string | null = null): string {
+    const duplicate = findPendingDuplicate(this.state.suggestions, payload)
+    if (duplicate) return duplicate.id
     const suggestion = makeSuggestion({
       id: crypto.randomUUID(),
       createdAt: new Date().toISOString(),
@@ -162,7 +194,7 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
         userId: this.name,
         documentId: this.state.focus.documentId ?? undefined,
       }),
-      ...createUserFacingTools({ addSuggestion: (payload) => this.queueSuggestion(payload) }),
+      ...this.userFacingTools(),
       investigate: tool({
         description:
           'Spin off a deeper investigation branch for a complex, multi-part task. Returns once the branch is launched.',
@@ -221,14 +253,20 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
     const suggestion = findSuggestion(this.state.suggestions, id)
     if (!suggestion) return { ok: false, error: 'Suggestion not found' }
 
+    const question = suggestion.payload.kind === 'question' ? suggestion.payload.question : null
     if (action === 'dismiss') {
       this.markSuggestion(id, 'dismissed')
+      if (question != null) this.appendActions([{ type: 'question_answered', question, answer: null, at: new Date().toISOString() }])
       return { ok: true, status: 'dismissed' }
     }
 
     if (action === 'answer') {
-      // Question answered — record acceptance; the answer can inform later turns.
+      // Logged, so later turns (proactive ones read the action log) see the answer.
       this.markSuggestion(id, 'accepted')
+      if (question != null) {
+        this.appendActions([{ type: 'question_answered', question, answer: payload?.answer ?? '', at: new Date().toISOString() }])
+        await this.scheduleConsider()
+      }
       return { ok: true, status: 'accepted' }
     }
 
@@ -239,7 +277,7 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
   }
 
   private markSuggestion(id: string, status: SuggestionStatus): void {
-    this.setState({ ...this.state, suggestions: setSuggestionStatus(this.state.suggestions, id, status) })
+    this.setState({ ...this.state, suggestions: pruneResolved(setSuggestionStatus(this.state.suggestions, id, status)) })
   }
 
   /** Perform the real mutation behind an accepted suggestion via the shared libs. */
@@ -472,13 +510,16 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
     this.setMeta('lastConsideredActionId', String(rows[rows.length - 1].id))
 
     if (!shouldConsider(actions)) return
+    // The user has not caught up with what is waiting: adding more only buries it.
+    const pending = this.state.suggestions.filter((s) => s.status === 'pending')
+    if (pending.length >= MAX_PENDING_FOR_PROACTIVE) return
 
     this.setState({ ...this.state, status: 'thinking' })
     try {
       const workersai = createWorkersAI({ binding: this.env.AI })
       await generateText({
         model: workersai(AGENT_MODEL),
-        system: buildProactivePrompt(this.state.focus, summarizeRecentActions(actions)),
+        system: buildProactivePrompt(this.state.focus, summarizeRecentActions(actions), pending.map(describePending)),
         prompt: 'Consider whether to help right now.',
         tools: this.buildRootTools(),
         stopWhen: stepCountIs(MAX_TOOL_STEPS),

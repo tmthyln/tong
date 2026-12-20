@@ -464,6 +464,9 @@ function revealLinkedChunk() {
   setTimeout(() => el.classList.remove('chunk-flash'), 2400)
 }
 
+// A "Show passage" link to this document (agent panel) only changes the query.
+watch(() => route.query.chunk, () => revealLinkedChunk())
+
 watch(document, async (val) => {
   if (!val) return
   observedChunks.clear()
@@ -508,7 +511,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="w-100 pa-4">
+  <div class="w-100 pa-4 document-page">
     <v-progress-linear v-if="loading" indeterminate />
 
     <v-alert v-if="error" type="error" class="mb-4">
@@ -770,7 +773,12 @@ onUnmounted(() => {
                 </div>
               </template>
             </div>
-            <InlineSuggestions :chunk-id="chunk.id" class="inline-suggestions-row" />
+            <InlineSuggestions
+              :chunk-id="chunk.id"
+              :current-draft="translations[chunk.id] ?? chunk.translation"
+              :show-translations="documentMode === 'translation'"
+              class="inline-suggestions-row"
+            />
           </template>
         </div>
       </div>
@@ -987,6 +995,10 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.document-page {
+  padding-bottom: 96px !important; /* room to scroll the last passage clear of the agent button */
+}
+
 .document-content {
   font-size: 1.1rem;
   line-height: 1.8;

@@ -14,6 +14,8 @@ export type ActionEvent =
   | { type: 'disambiguate_requested'; term: string; documentId: number; chunkId: number; at: string }
   /** Logged by the server when alignment checks / the clef judge flag issues that the agent then investigates. */
   | { type: 'alignment_issues_found'; documentId: number; chunkId: number; issues: string[]; source: 'checks' | 'clef'; at: string }
+  /** Logged by the agent when the user answers (or dismisses) one of its questions. */
+  | { type: 'question_answered'; question: string; answer: string | null; at: string }
 
 export type ActionType = ActionEvent['type']
 
@@ -45,6 +47,7 @@ export function reduceFocus(current: AgentFocus, event: ActionEvent): AgentFocus
         updatedAt: event.at,
       }
     case 'term_failed':
+    case 'question_answered':
     case 'alignment_issues_found': // server-side: says nothing about where the user is
       return { ...current, updatedAt: event.at }
   }
@@ -78,5 +81,7 @@ export function describeAction(event: ActionEvent): string {
       return `asked to disambiguate "${event.term}"`
     case 'alignment_issues_found':
       return `alignment ${event.source === 'clef' ? 'judge' : 'checks'} flagged ${event.issues.length} issue(s) in chunk ${event.chunkId}: ${event.issues.join('; ')}`
+    case 'question_answered':
+      return event.answer == null ? `dismissed your question "${event.question}"` : `answered your question "${event.question}": ${event.answer}`
   }
 }

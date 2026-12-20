@@ -68,3 +68,18 @@ describe('createUserFacingTools', () => {
     expect(queued.map((p) => p.kind)).toEqual(['translation', 'question', 'entity-create', 'entity-delete'])
   })
 })
+
+describe('suggestTranslation checks the proposal against the chunk', () => {
+  const opts = { toolCallId: 't', messages: [] } as never
+
+  it('returns the check’s problem to the model and queues nothing', async () => {
+    const queued: SuggestionPayload[] = []
+    const tools = createUserFacingTools({
+      addSuggestion: (p) => { queued.push(p); return 'id' },
+      checkTranslation: async () => 'Rejected: too short',
+    })
+    const out = await tools.suggestTranslation.execute!({ documentId: 1, chunkId: 4, translation: 'stone' }, opts)
+    expect(out).toBe('Rejected: too short')
+    expect(queued).toEqual([])
+  })
+})

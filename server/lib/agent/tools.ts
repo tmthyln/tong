@@ -79,6 +79,8 @@ export function createSelfTools(deps: SelfToolDeps): ToolSet {
 export interface UserFacingToolDeps {
   /** Adds a suggestion to the agent's state and returns its id. */
   addSuggestion: (payload: SuggestionPayload) => string
+  /** Why a proposed chunk translation cannot be suggested (shown to the model), or null when it can. */
+  checkTranslation?: (documentId: number, chunkId: number, translation: string) => Promise<string | null>
 }
 
 /**
@@ -91,7 +93,7 @@ export function createUserFacingTools(deps: UserFacingToolDeps): ToolSet {
   return {
     suggestTranslation: tool({
       description:
-        'Propose a translation for a specific chunk. The user reviews and accepts/dismisses it — it is NOT applied automatically.',
+        'Propose a new translation draft for a whole chunk: accepting it REPLACES the chunk\'s entire draft, so give a complete translation of the entire chunk, never a word or phrase (explain those in chat instead). The user reviews and accepts/dismisses it — it is NOT applied automatically.',
       inputSchema: z.object({
         documentId: z.number().int(),
         chunkId: z.number().int(),
@@ -99,13 +101,15 @@ export function createUserFacingTools(deps: UserFacingToolDeps): ToolSet {
         rationale: z.string().optional().describe('Brief reason, shown to the user'),
       }),
       execute: async ({ documentId, chunkId, translation, rationale }) => {
+        const problem = await deps.checkTranslation?.(documentId, chunkId, translation)
+        if (problem) return problem
         const id = deps.addSuggestion({ kind: 'translation', documentId, chunkId, translation, rationale })
         return `Surfaced translation suggestion ${id}; awaiting the user's response.`
       },
     }),
 
     askUser: tool({
-      description: 'Ask the user a question when you need input or a decision. Optionally offer choices.',
+      description: 'Ask the user about a specific decision you cannot make from the text (e.g. which of two readings they intend). Never ask whether they want help, or quiz them. Optionally offer choices.',
       inputSchema: z.object({
         question: z.string(),
         options: z.array(z.string()).optional().describe('Optional answer choices'),

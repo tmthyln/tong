@@ -45,3 +45,17 @@ describe('buildProactivePrompt', () => {
     expect(buildProactivePrompt(INITIAL_FOCUS, '(no recent actions)')).toContain('no document focused')
   })
 })
+
+describe('buildProactivePrompt: what is already waiting', () => {
+  it('lists pending suggestions so the model does not repeat them, and forbids asking whether to help', () => {
+    const prompt = buildProactivePrompt(INITIAL_FOCUS, '- looked up "鱼"', ['question: Which sense of 打?'])
+    expect(prompt).toContain('do not repeat or rephrase')
+    expect(prompt).toContain('- question: Which sense of 打?')
+    expect(prompt).toContain('Never ask whether the user wants or needs help')
+  })
+
+  it('treats an answered question as intent, a dismissed one not', () => {
+    expect(shouldConsider([{ type: 'question_answered', question: 'q', answer: 'yes', at: 't' }])).toBe(true)
+    expect(shouldConsider([{ type: 'question_answered', question: 'q', answer: null, at: 't' }])).toBe(false)
+  })
+})

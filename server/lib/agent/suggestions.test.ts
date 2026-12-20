@@ -3,6 +3,9 @@ import {
   makeSuggestion,
   addSuggestion,
   setSuggestionStatus,
+  findPendingDuplicate,
+  pruneResolved,
+  translationSuggestionProblem,
   findSuggestion,
   pendingSuggestions,
   DEFAULT_SURFACE,
@@ -72,5 +75,56 @@ describe('suggestion reducers', () => {
     const next = setSuggestionStatus(list, 'a', 'dismissed')
     expect(list[0].status).toBe('pending')
     expect(next[0].status).toBe('dismissed')
+  })
+})
+
+describe('findPendingDuplicate', () => {
+  const q = (question: string, status: 'pending' | 'dismissed' = 'pending') =>
+    ({ ...makeSuggestion({ id: question, createdAt: 't', payload: { kind: 'question', question } }), status })
+
+  it('matches a pending question with the same wording, ignoring case and punctuation', () => {
+    const list = [q('Should I help now?')]
+    expect(findPendingDuplicate(list, { kind: 'question', question: 'should I help now' })?.id).toBe('Should I help now?')
+    expect(findPendingDuplicate(list, { kind: 'question', question: 'Which sense of 打?' })).toBeNull()
+  })
+
+  it('ignores resolved suggestions', () => {
+    expect(findPendingDuplicate([q('Should I help now?', 'dismissed')], { kind: 'question', question: 'Should I help now?' })).toBeNull()
+  })
+})
+
+describe('pruneResolved', () => {
+  it('keeps every pending suggestion and the newest resolved ones', () => {
+    const mk = (id: string, status: 'pending' | 'accepted') =>
+      ({ ...makeSuggestion({ id, createdAt: 't', payload: { kind: 'question', question: id } }), status })
+    const list = [mk('a', 'accepted'), mk('b', 'pending'), mk('c', 'accepted'), mk('d', 'accepted')]
+    expect(pruneResolved(list, 2).map((s) => s.id)).toEqual(['b', 'c', 'd'])
+    expect(pruneResolved(list, 5)).toBe(list)
+  })
+})
+
+describe('translationSuggestionProblem', () => {
+  const source = '巴蜀，历来有天府之国的美誉，其中，最有名的门派莫过于唐门。唐门所在是一个神秘的地方。'
+  const draft = 'Bashu has long been known as the Land of Abundance, and its most famous sect is the Tang Sect. The Tang Sect lies in a mysterious place.'
+
+  it('rejects a phrase proposed as the whole chunk, telling the model the source and current draft', () => {
+    const problem = translationSuggestionProblem('stone falling to the ground', { source, draft })
+    expect(problem).toContain('WHOLE chunk')
+    expect(problem).toContain(source)
+    expect(problem).toContain(draft)
+  })
+
+  it('accepts a complete retranslation, and short chunks such as headings', () => {
+    expect(translationSuggestionProblem(draft.replace('Tang Sect', 'Tangmen'), { source, draft })).toBeNull()
+    expect(translationSuggestionProblem('Prologue', { source: '引子', draft: 'Introduction' })).toBeNull()
+  })
+
+  it('judges against the source when there is no draft yet', () => {
+    expect(translationSuggestionProblem('the Tang Sect', { source, draft: null })).not.toBeNull()
+    expect(translationSuggestionProblem(draft, { source, draft: null })).toBeNull()
+  })
+
+  it('rejects a chunk that is not in the document', () => {
+    expect(translationSuggestionProblem(draft, null)).toContain('No such chunk')
   })
 })

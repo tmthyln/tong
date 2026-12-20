@@ -21,7 +21,8 @@ export function shouldConsider(newActions: ActionEvent[]): boolean {
       a.type === 'lookup' ||
       a.type === 'term_failed' ||
       a.type === 'explain_requested' ||
-      a.type === 'disambiguate_requested',
+      a.type === 'disambiguate_requested' ||
+      (a.type === 'question_answered' && a.answer != null),
   )
 }
 
@@ -30,7 +31,10 @@ export function summarizeRecentActions(actions: ActionEvent[]): string {
   return actions.map((a) => `- ${describeAction(a)}`).join('\n')
 }
 
-export function buildProactivePrompt(focus: AgentFocus, summary: string): string {
+/** Pending suggestions at which proactive turns pause: the user has not caught up with what is waiting. */
+export const MAX_PENDING_FOR_PROACTIVE = 5
+
+export function buildProactivePrompt(focus: AgentFocus, summary: string, pending: string[] = []): string {
   const focusLine =
     focus.documentId != null
       ? `The user is on document ${focus.documentId}${focus.chunkId != null ? `, chunk ${focus.chunkId}` : ''}.`
@@ -48,5 +52,7 @@ Decide whether to help. You may:
 - call investigate(goal) to spin off a deeper investigation branch for a complex, multi-part task;
 - or do nothing if there is nothing genuinely useful to add.
 
-Be sparing — only surface high-value help, and use the lookup tools to verify before suggesting.`
+Be sparing — only surface high-value help, and use the lookup tools to verify before suggesting.
+Never ask whether the user wants or needs help, and never quiz them: a lookup is not a request for help. Doing nothing is usually right.
+${pending.length ? `\nAlready waiting for the user (do not repeat or rephrase these):\n${pending.map((p) => `- ${p}`).join('\n')}` : ''}`
 }

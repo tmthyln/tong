@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { useTranslationAgent } from '@/composables/useTranslationAgent'
 import SuggestionCard from './SuggestionCard.vue'
 
-const { state, connected, chat } = useTranslationAgent()
+const { state, connected, chat, resolveSuggestion } = useTranslationAgent()
 
 const open = ref(false)
 
@@ -12,6 +12,13 @@ const activeBranches = computed(() =>
   (state.value?.branches ?? []).filter((b) => b.status === 'investigating' || b.status === 'open'),
 )
 const thinking = computed(() => state.value?.status === 'thinking')
+
+const dismissingAll = ref(false)
+async function dismissAll() {
+  dismissingAll.value = true
+  for (const s of pending.value) await resolveSuggestion(s.id, 'dismiss')
+  dismissingAll.value = false
+}
 
 const chatInput = ref('')
 const chatReply = ref<string | null>(null)
@@ -37,8 +44,10 @@ const BRANCH_STATUS_COLOR: Record<string, string> = {
 <template>
   <!-- Floating toggle: only when the agent is available -->
   <v-btn
-    v-if="connected"
+    v-if="connected && !open"
     class="agent-fab"
+    :title="pending.length ? `Translation agent: ${pending.length} suggestion${pending.length === 1 ? '' : 's'} waiting` : 'Translation agent'"
+    :aria-label="pending.length ? `Translation agent, ${pending.length} suggestions waiting` : 'Translation agent'"
     icon
     color="primary"
     size="large"
@@ -78,13 +87,15 @@ const BRANCH_STATUS_COLOR: Record<string, string> = {
       </div>
 
       <!-- Suggestion inbox -->
-      <div class="text-caption text-medium-emphasis mb-1">
-        Suggestions <span v-if="pending.length">({{ pending.length }})</span>
+      <div class="d-flex align-center text-caption text-medium-emphasis mb-1">
+        Suggestions <span v-if="pending.length" class="ml-1">({{ pending.length }})</span>
+        <v-spacer />
+        <v-btn v-if="pending.length > 1" size="x-small" variant="text" :loading="dismissingAll" @click="dismissAll">Dismiss all</v-btn>
       </div>
       <div v-if="pending.length === 0" class="text-caption text-disabled mb-3">
         Nothing pending. The agent watches as you read and translate.
       </div>
-      <SuggestionCard v-for="s in pending" :key="s.id" :suggestion="s" />
+      <SuggestionCard v-for="s in pending" :key="s.id" :suggestion="s" show-location />
     </div>
 
     <template #append>
