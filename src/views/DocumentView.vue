@@ -276,6 +276,9 @@ async function restoreComparedDraft(chunk: Chunk) {
   restoreDraft(chunk)
 }
 
+/** The hover note stays on screen near the right edge (it is up to 360px wide). */
+const viewportWidth = () => window.innerWidth
+
 const formatDate = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString() : '')
 
 const {
@@ -946,7 +949,7 @@ onUnmounted(() => {
       v-if="alignmentHoverNote"
       class="alignment-note"
       :class="{ 'alignment-note--issue': alignmentHoverNote.issue }"
-      :style="{ left: `${alignmentHoverNote.x + 14}px`, top: `${alignmentHoverNote.y + 18}px` }"
+      :style="{ left: `${Math.max(8, Math.min(alignmentHoverNote.x + 14, viewportWidth() - 372))}px`, top: `${alignmentHoverNote.y + 18}px` }"
     >{{ alignmentHoverNote.text }}</div>
 
     <div v-if="toolbar.show" ref="toolbarRef" class="selection-toolbar" :style="toolbarStyle">

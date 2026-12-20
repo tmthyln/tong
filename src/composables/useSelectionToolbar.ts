@@ -58,9 +58,16 @@ export function useSelectionToolbar(
     failLoading:              false,
     /** A short confirmation shown in the toolbar before it closes. */
     notice:                   null as string | null,
+    /** Bottom of the selection / entity (viewport y): the popup flips below it when there is no room above. */
+    anchorBottom:             0,
+    /** Where the popup points (selection centre / top, viewport coords); x / y become its top-left once clamped. */
+    anchorX:                  0,
+    anchorY:                  0,
   })
 
   const toolbarDragged = ref(false)
+  /** The user moved the popup by its header: keep it where they put it. */
+  let userMoved = false
 
   const activeEntityId   = ref<number | null>(null)
   const activeEntityText = ref<string | null>(null)
@@ -125,6 +132,12 @@ export function useSelectionToolbar(
       toolbar.value.x -= rect.right - (window.innerWidth - margin)
     if (rect.left < leftMin)
       toolbar.value.x += leftMin - rect.left
+    const below = toolbar.value.anchorBottom + 6
+    if (!userMoved && rect.top < topMin && below + rect.height <= window.innerHeight - margin) {
+      // no room above the selection: flip below it rather than slide down over the words it is about
+      toolbar.value.y = below
+      return
+    }
     if (rect.bottom > window.innerHeight - margin)
       toolbar.value.y -= rect.bottom - (window.innerHeight - margin)
     if (rect.top < topMin)
@@ -149,6 +162,14 @@ export function useSelectionToolbar(
     })
   }
 
+  /** A new mode (Define, summary, …) changes the popup's size: point it at the selection again, unless the user moved it. */
+  function reanchor() {
+    if (userMoved) return
+    toolbarDragged.value = false
+    toolbar.value.x = toolbar.value.anchorX
+    toolbar.value.y = toolbar.value.anchorY
+  }
+
   // ── Drag ───────────────────────────────────────────────────────────────────
 
   const drag = { active: false, startMouseX: 0, startMouseY: 0, startLeft: 0, startTop: 0 }
@@ -160,6 +181,7 @@ export function useSelectionToolbar(
     if (!el) return
     const rect = el.getBoundingClientRect()
     toolbarDragged.value = true
+    userMoved = true
     toolbar.value.x = rect.left
     toolbar.value.y = rect.top
     drag.active      = true
@@ -247,7 +269,9 @@ export function useSelectionToolbar(
       const y = selRect.top
 
       toolbarDragged.value = false
+      userMoved = false
       toolbar.value = {
+        anchorBottom: selRect.bottom, anchorX: x, anchorY: y,
         show: true, x, y, text,
         mode: 'actions', before, after, loading: false, error: null,
         chunkId,
@@ -278,7 +302,9 @@ export function useSelectionToolbar(
     span.selectNodeContents(target)
     const { before, after } = rangeContext(chunkEl, span)
     toolbarDragged.value = false
+    userMoved = false
     toolbar.value = {
+      anchorBottom: rect.bottom, anchorX: rect.left + rect.width / 2, anchorY: rect.top,
       show: true,
       x: rect.left + rect.width / 2,
       y: rect.top,
@@ -298,7 +324,7 @@ export function useSelectionToolbar(
 
   /** Open the Define popup (DefinePopup.vue runs the lookup and Explain). */
   function lookupInDictionary() {
-    toolbarDragged.value = false
+    reanchor()
     toolbar.value.mode = 'dictionary'
     toolbar.value.error = null
     agent.recordAction({
@@ -318,7 +344,7 @@ export function useSelectionToolbar(
 
   async function summarizeEntity() {
     if (!document.value || activeEntityId.value == null) return
-    toolbarDragged.value = false
+    reanchor()
     toolbar.value.mode = 'entity'
     toolbar.value.entitySummaryLoading = true
     toolbar.value.entitySummary = null
@@ -343,7 +369,7 @@ export function useSelectionToolbar(
     if (activeEntityId.value == null) return
     const entity = entityById.value.get(activeEntityId.value)
     const prefEntity = entity?.parentId != null ? entityById.value.get(entity.parentId) : entity
-    toolbarDragged.value = false
+    reanchor()
     toolbar.value = {
       ...toolbar.value,
       mode: 'entity-pref',
@@ -378,7 +404,7 @@ export function useSelectionToolbar(
 
   async function openEntityCreate() {
     if (!toolbar.value.chunkId || !document.value) return
-    toolbarDragged.value = false
+    reanchor()
     toolbar.value = {
       ...toolbar.value,
       mode: 'entity-create',
