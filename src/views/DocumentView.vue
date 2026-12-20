@@ -271,6 +271,8 @@ const {
   toolbarRef,
   toolbarStyle,
   activeEntityId,
+  activeParentId,
+  activeEntityInfo,
   onHeaderPointerDown,
   onContentMouseUp,
   onContentClick,
@@ -321,10 +323,18 @@ const {
   goToIssue,
   flashIssue,
   judgeOutcome,
+  highlightSourceCounterparts,
 } = useAlignmentView(document, translations, translationMode, (chunkId) => {
   const chunk = document.value?.chunks.find((c) => c.id === chunkId)
   return !chunk || !viewingOlderDraft(chunk)
 })
+// A clicked entity's mentions are highlighted in the source: highlight their counterparts in the drafts too.
+watch([activeEntityId, activeParentId], async () => {
+  await nextTick()
+  highlightSourceCounterparts(activeEntityId.value == null ? []
+    : [...window.document.querySelectorAll('.entity-underline--highlighted, .entity-underline--highlighted-solo')])
+})
+
 // Opening the Check meaning menu refreshes the server's estimate (the background pass may have aligned more since).
 watch(judgeMenuOpen, (open) => { if (open) void loadJudge() })
 const judgeSnackbar = computed({
@@ -747,7 +757,12 @@ onUnmounted(() => {
                 :class="{ 'aligned-draft--pending': !isAligned(chunk.id) }"
                 :data-chunk-id="chunk.id"
                 title="Click to edit"
-                @click="startEdit(chunk.id)"
+                tabindex="0"
+                role="button"
+                aria-label="Translation draft, word-aligned to the source. Press Enter to edit."
+                @click="startEdit(chunk.id, $event)"
+                @keydown.enter.self.prevent="startEdit(chunk.id)"
+                @keydown.space.self.prevent="startEdit(chunk.id)"
               >{{ translations[chunk.id] }}</div>
 
               <!-- Normal mode: textarea -->
@@ -762,6 +777,7 @@ onUnmounted(() => {
                   @focus="focusedChunkId = chunk.id"
                   @blur="focusedChunkId = null; flushSave(chunk.id); stopEdit(chunk.id)"
                   @input="scheduleSave(chunk.id)"
+                  @keydown.esc="($event.target as HTMLElement).blur()"
                 />
               </template>
 
@@ -910,6 +926,22 @@ onUnmounted(() => {
 
       <!-- Actions mode: just the button row -->
       <v-card v-if="toolbar.mode === 'actions'" elevation="8" rounded="lg" class="pa-1">
+        <div v-if="activeEntityId != null && activeEntityInfo" class="entity-info px-2 pt-1">
+          <span class="entity-info-type">{{ activeEntityInfo.type }}</span>
+          <span v-if="activeEntityInfo.label && activeEntityInfo.label !== toolbar.text">{{ activeEntityInfo.label }}</span>
+          <span v-if="activeEntityInfo.preferredTranslation">→ <strong>{{ activeEntityInfo.preferredTranslation }}</strong></span>
+          <span v-else class="text-medium-emphasis">no preferred translation</span>
+          <span class="text-medium-emphasis">· {{ activeEntityInfo.mentions }} mention{{ activeEntityInfo.mentions === 1 ? '' : 's' }}</span>
+        </div>
+        <div v-if="toolbar.notice" class="toolbar-notice px-2 py-1" role="status">
+          <v-icon size="small" icon="mdi-check" color="success" /> {{ toolbar.notice }}
+        </div>
+        <div v-else-if="toolbar.confirmDelete" class="d-flex align-center ga-1 px-2 py-1" role="alert">
+          <span class="text-body-2">Delete “{{ toolbar.text }}” and all {{ activeEntityInfo?.mentions ?? '' }} of its mentions in this document?</span>
+          <v-btn size="small" variant="text" @click="toolbar.confirmDelete = false">Cancel</v-btn>
+          <v-btn size="small" variant="flat" color="error" :loading="toolbar.loading" @click="deleteEntity">Delete</v-btn>
+        </div>
+        <template v-else>
         <v-btn
           size="small"
           variant="text"
@@ -922,6 +954,8 @@ onUnmounted(() => {
           size="small"
           variant="text"
           prepend-icon="mdi-close-circle-outline"
+          :loading="toolbar.failLoading"
+          title="Mark as not known in your lexicon (for review)"
           @click="markFailed"
         >
           Don't know
@@ -942,7 +976,7 @@ onUnmounted(() => {
           prepend-icon="mdi-translate"
           @click="openPrefTranslation"
         >
-          Set translation
+          {{ activeEntityInfo?.preferredTranslation ? 'Change translation' : 'Set translation' }}
         </v-btn>
         <v-btn
           v-if="activeEntityId == null && toolbar.chunkId != null && !toolbar.selectionOverlapsEntity"
@@ -959,11 +993,12 @@ onUnmounted(() => {
           variant="text"
           color="error"
           prepend-icon="mdi-delete-outline"
-          :loading="toolbar.loading"
           @click="deleteEntity"
         >
           Delete entity
         </v-btn>
+        </template>
+        <div v-if="toolbar.error" class="text-caption text-error px-2 pb-1" role="alert">{{ toolbar.error }}</div>
       </v-card>
 
       <!-- Entity-create mode: create entity from selected text -->
@@ -1353,6 +1388,30 @@ onUnmounted(() => {
   border-color: rgba(var(--v-theme-on-surface), 0.6);
 }
 
+.aligned-draft:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 1px;
+}
+
+.entity-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 0.85rem;
+}
+
+.entity-info-type {
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: rgba(var(--v-theme-on-surface), 0.6);
+}
+
+.toolbar-notice {
+  font-size: 0.85rem;
+}
+
 .aligned-draft--pending {
   border-style: dashed;
 }
@@ -1587,6 +1646,9 @@ onUnmounted(() => {
   text-decoration: underline dashed rgba(var(--v-theme-info), 0.8);
   text-decoration-thickness: 1px;
   text-underline-offset: 3px;
+}
+::highlight(align-entity) {
+  background-color: rgba(var(--v-theme-primary), 0.35);
 }
 ::highlight(align-flash) {
   background-color: rgba(var(--v-theme-warning), 0.55);

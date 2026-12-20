@@ -320,7 +320,7 @@ describe("the document's issue list", () => {
     storedRows = [
       { ...(await storedRow(1, '三本书', 'two books')), classification },
       { ...(await storedRow(2, '三本书', 'two books')), classification }, // stored for an older draft
-    ] as StoredRow[]
+    ] as unknown as StoredRow[]
     const { view } = open(makeDoc([
       { id: 1, src: '三本书', translation: 'two books' },
       { id: 2, src: '三本书', translation: 'three books' },

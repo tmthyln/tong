@@ -532,15 +532,47 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     }
   }
 
-  function startEdit(chunkId: number) {
+  /** Edit a chunk's draft (from a click on the aligned draft: the caret goes where it was clicked; from the keyboard: the end). */
+  function startEdit(chunkId: number, e?: MouseEvent) {
     // A drag-selection inside the draft also ends in a click: keep the selection (and its highlight) instead of editing.
     const sel = window.getSelection()
-    if (sel && !sel.isCollapsed && draftEl(chunkId)?.contains(sel.anchorNode)) return
+    const box = draftEl(chunkId)
+    if (sel && !sel.isCollapsed && box?.contains(sel.anchorNode)) return
+    const caret = e && box && e.detail > 0 ? offsetAtPoint(box, e.clientX, e.clientY) : null
     editingChunkId.value = chunkId
     clearHover()
     nextTick(() => {
-      window.document.querySelector<HTMLTextAreaElement>(`.translation-chunk-input[data-chunk-id="${chunkId}"] textarea`)?.focus()
+      const ta = window.document.querySelector<HTMLTextAreaElement>(`.translation-chunk-input[data-chunk-id="${chunkId}"] textarea`)
+      if (!ta) return
+      ta.focus()
+      if (caret != null) ta.setSelectionRange(caret, caret)
     })
+  }
+
+  /**
+   * Counterparts in the drafts of the source spans given (the mentions of a clicked entity), highlighted like the
+   * mentions themselves; none clears it.
+   */
+  function highlightSourceCounterparts(spans: Element[]) {
+    const ranges: Range[] = []
+    if (on.value) {
+      for (const span of spans) {
+        const box = span.closest<HTMLElement>('.translation-chunk-text[data-chunk-id]')
+        const id = box ? Number(box.dataset.chunkId) : NaN
+        const entry = byChunk.value.get(id)
+        const other = draftEl(id)
+        if (!box || !entry || !other || box.textContent !== entry.src || other.textContent !== entry.tgt) continue
+        const r = window.document.createRange()
+        r.selectNodeContents(span)
+        const a = entry.alignment
+        const words = wordsInRange(a.srcWords, textOffset(box, r.startContainer, r.startOffset), textOffset(box, r.endContainer, r.endOffset))
+        for (const [f, l] of counterpartRuns(a.links, 'src', words)) {
+          const rr = rangeFor(other, a.tgtWords[f]![0], a.tgtWords[l]![1])
+          if (rr) ranges.push(rr)
+        }
+      }
+    }
+    setHighlight('align-entity', ranges)
   }
 
   function stopEdit(chunkId: number) {
@@ -581,6 +613,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     if (indexTimer) clearTimeout(indexTimer)
     if (flashTimer) clearTimeout(flashTimer)
     setHighlight('align-flash', [])
+    setHighlight('align-entity', [])
     if (idleHandle != null) cancelIdle(idleHandle)
     observer?.disconnect()
     window.document.removeEventListener('selectionchange', paintSelection)
@@ -781,5 +814,6 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     stopEdit,
     registerAlignmentSource: registerSource,
     alignInBackground,
+    highlightSourceCounterparts,
   }
 }

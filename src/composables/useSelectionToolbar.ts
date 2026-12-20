@@ -52,6 +52,12 @@ export function useSelectionToolbar(
     createEntityType:         '',
     createEntityLoading:      false,
     selectionOverlapsEntity:  false,
+    /** Delete entity asked for confirmation (it removes every mention in the document). */
+    confirmDelete:            false,
+    /** "Don't know" in progress (separate from `loading`, which is the delete's). */
+    failLoading:              false,
+    /** A short confirmation shown in the toolbar before it closes. */
+    notice:                   null as string | null,
   })
 
   const toolbarDragged = ref(false)
@@ -61,6 +67,23 @@ export function useSelectionToolbar(
   const activeParentId   = ref<number | null>(null)
 
   const agent = useTranslationAgent()
+
+  /** The clicked entity as the toolbar describes it: type, name, preferred translation, mentions in the document. */
+  const activeEntityInfo = computed(() => {
+    if (activeEntityId.value == null) return null
+    const entity = entityById.value.get(activeEntityId.value)
+    if (!entity) return null
+    const parent = entity.parentId != null ? entityById.value.get(entity.parentId) : undefined
+    const chunks = document.value?.chunks ?? []
+    const mentions = chunks.reduce((n, c) => n + c.entities.filter((e) =>
+      entity.parentId != null ? e.parentId === entity.parentId : e.parentId == null && e.extractedText === entity.extractedText).length, 0)
+    return {
+      type: parent?.entityType ?? entity.entityType,
+      label: parent?.label ?? entity.label ?? null,
+      preferredTranslation: parent?.preferredTranslation ?? entity.preferredTranslation ?? null,
+      mentions,
+    }
+  })
 
   const toolbarStyle = computed(() => {
     if (toolbarDragged.value) {
@@ -82,7 +105,7 @@ export function useSelectionToolbar(
   }
 
   function navDrawerRight(): number {
-    const drawer = window.document.querySelector('.v-navigation-drawer')
+    const drawer = window.document.querySelector('.v-navigation-drawer--left')
     return drawer ? drawer.getBoundingClientRect().right : 0
   }
 
@@ -231,8 +254,10 @@ export function useSelectionToolbar(
         entitySummaryLoading: false, entitySummary: null,
         prefTransInput: '', prefTransLoading: false, prefTransQueued: null,
         createEntityTypes: [], createEntityType: '', createEntityLoading: false,
+        confirmDelete: false, failLoading: false, notice: null,
         selectionOverlapsEntity,
       }
+      void reclamp() // the actions row is wider than POPUP_W (up to five buttons)
     }, 0)
   }
 
@@ -263,8 +288,10 @@ export function useSelectionToolbar(
       entitySummaryLoading: false, entitySummary: null,
       prefTransInput: '', prefTransLoading: false, prefTransQueued: null,
       createEntityTypes: [], createEntityType: '', createEntityLoading: false,
-      selectionOverlapsEntity: false,
+      confirmDelete: false, failLoading: false, notice: null,
+        selectionOverlapsEntity: false,
     }
+    void reclamp()
   }
 
   // ── API actions ───────────────────────────────────────────────────────────
@@ -377,23 +404,33 @@ export function useSelectionToolbar(
 
   async function markFailed() {
     if (!toolbar.value.text) return
-    toolbar.value.loading = true
+    toolbar.value.failLoading = true
     toolbar.value.error = null
     try {
       const failedTerm = toolbar.value.text
       const res = await fetch(`/api/lexicon/${encodeURIComponent(failedTerm)}/fail`, { method: 'POST' })
+      if (res.status === 401) throw new Error('Sign in to keep a lexicon')
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       agent.recordAction({ type: 'term_failed', term: failedTerm, at: new Date().toISOString() })
-      toolbar.value.show = false
+      toolbar.value.notice = `“${failedTerm}” marked as not known in your lexicon`
+      const shown = toolbar.value
+      setTimeout(() => { if (toolbar.value === shown && shown.notice) toolbar.value.show = false }, 1600)
     } catch (e) {
       toolbar.value.error = e instanceof Error ? e.message : 'Mark failed'
     } finally {
-      toolbar.value.loading = false
+      toolbar.value.failLoading = false
     }
   }
 
   async function deleteEntity() {
     if (activeEntityId.value == null) return
+    // It removes the entity and every mention of it in the document: ask first.
+    if (!toolbar.value.confirmDelete) {
+      toolbar.value.confirmDelete = true
+      toolbar.value.error = null
+      void reclamp()
+      return
+    }
     const deletedEntityId = activeEntityId.value
     toolbar.value.loading = true
     toolbar.value.error = null
@@ -465,6 +502,7 @@ export function useSelectionToolbar(
     activeEntityId,
     activeEntityText,
     activeParentId,
+    activeEntityInfo,
     onHeaderPointerDown,
     onContentMouseUp,
     onContentClick,
