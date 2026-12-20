@@ -313,11 +313,43 @@ const {
   judgeBusy,
   alignAllProgress,
   startJudge,
+  loadJudge,
   alignInBackground,
+  alignmentMarks,
+  setAlignmentMark,
+  documentIssues,
+  goToIssue,
+  flashIssue,
+  judgeOutcome,
 } = useAlignmentView(document, translations, translationMode, (chunkId) => {
   const chunk = document.value?.chunks.find((c) => c.id === chunkId)
   return !chunk || !viewingOlderDraft(chunk)
 })
+// Opening the Check meaning menu refreshes the server's estimate (the background pass may have aligned more since).
+watch(judgeMenuOpen, (open) => { if (open) void loadJudge() })
+const judgeSnackbar = computed({
+  get: () => judgeOutcome.value != null,
+  set: (v: boolean) => { if (!v) judgeOutcome.value = null },
+})
+/** Chunks with a draft (the meaning check covers these). */
+const draftedChunks = computed(() => document.value?.chunks.filter((c) => (translations.value[c.id] ?? c.translation ?? '').trim()).length ?? 0)
+
+/** Signed in, every drafted chunk aligned and stored, and none with unjudged groups: a run would find nothing. */
+const nothingToJudge = computed(() => {
+  const info = judgeInfo.value
+  return !!info && judgeSignedIn.value && info.estimate.groups === 0 && info.estimate.chunks >= draftedChunks.value
+})
+
+/** Position in the document's issue list (navigation with the header's arrows). */
+const issueCursor = ref(-1)
+watch(() => documentIssues.value.length, () => { issueCursor.value = -1 })
+function stepIssue(delta: number) {
+  const n = documentIssues.value.length
+  if (!n) return
+  issueCursor.value = ((issueCursor.value < 0 && delta < 0 ? 0 : issueCursor.value) + delta + n) % n
+  void goToIssue(documentIssues.value[issueCursor.value]!)
+}
+
 // Human and agent edits are aligned (and stored) automatically; MT drafts only when shown in the alignment view.
 onDraftChanged((chunkId, content) => void alignInBackground(chunkId, content))
 
@@ -519,10 +551,9 @@ onUnmounted(() => {
     </v-alert>
 
     <template v-if="document">
-      <div class="d-flex align-center mb-4">
-        <v-btn icon="mdi-arrow-left" variant="text" to="/library" />
-        <h1 class="text-h4 ml-2">{{ documentTitle }}</h1>
-        <v-spacer />
+      <div class="d-flex align-center mb-4 document-header">
+        <v-btn icon="mdi-arrow-left" variant="text" to="/library" title="Back to the library" />
+        <h1 class="text-h4 ml-2" :title="documentTitle">{{ documentTitle }}</h1>
         <template v-if="documentMode === 'translation'">
           <span v-if="alignmentOn && alignerStatus === 'loading'" class="aligner-status mr-2">
             Loading aligner {{ Math.round(alignerProgress * 100) }}%
@@ -539,6 +570,44 @@ onUnmounted(() => {
           <span v-else-if="alignmentOn && alignmentComputing.size > 0" class="aligner-status mr-2">
             Aligning {{ alignmentComputing.size }} chunk{{ alignmentComputing.size === 1 ? '' : 's' }}…
           </span>
+          <div v-if="alignmentOn && documentIssues.length" class="issue-nav mr-1" role="group" aria-label="Translation issues">
+            <v-btn icon="mdi-chevron-up" size="x-small" variant="text" title="Previous issue" @click="stepIssue(-1)" />
+            <button type="button" class="issue-nav-label" title="Go to the next issue" @click="stepIssue(1)">
+              <v-icon size="14" icon="mdi-alert-outline" />
+              <template v-if="issueCursor >= 0">{{ issueCursor + 1 }}/</template>{{ documentIssues.length }} issue{{ documentIssues.length === 1 ? '' : 's' }}
+            </button>
+            <v-btn icon="mdi-chevron-down" size="x-small" variant="text" title="Next issue" @click="stepIssue(1)" />
+          </div>
+          <v-menu v-if="alignmentOn" :close-on-content-click="false" location="bottom end">
+            <template #activator="{ props }">
+              <v-btn v-bind="props" icon="mdi-format-underline" variant="text" class="mr-1" title="Alignment marks: what they mean, and which to show" />
+            </template>
+            <v-card max-width="380" class="pa-3 marks-card">
+              <div class="text-subtitle-2 mb-1">Alignment marks</div>
+              <div class="text-body-2 text-medium-emphasis mb-2">
+                Hover a word to highlight its counterparts on the other side; select a stretch to highlight all of theirs.
+              </div>
+              <label class="marks-row">
+                <input type="checkbox" aria-label="Show issues" :checked="alignmentMarks.issues" @change="setAlignmentMark('issues', ($event.target as HTMLInputElement).checked)">
+                <span class="mark-sample mark-sample--issue">word</span>
+                <span>Issues: possible mistranslations (Check meaning), numbers or names rendered differently, untranslated text</span>
+              </label>
+              <label class="marks-row">
+                <input type="checkbox" aria-label="Show words with no counterpart" :checked="alignmentMarks.gaps" @change="setAlignmentMark('gaps', ($event.target as HTMLInputElement).checked)">
+                <span class="mark-sample mark-sample--gap">word</span>
+                <span>No counterpart on the other side: possible omission (source) or addition (translation). Often fine.</span>
+              </label>
+              <label class="marks-row">
+                <input type="checkbox" aria-label="Show partial equivalents" :checked="alignmentMarks.partial" @change="setAlignmentMark('partial', ($event.target as HTMLInputElement).checked)">
+                <span class="mark-sample mark-sample--partial">word</span>
+                <span>Partial equivalent: more general or specific, or a nuance lost (after Check meaning)</span>
+              </label>
+              <div class="marks-row marks-row--static">
+                <span class="mark-sample mark-sample--entity">名字</span>
+                <span>Named entity (click for its actions)</span>
+              </div>
+            </v-card>
+          </v-menu>
           <v-menu v-if="alignmentOn" v-model="judgeMenuOpen" :close-on-content-click="false" location="bottom end">
             <template #activator="{ props }">
               <v-btn v-bind="props" icon="mdi-scale-balance" variant="text" class="mr-1" :loading="!!judgeBusy" title="Check meaning: mistranslation judge" />
@@ -554,7 +623,14 @@ onUnmounted(() => {
                 While signed out, alignments are shown but not saved.
               </v-alert>
               <div class="text-body-2 mb-2">
-                <template v-if="judgeLocalEstimate.chunks || !judgeInfo">
+                <template v-if="judgeSignedIn && judgeInfo && nothingToJudge">
+                  All {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? ' has' : 's have' }} been judged. Edit a draft to check it again.
+                </template>
+                <template v-else-if="judgeSignedIn && judgeInfo">
+                  {{ judgeInfo.estimate.groups }} groups to judge in {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? '' : 's' }}
+                  ≈ ${{ judgeInfo.estimate.usd.toFixed(3) }}<template v-if="draftedChunks > judgeInfo.estimate.chunks">, plus {{ draftedChunks - judgeInfo.estimate.chunks }} chunk{{ draftedChunks - judgeInfo.estimate.chunks === 1 ? '' : 's' }} still to align</template>
+                </template>
+                <template v-else-if="judgeLocalEstimate.chunks || !judgeInfo">
                   {{ judgeLocalEstimate.groups }} groups to judge in {{ judgeLocalEstimate.chunks }} chunk{{ judgeLocalEstimate.chunks === 1 ? '' : 's' }} aligned so far
                   ≈ ${{ judgeLocalEstimate.usd.toFixed(3) }}<template v-if="judgeLocalEstimate.pendingChunks">, plus {{ judgeLocalEstimate.pendingChunks }} chunk{{ judgeLocalEstimate.pendingChunks === 1 ? '' : 's' }} still to align</template>
                 </template>
@@ -562,7 +638,7 @@ onUnmounted(() => {
                   {{ judgeInfo.estimate.groups }} groups to judge in {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? '' : 's' }}
                   ≈ ${{ judgeInfo.estimate.usd.toFixed(3) }}
                 </template>
-                (cap ${{ judgeInfo?.capUsd ?? 1 }} per run)
+                <template v-if="!nothingToJudge">(cap ${{ judgeInfo?.capUsd ?? 1 }} per run)</template>
               </div>
               <div v-if="judgeInfo?.run" class="text-caption mb-2">
                 Last run {{ new Date(judgeInfo.run.startedAt).toLocaleString() }}: {{ judgeInfo.run.status }}<template v-if="judgeInfo.run.summary">
@@ -571,7 +647,7 @@ onUnmounted(() => {
                 <template v-if="judgeInfo.run.error"> · {{ judgeInfo.run.error }}</template>
               </div>
               <div v-if="judgeInfo?.error" class="text-caption text-error mb-2">{{ judgeInfo.error }}</div>
-              <v-btn color="primary" size="small" :disabled="!!judgeBusy || !judgeSignedIn" @click="judgeMenuOpen = false; startJudge()">Run</v-btn>
+              <v-btn color="primary" size="small" :disabled="!!judgeBusy || !judgeSignedIn || nothingToJudge" @click="judgeMenuOpen = false; startJudge()">Run</v-btn>
             </v-card>
           </v-menu>
           <v-btn
@@ -700,15 +776,22 @@ onUnmounted(() => {
                 <span v-if="saveStatus[chunk.id] === 'saving'" class="translation-save-status">Saving…</span>
                 <span v-else-if="saveStatus[chunk.id] === 'saved'" class="translation-save-status text-success">Saved</span>
                 <span v-else-if="saveStatus[chunk.id] === 'error'" class="translation-save-status text-error">Error</span>
-                <v-menu v-if="alignmentOn && chunkAlignmentIssues(chunk.id).length" open-on-hover location="top">
+                <v-menu v-if="alignmentOn && chunkAlignmentIssues(chunk.id).length" open-on-hover open-on-click location="top">
                   <template #activator="{ props }">
-                    <v-chip v-bind="props" size="x-small" color="error" variant="tonal" prepend-icon="mdi-alert-outline" class="alignment-issue-chip">
+                    <v-chip v-bind="props" size="x-small" color="error" variant="tonal" prepend-icon="mdi-alert-outline" class="alignment-issue-chip" link>
                       {{ chunkAlignmentIssues(chunk.id).length }} issue{{ chunkAlignmentIssues(chunk.id).length === 1 ? '' : 's' }}
                     </v-chip>
                   </template>
-                  <v-card max-width="420" class="pa-2">
-                    <div v-for="(issue, k) in chunkAlignmentIssues(chunk.id)" :key="k" class="alignment-issue-line">{{ issue.message }}</div>
-                  </v-card>
+                  <v-list density="compact" max-width="420">
+                    <v-list-item
+                      v-for="(issue, k) in chunkAlignmentIssues(chunk.id)"
+                      :key="k"
+                      class="alignment-issue-line"
+                      prepend-icon="mdi-alert-outline"
+                      title="Show these words"
+                      @click="flashIssue(chunk.id, issue)"
+                    >{{ issue.message }}</v-list-item>
+                  </v-list>
                 </v-menu>
                 <div v-if="chunk.availableTranslationDrafts.length > 0" class="translation-draft-label">
                   <v-menu v-model="draftMenuOpen[chunk.id]" location="bottom end">
@@ -805,6 +888,14 @@ onUnmounted(() => {
       </div>
     </div>
   </div>
+
+  <v-snackbar v-model="judgeSnackbar" :color="judgeOutcome?.error ? 'error' : undefined" :timeout="judgeOutcome?.error ? -1 : 8000" location="bottom">
+    {{ judgeOutcome?.text }}
+    <template #actions>
+      <v-btn v-if="!judgeOutcome?.error && documentIssues.length" variant="text" @click="judgeSnackbar = false; stepIssue(1)">Show first</v-btn>
+      <v-btn variant="text" @click="judgeSnackbar = false">Close</v-btn>
+    </template>
+  </v-snackbar>
 
   <!-- ── Selection toolbar (teleported to body) ───────────────────────────── -->
   <Teleport to="body">
@@ -997,6 +1088,24 @@ onUnmounted(() => {
 <style scoped>
 .document-page {
   padding-bottom: 96px !important; /* room to scroll the last passage clear of the agent button */
+}
+
+/* The mode switch, alignment tools and issue navigation stay reachable while scrolling a long document. */
+.document-header {
+  position: sticky;
+  top: var(--v-layout-top, 64px);
+  z-index: 5;
+  background: rgb(var(--v-theme-background));
+  margin: -16px -16px 16px !important;
+  padding: 8px 16px;
+}
+
+.document-header h1 {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .document-content {
@@ -1266,13 +1375,64 @@ onUnmounted(() => {
   border-left: 3px solid rgb(var(--v-theme-error));
 }
 
-.alignment-issue-chip {
-  cursor: default;
-}
-
 .alignment-issue-line {
   font-size: 0.85rem;
-  padding: 2px 4px;
+}
+
+.issue-nav {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 16px;
+  background: rgba(var(--v-theme-error), 0.12);
+  color: rgb(var(--v-theme-error));
+}
+
+.issue-nav-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: inherit;
+  padding: 0 2px;
+}
+
+.marks-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 0.85rem;
+  line-height: 1.35;
+  padding: 4px 0;
+  cursor: pointer;
+}
+
+.marks-row--static {
+  cursor: default;
+  padding-left: 21px;
+}
+
+.mark-sample {
+  flex: none;
+  width: 44px;
+  text-align: center;
+  text-underline-offset: 3px;
+}
+
+.mark-sample--issue {
+  background-color: rgba(var(--v-theme-error), 0.12);
+  text-decoration: underline wavy rgba(var(--v-theme-error), 0.95) 1px;
+}
+
+.mark-sample--gap {
+  text-decoration: underline dotted rgba(var(--v-theme-warning), 0.9) 2px;
+}
+
+.mark-sample--partial {
+  text-decoration: underline dashed rgba(var(--v-theme-info), 0.8) 1px;
+}
+
+.mark-sample--entity {
+  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.45);
 }
 
 /* Selection toolbar */
@@ -1293,9 +1453,13 @@ onUnmounted(() => {
 
 .document-content :deep(.entity-underline) {
   cursor: pointer;
-  text-decoration: underline;
-  text-decoration-style: dotted;
-  text-underline-offset: 5px;
+  /* a hairline border, not an underline: the alignment marks (dotted / dashed / wavy) are underlines */
+  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.45);
+  padding-bottom: 1px;
+}
+
+.document-content :deep(.entity-underline:hover) {
+  border-bottom-color: rgb(var(--v-theme-primary));
 }
 
 .document-content :deep(.entity-underline--highlighted) {
@@ -1423,6 +1587,10 @@ onUnmounted(() => {
   text-decoration: underline dashed rgba(var(--v-theme-info), 0.8);
   text-decoration-thickness: 1px;
   text-underline-offset: 3px;
+}
+::highlight(align-flash) {
+  background-color: rgba(var(--v-theme-warning), 0.55);
+  color: rgb(var(--v-theme-on-surface));
 }
 ::highlight(align-issue) {
   background-color: rgba(var(--v-theme-error), 0.12);

@@ -75,11 +75,11 @@ async function storedRow(chunkId: number, src: string, tgt: string, model = MODE
   return { chunkId, model, sourceHash: await sha256Hex(src), targetHash: await sha256Hex(tgt), alignment: { srcWords, tgtWords, links } }
 }
 
-function open(doc: Document, opts: { translations?: Record<number, string>; active?: boolean } = {}) {
+function open(doc: Document, opts: { translations?: Record<number, string>; active?: boolean; isLatestDraft?: (id: number) => boolean } = {}) {
   const document = ref<Document | null>(doc)
   const translations = ref<Record<number, string>>(opts.translations ?? {})
   const active = ref(opts.active ?? false)
-  const { result, unmount } = mountComposable(() => useAlignmentView(document, translations, active))
+  const { result, unmount } = mountComposable(() => useAlignmentView(document, translations, active, opts.isLatestDraft))
   mounted.push(unmount)
   return { view: result, unmount, document, translations, active }
 }
@@ -298,5 +298,43 @@ describe('drafts saved while the chunk is being aligned', () => {
     await settle()
     expect(fake.calls).toHaveLength(0)
     expect(puts).toHaveLength(0)
+  })
+})
+
+describe('an older draft opened from the history', () => {
+  it('is not what the align-on-open pass stores: the latest draft is', async () => {
+    open(makeDoc([{ id: 1, src: '我有书', translation: 'I have books' }]), {
+      translations: { 1: 'I have a book' }, isLatestDraft: () => false,
+    })
+    runIdle()
+    await settle()
+    expect(puts).toEqual([{ chunkId: 1, sourceText: '我有书', targetText: 'I have books' }])
+  })
+})
+
+describe("the document's issue list", () => {
+  it('includes stored issues of chunks not aligned here, when their draft is unchanged', async () => {
+    storage.set('tong.alignmentView', '1')
+    const issue = { kind: 'number', src: [0], tgt: [0], message: '“三” rendered as “two”' }
+    const classification = { version: 1, groups: [], issues: [issue] }
+    storedRows = [
+      { ...(await storedRow(1, '三本书', 'two books')), classification },
+      { ...(await storedRow(2, '三本书', 'two books')), classification }, // stored for an older draft
+    ] as StoredRow[]
+    const { view } = open(makeDoc([
+      { id: 1, src: '三本书', translation: 'two books' },
+      { id: 2, src: '三本书', translation: 'three books' },
+    ]), { translations: { 1: 'two books', 2: 'three books' }, active: true })
+    await vi.waitFor(() => expect(view.documentIssues.value).toHaveLength(1), { timeout: 3000 })
+    expect(view.documentIssues.value[0]).toEqual({ chunkId: 1, issue })
+  })
+})
+
+describe('alignment marks', () => {
+  it('show issues and gaps by default, and remember what the user turns off', () => {
+    const { view } = open(makeDoc([]))
+    expect(view.alignmentMarks.value).toEqual({ issues: true, gaps: true, partial: false })
+    view.setAlignmentMark('gaps', false)
+    expect(JSON.parse(storage.get('tong.alignmentMarks')!)).toEqual({ issues: true, gaps: false, partial: false })
   })
 })
