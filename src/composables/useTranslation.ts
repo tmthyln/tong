@@ -128,6 +128,7 @@ export function useTranslation(
   }
 
   function scheduleSave(chunkId: number) {
+    delete retranslated.value[chunkId]
     if (saveTimers.value[chunkId]) clearTimeout(saveTimers.value[chunkId])
     delete saveStatus.value[chunkId]
     saveTimers.value[chunkId] = setTimeout(() => {
@@ -180,6 +181,7 @@ export function useTranslation(
   }
 
   async function startCompare(chunk: Chunk, draftIndex: number) {
+    delete retranslated.value[chunk.id]
     const draftNumber = chunk.availableTranslationDrafts[draftIndex - 1]
     if (draftNumber === undefined) return
     const res = await fetch(`/api/library/chunk/${chunk.id}/translation?draft=${draftNumber}`)
@@ -243,6 +245,8 @@ export function useTranslation(
    * as it lands, unless the user is editing that chunk, comparing, or looking at an older draft.
    */
   const retranslating = ref(new Set<number>())
+  /** Chunks whose background retranslation was just shown → the draft index it replaced (for "compare with previous"). */
+  const retranslated = ref<Record<number, number>>({})
   /** chunk id → newest draft number known when the retranslation was queued, and when to give up waiting. */
   const awaitingDraft = new Map<number, { last: number; until: number }>()
   let retranslateTimer: ReturnType<typeof setTimeout> | null = null
@@ -265,10 +269,12 @@ export function useTranslation(
         const { latest } = await res.json() as { latest: { draftNumber: number; content: string; translator: string; dateLastModified: string | null } | null }
         if (!latest || latest.draftNumber <= last) continue
         const wasLatest = !viewingOlderDraft(chunk)
+        const previous = currentDraftIndices.value[id] ?? chunk.availableTranslationDrafts.length
         addDraft(chunk, latest)
         if (wasLatest && id in translations.value && !saveTimers.value[id] && !compareState.value[id] && focusedChunkId.value !== id) {
           translations.value[id] = latest.content
           currentDraftIndices.value[id] = chunk.availableTranslationDrafts.length
+          if (previous > 0) retranslated.value[id] = previous
         }
         awaitingDraft.delete(id)
       } catch { /* offline: try again next time */ }
@@ -306,6 +312,7 @@ export function useTranslation(
     restoreDraft,
     showLatestDraft,
     retranslating,
+    retranslated,
     watchRetranslation,
   }
 }

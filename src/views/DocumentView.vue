@@ -264,6 +264,7 @@ const {
   restoreDraft,
   showLatestDraft,
   retranslating,
+  retranslated,
   watchRetranslation,
 } = useTranslation(document, computeOverview, documentMode)
 
@@ -812,6 +813,10 @@ onUnmounted(() => {
                 <span v-if="shownDraftMeta(chunk).translator" class="translation-draft-label" :title="shownDraftMeta(chunk).translator ?? ''">
                   {{ translatorLabel(shownDraftMeta(chunk).translator, userId) }}<template v-if="shownDraftMeta(chunk).dateLastModified"> · {{ formatDate(shownDraftMeta(chunk).dateLastModified) }}</template>
                 </span>
+                <span v-if="retranslated[chunk.id] && !retranslating.has(chunk.id)" class="translation-save-status">
+                  Retranslated with your preferred term ·
+                  <button type="button" class="inline-link" @click="startCompare(chunk, retranslated[chunk.id]!)">compare with draft {{ retranslated[chunk.id] }}</button>
+                </span>
                 <span v-if="retranslating.has(chunk.id)" class="translation-save-status">
                   <v-progress-circular indeterminate size="12" width="2" class="mr-1" />Retranslating with your preferred term…
                 </span>
@@ -1086,8 +1091,11 @@ onUnmounted(() => {
             autofocus
             @keydown.enter="setPreferredTranslation"
           />
-          <div v-if="toolbar.prefTransQueued != null" class="text-caption text-success mt-2">
-            Saved. {{ toolbar.prefTransQueued }} chunk{{ toolbar.prefTransQueued === 1 ? '' : 's' }} queued for retranslation.
+          <div v-if="toolbar.prefTransQueued != null" class="text-caption text-success mt-2" role="status">
+            Saved. Retranslating {{ toolbar.prefTransQueued }} passage{{ toolbar.prefTransQueued === 1 ? '' : 's' }}; each new draft appears when it is ready.
+          </div>
+          <div v-else class="text-caption text-medium-emphasis mt-2">
+            Saving retranslates the passage{{ (activeEntityInfo?.mentions ?? 0) === 1 ? '' : 's' }} that mention{{ (activeEntityInfo?.mentions ?? 0) === 1 ? 's' : '' }} it with this term, as new AI drafts. Earlier drafts, yours included, stay in the draft history.
           </div>
           <div v-if="toolbar.error" class="text-caption text-error mt-2">{{ toolbar.error }}</div>
         </div>
@@ -1324,6 +1332,13 @@ onUnmounted(() => {
 .draft-picker-trigger:focus-visible {
   background: rgba(var(--v-theme-on-surface), 0.08);
   color: rgba(var(--v-theme-on-surface), 0.87);
+}
+
+.inline-link {
+  color: rgb(var(--v-theme-primary));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font: inherit;
 }
 
 .draft-history-preview {

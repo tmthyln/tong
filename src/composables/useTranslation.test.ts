@@ -192,6 +192,7 @@ describe('draft history', () => {
     expect(t.retranslating.value).toEqual(new Set())
     expect(t.translations.value[7]).toBe('retranslated 7')
     expect(t.currentDraftIndices.value[7]).toBe(3)
+    expect(t.retranslated.value).toEqual({ 7: 2 }) // "compare with draft 2"
     expect(chunk.translationTranslator).toBe('ai:gemma4')
     expect(t.translations.value[8]).toBe('I have a book') // being edited: the new draft waits in the history
   })
