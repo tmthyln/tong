@@ -122,3 +122,77 @@ describe('a draft the user saves', () => {
     expect(changes).toEqual([[7, 'I have books']]) // the retry succeeded
   })
 })
+
+describe('draft history', () => {
+  /** Chunk 7 with drafts 1 (MT) and 2 (the user's own), draft 2 on screen. */
+  async function withTwoDrafts() {
+    const o = open()
+    const chunk = o.document.value!.chunks[0]!
+    chunk.availableTranslationDrafts = [1, 2]
+    chunk.translationDrafts = [
+      { draftNumber: 1, translator: 'mt:google', dateLastModified: '2026-12-01T00:00:00Z', preview: 'I have a book' },
+      { draftNumber: 2, translator: 'user:tester', dateLastModified: '2026-12-02T00:00:00Z', preview: 'I own a book' },
+    ]
+    await nextTick()
+    o.t.currentDraftIndices.value[7] = 2
+    return { ...o, chunk }
+  }
+  const putBody = () => JSON.parse(String(vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === 'PUT')![1]!.body))
+
+  it('saves with the draft the edit started from, so an older draft never overwrites the latest', async () => {
+    const { t, chunk } = await withTwoDrafts()
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ content: 'I have a book' })))
+    await t.loadDraft(chunk, 1)
+    expect(t.viewingOlderDraft(chunk)).toBe(true)
+    expect(t.shownDraftMeta(chunk).translator).toBe('mt:google')
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ draftNumber: 3, translator: 'user:tester', dateLastModified: '2026-12-17T00:00:00Z', created: true })))
+    t.translations.value[7] = 'I have one book'
+    t.scheduleSave(7)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(putBody()).toEqual({ content: 'I have one book', baseDraft: 1 })
+    expect(chunk.availableTranslationDrafts).toEqual([1, 2, 3])
+    expect(t.currentDraftIndices.value[7]).toBe(3)
+    expect(t.viewingOlderDraft(chunk)).toBe(false)
+    expect(chunk.translationDrafts!.at(-1)).toMatchObject({ draftNumber: 3, translator: 'user:tester', preview: 'I have one book' })
+  })
+
+  it('restores an older draft as a new latest draft', async () => {
+    const { t, chunk } = await withTwoDrafts()
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ content: 'I have a book' })))
+    await t.loadDraft(chunk, 1)
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ draftNumber: 3, translator: 'user:tester', dateLastModified: '2026-12-17T00:00:00Z', created: true })))
+    t.restoreDraft(chunk)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(putBody()).toEqual({ content: 'I have a book', baseDraft: 1 })
+    expect(t.currentDraftIndices.value[7]).toBe(3)
+  })
+
+  it('saves edits made in compare mode', async () => {
+    const { t, chunk } = await withTwoDrafts()
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ content: 'I have a book' })))
+    await t.startCompare(chunk, 1)
+    t.onDiffInput(7, { target: { textContent: 'I own one book' } } as unknown as Event)
+    t.exitCompare(7)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(putBody()).toEqual({ content: 'I own one book', baseDraft: 2 })
+  })
+
+  it('shows a retranslated draft when it lands, unless the user is editing that chunk', async () => {
+    const { t, chunk } = await withTwoDrafts()
+    vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({ latest: null })))
+    t.watchRetranslation([7, 8])
+    t.focusedChunkId.value = 8
+    expect(t.retranslating.value).toEqual(new Set([7, 8]))
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(t.retranslating.value).toEqual(new Set([7, 8]))
+    vi.mocked(fetch).mockImplementation(async (url) => new Response(JSON.stringify({
+      latest: { draftNumber: 3, content: `retranslated ${String(url).includes('/7/') ? 7 : 8}`, translator: 'ai:gemma4', dateLastModified: '2026-12-17T00:00:00Z' },
+    })))
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(t.retranslating.value).toEqual(new Set())
+    expect(t.translations.value[7]).toBe('retranslated 7')
+    expect(t.currentDraftIndices.value[7]).toBe(3)
+    expect(chunk.translationTranslator).toBe('ai:gemma4')
+    expect(t.translations.value[8]).toBe('I have a book') // being edited: the new draft waits in the history
+  })
+})

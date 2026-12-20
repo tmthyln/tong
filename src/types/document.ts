@@ -31,6 +31,16 @@ export interface Chunk {
   translationTranslator: string | null
   translationDateLastModified: string | null
   availableTranslationDrafts: number[]
+  /** Who wrote each draft and when (same order as availableTranslationDrafts; absent from older servers). */
+  translationDrafts?: DraftMeta[]
+}
+
+/** One translation draft in a chunk's history (GET /api/library/chunk/:id/drafts). */
+export interface DraftMeta {
+  draftNumber: number
+  translator: string
+  dateLastModified: string | null
+  preview: string
 }
 
 export interface Relationship {

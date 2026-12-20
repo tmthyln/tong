@@ -39,6 +39,13 @@ import {
 
 const libraryRoutes = new Hono<{ Bindings: Env }>()
 
+/** One translation draft as the draft history shows it: who wrote it, when, and its opening words. */
+export interface DraftMeta { draftNumber: number; translator: string; dateLastModified: string | null; preview: string }
+type DraftMetaRow = { draft_number: number; translator: string; date_last_modified: string | null; preview: string }
+const DRAFT_META_COLUMNS = 'draft_number, translator, date_last_modified, substr(content, 1, 120) AS preview'
+const draftMeta = (r: DraftMetaRow): DraftMeta =>
+  ({ draftNumber: r.draft_number, translator: r.translator, dateLastModified: r.date_last_modified, preview: r.preview })
+
 export interface FolderAffinityRow {
   id: number
   parent_id: number | null
@@ -751,6 +758,7 @@ libraryRoutes.get('/document/:id', async (c) => {
   // Fetch latest translation draft and all available draft numbers for each chunk
   const translationsByChunkId: Record<number, { content: string; draftNumber: number; translator: string; dateLastModified: string | null }> = {}
   const availableDraftsByChunkId: Record<number, number[]> = {}
+  const draftsByChunkId: Record<number, DraftMeta[]> = {}
   if (chunkIds.length > 0) {
     const [latestResult, allDraftsResult] = await Promise.all([
       c.env.DB.prepare(
@@ -763,13 +771,13 @@ libraryRoutes.get('/document/:id', async (c) => {
         .bind(id)
         .all<{ text_chunk_id: number; content: string; draft_number: number; translator: string; date_last_modified: string | null }>(),
       c.env.DB.prepare(
-        `SELECT text_chunk_id, draft_number
+        `SELECT text_chunk_id, ${DRAFT_META_COLUMNS}
          FROM translation_chunk
          WHERE text_chunk_id IN (SELECT id FROM text_chunk WHERE source_document_id = ?)
          ORDER BY draft_number`
       )
         .bind(id)
-        .all<{ text_chunk_id: number; draft_number: number }>(),
+        .all<DraftMetaRow & { text_chunk_id: number }>(),
     ])
 
     for (const row of latestResult.results) {
@@ -778,6 +786,7 @@ libraryRoutes.get('/document/:id', async (c) => {
     for (const row of allDraftsResult.results) {
       if (!availableDraftsByChunkId[row.text_chunk_id]) availableDraftsByChunkId[row.text_chunk_id] = []
       availableDraftsByChunkId[row.text_chunk_id].push(row.draft_number)
+      ;(draftsByChunkId[row.text_chunk_id] ??= []).push(draftMeta(row))
     }
   }
 
@@ -796,6 +805,7 @@ libraryRoutes.get('/document/:id', async (c) => {
     translationTranslator: translationsByChunkId[chunk.id]?.translator ?? null,
     translationDateLastModified: translationsByChunkId[chunk.id]?.dateLastModified ?? null,
     availableTranslationDrafts: availableDraftsByChunkId[chunk.id] ?? [],
+    translationDrafts: draftsByChunkId[chunk.id] ?? [],
   }))
 
   return c.json({
@@ -882,6 +892,24 @@ libraryRoutes.get('/chunk/:chunkId/translation', async (c) => {
   return c.json({ content: row.content })
 })
 
+// GET /api/library/chunk/:chunkId/drafts
+// Every draft of a chunk's translation (who, when, a preview) and the latest draft's content — the draft history menu,
+// and how an open document picks up drafts written in the background (term-preference retranslation).
+libraryRoutes.get('/chunk/:chunkId/drafts', async (c) => {
+  const chunkId = parseInt(c.req.param('chunkId'), 10)
+  if (isNaN(chunkId)) return c.json({ error: 'Invalid chunk ID' }, 400)
+  const { results } = await c.env.DB.prepare(
+    `SELECT ${DRAFT_META_COLUMNS}, content FROM translation_chunk WHERE text_chunk_id = ? ORDER BY draft_number`
+  )
+    .bind(chunkId)
+    .all<DraftMetaRow & { content: string }>()
+  const last = results[results.length - 1]
+  return c.json({
+    drafts: results.map(draftMeta),
+    latest: last ? { draftNumber: last.draft_number, content: last.content, translator: last.translator, dateLastModified: last.date_last_modified } : null,
+  })
+})
+
 libraryRoutes.put('/chunk/:chunkId/translation', async (c) => {
   const userId = getUserId(c)
   if (userType(userId) === 'public') {
@@ -893,7 +921,9 @@ libraryRoutes.put('/chunk/:chunkId/translation', async (c) => {
     return c.json({ error: 'Invalid chunk ID' }, 400)
   }
 
-  const body = await c.req.json<{ content: string }>()
+  // baseDraft: the draft number the edit started from. Editing an older draft (or restoring one) must not overwrite
+  // the latest draft, even the user's own: it becomes a new draft.
+  const body = await c.req.json<{ content: string; baseDraft?: number | null }>()
   if (typeof body.content !== 'string') {
     return c.json({ error: 'content is required' }, 400)
   }
@@ -909,7 +939,8 @@ libraryRoutes.put('/chunk/:chunkId/translation', async (c) => {
   let draftNumber: number
   let created: boolean
 
-  if (!latest || latest.translator.startsWith('ai:') || latest.translator.startsWith('mt:')) {
+  const fromOlderDraft = latest != null && typeof body.baseDraft === 'number' && body.baseDraft !== latest.draft_number
+  if (!latest || fromOlderDraft || latest.translator !== userId) {
     draftNumber = latest ? latest.draft_number + 1 : 1
     await c.env.DB.prepare(
       `INSERT INTO translation_chunk (text_chunk_id, draft_number, content, translator, date_created, date_last_modified)

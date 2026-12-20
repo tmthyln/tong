@@ -1,10 +1,24 @@
 import { ref, computed, watch, onUnmounted, nextTick } from 'vue'
 import type { Ref } from 'vue'
 import { diffWords } from 'diff'
-import type { Chunk, Document } from '../types/document'
+import type { Chunk, Document, DraftMeta } from '../types/document'
 import { useTranslationAgent } from './useTranslationAgent'
 
 type DocumentMode = 'reading' | 'translation' | 'reader'
+
+/** A translator id as people read it: you, the AI or MT model, or another user's name. */
+export function translatorLabel(translator: string | null | undefined, me: string | null | undefined): string {
+  if (!translator) return ''
+  if (translator === me) return 'You'
+  if (translator === 'ai:agent') return 'Translation agent'
+  if (translator.startsWith('ai:')) return `AI (${translator.slice(3)})`
+  if (translator.startsWith('mt:')) return `MT (${translator.slice(3)})`
+  return translator.replace(/^(user|test):/, '')
+}
+
+/** How long an open document keeps checking for drafts retranslated in the background (term preferences). */
+const RETRANSLATE_POLL_MS = 4000
+const RETRANSLATE_TIMEOUT_MS = 3 * 60_000
 
 interface CompareEntry {
   draftIndex: number
@@ -44,14 +58,49 @@ export function useTranslation(
     }
   }
 
+  /** The draft number on screen for a chunk (the latest unless an older one was opened from the history). */
+  function shownDraftNumber(chunk: Chunk): number | null {
+    return chunk.availableTranslationDrafts[(currentDraftIndices.value[chunk.id] ?? 0) - 1] ?? null
+  }
+
+  /** Who wrote the draft on screen and when. */
+  function shownDraftMeta(chunk: Chunk): { translator: string | null; dateLastModified: string | null } {
+    const n = shownDraftNumber(chunk)
+    const meta = chunk.translationDrafts?.find((d) => d.draftNumber === n)
+    if (meta) return meta
+    return { translator: chunk.translationTranslator, dateLastModified: chunk.translationDateLastModified }
+  }
+
+  /** An older draft is on screen (opened from the history); saving it makes it the newest draft. */
+  function viewingOlderDraft(chunk: Chunk): boolean {
+    const n = chunk.availableTranslationDrafts.length
+    return n > 0 && (currentDraftIndices.value[chunk.id] ?? n) < n
+  }
+
+  /** Record a draft written for `chunk` (saved, accepted from the agent, retranslated) as its newest. */
+  function addDraft(chunk: Chunk, d: { draftNumber: number; translator: string; dateLastModified: string | null; content: string }) {
+    const meta: DraftMeta = { draftNumber: d.draftNumber, translator: d.translator, dateLastModified: d.dateLastModified, preview: d.content.slice(0, 120) }
+    if (!chunk.availableTranslationDrafts.includes(d.draftNumber)) chunk.availableTranslationDrafts.push(d.draftNumber)
+    const list = (chunk.translationDrafts ??= [])
+    const i = list.findIndex((x) => x.draftNumber === d.draftNumber)
+    if (i >= 0) list[i] = meta
+    else list.push(meta)
+    chunk.translation = d.content
+    chunk.translationDraftNumber = d.draftNumber
+    chunk.translationTranslator = d.translator
+    chunk.translationDateLastModified = d.dateLastModified
+  }
+
   async function saveTranslation(chunkId: number) {
     saveStatus.value[chunkId] = 'saving'
     const content = translations.value[chunkId] ?? ''
+    const chunk = document.value?.chunks.find(c => c.id === chunkId)
     try {
       const res = await fetch(`/api/library/chunk/${chunkId}/translation`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content }),
+        // the draft the edit started from: an older one is saved as a new draft, never over the latest
+        body: JSON.stringify({ content, baseDraft: chunk ? shownDraftNumber(chunk) : null }),
       })
       if (res.status === 401) {
         delete saveStatus.value[chunkId]
@@ -60,14 +109,9 @@ export function useTranslation(
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json() as { draftNumber: number; translator: string; dateLastModified: string; created: boolean }
 
-      const chunk = document.value?.chunks.find(c => c.id === chunkId)
       if (chunk) {
-        chunk.translationTranslator = data.translator
-        chunk.translationDateLastModified = data.dateLastModified
-        if (data.created) {
-          chunk.availableTranslationDrafts.push(data.draftNumber)
-          currentDraftIndices.value[chunkId] = chunk.availableTranslationDrafts.length
-        }
+        addDraft(chunk, { ...data, content })
+        currentDraftIndices.value[chunkId] = chunk.availableTranslationDrafts.indexOf(data.draftNumber) + 1
       }
       computeOverview()
 
@@ -87,7 +131,6 @@ export function useTranslation(
   }
 
   function scheduleSave(chunkId: number) {
-    if (compareState.value[chunkId]) return
     if (saveTimers.value[chunkId]) clearTimeout(saveTimers.value[chunkId])
     delete saveStatus.value[chunkId]
     saveTimers.value[chunkId] = setTimeout(() => {
@@ -157,6 +200,19 @@ export function useTranslation(
     const el = diffEditorRefs[chunkId]
     if (el) translations.value[chunkId] = el.textContent ?? ''
     delete compareState.value[chunkId]
+    flushSave(chunkId) // edits made in the diff editor
+  }
+
+  /** Make the older draft on screen the newest draft (a copy: the history keeps every draft). */
+  function restoreDraft(chunk: Chunk) {
+    if (saveTimers.value[chunk.id]) clearTimeout(saveTimers.value[chunk.id])
+    delete saveTimers.value[chunk.id]
+    void saveTranslation(chunk.id)
+  }
+
+  /** Leave an older draft for the newest one. */
+  function showLatestDraft(chunk: Chunk) {
+    void loadDraft(chunk, chunk.availableTranslationDrafts.length)
   }
 
   function onDiffInput(chunkId: number, event: Event) {
@@ -176,10 +232,7 @@ export function useTranslation(
   const offDraftApplied = onDraftApplied((d) => {
     const chunk = document.value?.id === d.documentId ? document.value.chunks.find(c => c.id === d.chunkId) : undefined
     if (!chunk) return
-    if (!chunk.availableTranslationDrafts.includes(d.draftNumber)) chunk.availableTranslationDrafts.push(d.draftNumber)
-    chunk.translation = d.content
-    chunk.translationTranslator = d.translator
-    chunk.translationDateLastModified = d.dateLastModified
+    addDraft(chunk, d)
     if (d.chunkId in translations.value && !saveTimers.value[d.chunkId] && !compareState.value[d.chunkId]) {
       translations.value[d.chunkId] = d.content
       currentDraftIndices.value[d.chunkId] = chunk.availableTranslationDrafts.indexOf(d.draftNumber) + 1
@@ -188,7 +241,48 @@ export function useTranslation(
     for (const fn of draftChangeListeners) fn(d.chunkId, d.content)
   })
 
+  /**
+   * Chunks being retranslated in the background (a preferred term was set): poll their drafts and show each new one
+   * as it lands, unless the user is editing that chunk, comparing, or looking at an older draft.
+   */
+  const retranslating = ref(new Set<number>())
+  /** chunk id → newest draft number known when the retranslation was queued, and when to give up waiting. */
+  const awaitingDraft = new Map<number, { last: number; until: number }>()
+  let retranslateTimer: ReturnType<typeof setTimeout> | null = null
+  function watchRetranslation(chunkIds: number[]) {
+    for (const id of chunkIds) {
+      const chunk = document.value?.chunks.find(c => c.id === id)
+      if (chunk) awaitingDraft.set(id, { last: Math.max(0, ...chunk.availableTranslationDrafts), until: Date.now() + RETRANSLATE_TIMEOUT_MS })
+    }
+    retranslating.value = new Set(awaitingDraft.keys())
+    if (!retranslateTimer && awaitingDraft.size) retranslateTimer = setTimeout(pollRetranslation, RETRANSLATE_POLL_MS)
+  }
+  async function pollRetranslation() {
+    retranslateTimer = null
+    for (const [id, { last, until }] of awaitingDraft) {
+      const chunk = document.value?.chunks.find(c => c.id === id)
+      if (!chunk || Date.now() > until) { awaitingDraft.delete(id); continue }
+      try {
+        const res = await fetch(`/api/library/chunk/${id}/drafts`)
+        if (!res.ok) continue
+        const { latest } = await res.json() as { latest: { draftNumber: number; content: string; translator: string; dateLastModified: string | null } | null }
+        if (!latest || latest.draftNumber <= last) continue
+        const wasLatest = !viewingOlderDraft(chunk)
+        addDraft(chunk, latest)
+        if (wasLatest && id in translations.value && !saveTimers.value[id] && !compareState.value[id] && focusedChunkId.value !== id) {
+          translations.value[id] = latest.content
+          currentDraftIndices.value[id] = chunk.availableTranslationDrafts.length
+        }
+        awaitingDraft.delete(id)
+      } catch { /* offline: try again next time */ }
+    }
+    retranslating.value = new Set(awaitingDraft.keys())
+    computeOverview()
+    if (awaitingDraft.size) retranslateTimer = setTimeout(pollRetranslation, RETRANSLATE_POLL_MS)
+  }
+
   onUnmounted(() => {
+    if (retranslateTimer) clearTimeout(retranslateTimer)
     offDraftApplied()
     for (const timer of Object.values(saveTimers.value)) clearTimeout(timer)
   })
@@ -209,5 +303,12 @@ export function useTranslation(
     exitCompare,
     onDiffInput,
     onDraftChanged,
+    shownDraftNumber,
+    shownDraftMeta,
+    viewingOlderDraft,
+    restoreDraft,
+    showLatestDraft,
+    retranslating,
+    watchRetranslation,
   }
 }

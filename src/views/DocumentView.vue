@@ -5,7 +5,7 @@ import { useLocalStorage } from '@vueuse/core'
 import { marked } from 'marked'
 import DefinePopup from '../components/dictionary/DefinePopup.vue'
 import { useUser } from '../composables/useUser'
-import { useTranslation } from '../composables/useTranslation'
+import { useTranslation, translatorLabel } from '../composables/useTranslation'
 import { useSelectionToolbar } from '../composables/useSelectionToolbar'
 import { useTranslationAgent } from '../composables/useTranslationAgent'
 import { useAlignmentView } from '../composables/useAlignmentView'
@@ -256,7 +256,15 @@ const {
   exitCompare,
   onDiffInput,
   onDraftChanged,
+  shownDraftMeta,
+  viewingOlderDraft,
+  restoreDraft,
+  showLatestDraft,
+  retranslating,
+  watchRetranslation,
 } = useTranslation(document, computeOverview, documentMode)
+
+const formatDate = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString() : '')
 
 const {
   toolbar,
@@ -276,7 +284,7 @@ const {
   createEntity,
   deleteEntity,
   markFailed,
-} = useSelectionToolbar(document, entityById, fetchDocument)
+} = useSelectionToolbar(document, entityById, fetchDocument, watchRetranslation)
 
 const judgeMenuOpen = ref(false)
 
@@ -306,7 +314,10 @@ const {
   alignAllProgress,
   startJudge,
   alignInBackground,
-} = useAlignmentView(document, translations, translationMode)
+} = useAlignmentView(document, translations, translationMode, (chunkId) => {
+  const chunk = document.value?.chunks.find((c) => c.id === chunkId)
+  return !chunk || !viewingOlderDraft(chunk)
+})
 // Human and agent edits are aligned (and stored) automatically; MT drafts only when shown in the alignment view.
 onDraftChanged((chunkId, content) => void alignInBackground(chunkId, content))
 
@@ -620,6 +631,14 @@ onUnmounted(() => {
               v-html="renderChunk(chunk)"
             />
             <div v-if="documentMode === 'translation'" class="translation-chunk-input" :data-chunk-id="chunk.id">
+              <!-- An older draft opened from the history -->
+              <div v-if="viewingOlderDraft(chunk) && !compareState[chunk.id]" class="older-draft-bar" role="status">
+                <v-icon size="small" icon="mdi-history" />
+                <span>Viewing older draft {{ currentDraftIndices[chunk.id] }} of {{ chunk.availableTranslationDrafts.length }}. Edits are saved as a new draft.</span>
+                <v-spacer />
+                <v-btn size="x-small" variant="text" @click="restoreDraft(chunk)">Restore as latest</v-btn>
+                <v-btn size="x-small" variant="text" @click="showLatestDraft(chunk)">Back to latest</v-btn>
+              </div>
               <!-- Compare mode: side-by-side diff -->
               <template v-if="compareState[chunk.id]">
                 <div class="diff-view">
@@ -668,9 +687,12 @@ onUnmounted(() => {
               </template>
 
               <!-- Below-box meta row -->
-              <div v-if="chunk.availableTranslationDrafts.length > 0 || chunk.translationTranslator || saveStatus[chunk.id] || (alignmentOn && chunkAlignmentIssues(chunk.id).length)" class="translation-meta-row">
-                <span v-if="chunk.translationTranslator" class="translation-draft-label">
-                  {{ chunk.translationTranslator }}<template v-if="chunk.translationDateLastModified"> · {{ new Date(chunk.translationDateLastModified).toLocaleDateString() }}</template>
+              <div v-if="chunk.availableTranslationDrafts.length > 0 || chunk.translationTranslator || saveStatus[chunk.id] || retranslating.has(chunk.id) || (alignmentOn && chunkAlignmentIssues(chunk.id).length)" class="translation-meta-row">
+                <span v-if="shownDraftMeta(chunk).translator" class="translation-draft-label" :title="shownDraftMeta(chunk).translator ?? ''">
+                  {{ translatorLabel(shownDraftMeta(chunk).translator, userId) }}<template v-if="shownDraftMeta(chunk).dateLastModified"> · {{ formatDate(shownDraftMeta(chunk).dateLastModified) }}</template>
+                </span>
+                <span v-if="retranslating.has(chunk.id)" class="translation-save-status">
+                  <v-progress-circular indeterminate size="12" width="2" class="mr-1" />Retranslating with your preferred term…
                 </span>
                 <span v-if="saveStatus[chunk.id] === 'saving'" class="translation-save-status">Saving…</span>
                 <span v-else-if="saveStatus[chunk.id] === 'saved'" class="translation-save-status text-success">Saved</span>
@@ -686,32 +708,40 @@ onUnmounted(() => {
                   </v-card>
                 </v-menu>
                 <div v-if="chunk.availableTranslationDrafts.length > 0" class="translation-draft-label">
-                  Draft
-                  <v-menu v-model="draftMenuOpen[chunk.id]">
+                  <v-menu v-model="draftMenuOpen[chunk.id]" location="bottom end">
                     <template #activator="{ props }">
-                      <span v-bind="props" class="draft-picker-trigger">{{ currentDraftIndices[chunk.id] }}</span>
+                      <button v-bind="props" type="button" class="draft-picker-trigger" :title="'Draft history'">
+                        <v-icon size="14" icon="mdi-history" />
+                        Draft {{ currentDraftIndices[chunk.id] }} of {{ chunk.availableTranslationDrafts.length }}
+                      </button>
                     </template>
-                    <v-list density="compact" nav>
+                    <v-list density="compact" nav max-width="460">
                       <v-list-item
                         v-for="i in chunk.availableTranslationDrafts.length"
                         :key="i"
                         :active="currentDraftIndices[chunk.id] === i"
+                        class="draft-history-item"
                         @click="loadDraft(chunk, i); draftMenuOpen[chunk.id] = false"
                       >
-                        <v-list-item-title>Draft {{ i }}</v-list-item-title>
+                        <v-list-item-title>
+                          Draft {{ i }}<span v-if="i === chunk.availableTranslationDrafts.length" class="text-medium-emphasis"> (latest)</span>
+                          <template v-if="chunk.translationDrafts?.[i - 1]">
+                            <span class="text-medium-emphasis"> · {{ translatorLabel(chunk.translationDrafts[i - 1]!.translator, userId) }}<template v-if="chunk.translationDrafts[i - 1]!.dateLastModified"> · {{ formatDate(chunk.translationDrafts[i - 1]!.dateLastModified) }}</template></span>
+                          </template>
+                        </v-list-item-title>
+                        <v-list-item-subtitle v-if="chunk.translationDrafts?.[i - 1]?.preview" class="draft-history-preview">{{ chunk.translationDrafts[i - 1]!.preview }}</v-list-item-subtitle>
                         <template #append>
                           <v-btn
                             icon="mdi-compare"
                             size="x-small"
                             variant="text"
-                            title="Compare"
+                            :title="`Compare draft ${i} with the draft on screen`"
                             @click.stop="startCompare(chunk, i)"
                           />
                         </template>
                       </v-list-item>
                     </v-list>
                   </v-menu>
-                  of {{ chunk.availableTranslationDrafts.length }}
                 </div>
               </div>
             </div>
@@ -1084,8 +1114,33 @@ onUnmounted(() => {
 
 .draft-picker-trigger {
   cursor: pointer;
-  text-decoration: underline dotted;
-  text-underline-offset: 2px;
+  color: inherit;
+  font: inherit;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.draft-picker-trigger:hover,
+.draft-picker-trigger:focus-visible {
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  color: rgba(var(--v-theme-on-surface), 0.87);
+}
+
+.draft-history-preview {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.older-draft-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  padding: 2px 4px 2px 8px;
+  margin-bottom: 4px;
+  border-radius: 4px;
+  background: rgba(var(--v-theme-info), 0.12);
 }
 
 .diff-view {

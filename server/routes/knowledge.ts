@@ -264,7 +264,8 @@ knowledgeRoutes.patch('/entity/:id/preferred-translation', async (c) => {
     chunkIds = entity.source_chunk_id != null ? [entity.source_chunk_id] : []
   }
 
-  if (chunkIds.length > 0 && documentId != null && termText) {
+  const queued = chunkIds.length > 0 && documentId != null && termText ? chunkIds : []
+  if (queued.length > 0) {
     const preferredTerms = [{ text: termText, translation: preferredTranslation }]
     c.executionCtx.waitUntil(
       Promise.all(
@@ -274,13 +275,13 @@ knowledgeRoutes.patch('/entity/:id/preferred-translation', async (c) => {
             .bind(chunkId)
             .first<{ content: string }>()
           if (!row) return
-          await retranslateChunkWithTermPreferences(chunkId, documentId, row.content, preferredTerms, c.env)
+          await retranslateChunkWithTermPreferences(chunkId, documentId!, row.content, preferredTerms, c.env)
         })
       )
     )
   }
 
-  return c.json({ queued: chunkIds.length })
+  return c.json({ queued: queued.length, chunkIds: queued })
 })
 
 // DELETE /api/knowledge/entity/:id

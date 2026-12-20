@@ -27,6 +27,8 @@ export function useSelectionToolbar(
   document: Ref<Document | null>,
   entityById: ComputedRef<Map<number, Entity>>,
   onEntityCreated: () => Promise<void>,
+  /** A preferred translation was saved and these chunks are being retranslated in the background. */
+  onRetranslationQueued: (chunkIds: number[]) => void = () => {},
 ) {
   const toolbarRef = ref<HTMLElement | null>(null)
   const toolbar = ref({
@@ -337,8 +339,9 @@ export function useSelectionToolbar(
         body: JSON.stringify({ preferredTranslation: toolbar.value.prefTransInput.trim() }),
       })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = await res.json() as { queued: number }
+      const data = await res.json() as { queued: number; chunkIds?: number[] }
       toolbar.value.prefTransQueued = data.queued
+      if (data.chunkIds?.length) onRetranslationQueued(data.chunkIds)
     } catch (e) {
       toolbar.value.error = e instanceof Error ? e.message : 'Save failed'
     } finally {

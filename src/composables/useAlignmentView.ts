@@ -59,7 +59,12 @@ interface StoredRow {
   classification?: AlignmentClassification | null
 }
 
-export function useAlignmentView(document: Ref<Document | null>, translations: Ref<Record<number, string>>, active: Ref<boolean>) {
+/**
+ * `isLatestDraft(chunkId)`: whether the chunk shows its newest draft. An older draft opened from the history is aligned
+ * for the view but never stored: the stored alignment (one per chunk) is what Check meaning judges.
+ */
+export function useAlignmentView(document: Ref<Document | null>, translations: Ref<Record<number, string>>, active: Ref<boolean>,
+  isLatestDraft: (chunkId: number) => boolean = () => true) {
   const aligner = useAligner()
   const enabled = ref(readStored())
   const editingChunkId = ref<number | null>(null)
@@ -191,14 +196,16 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         // Re-send when the stored copy is missing (stored before migration 0023 added texts) or out of date, so the
         // server's classification, the meaning check and agent follow-up see the same. No re-alignment needed.
         const stale = !row.classification || JSON.stringify(row.classification.issues) !== JSON.stringify(fresh.issues)
-        if (stale && signedIn.value) save(id, src, tgt, sh, th, alignment)
+        if (stale && signedIn.value && isLatestDraft(id)) save(id, src, tgt, sh, th, alignment)
       } else {
         const alignment = await aligner.align(src, tgt)
         // deterministic classification right away; the server's (authoritative, same library) replaces it once stored
         await setEntry(id, { src, tgt, alignment, classification: classifyLocally(id, src, tgt, alignment) })
-        stored.set(id, { chunkId: id, model: alignment.model, sourceHash: sh, targetHash: th,
-          alignment: { srcWords: alignment.srcWords, tgtWords: alignment.tgtWords, links: alignment.links } })
-        if (signedIn.value) save(id, src, tgt, sh, th, alignment)
+        if (isLatestDraft(id)) {
+          stored.set(id, { chunkId: id, model: alignment.model, sourceHash: sh, targetHash: th,
+            alignment: { srcWords: alignment.srcWords, tgtWords: alignment.tgtWords, links: alignment.links } })
+          if (signedIn.value) save(id, src, tgt, sh, th, alignment)
+        }
       }
     } catch (e) {
       if (String(e) !== 'Error: cancelled') console.warn('[aligner]', e)
@@ -275,7 +282,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         if (gen !== passGen || document.value?.id !== doc.id || aligner.status.value === 'error') return
         if (editingChunkId.value === c.id) break // unsaved; aligned when saved (onDraftChanged)
         try {
-          await alignAndStore(c.id, translations.value[c.id] ?? c.translation ?? '')
+          const draft = isLatestDraft(c.id) ? translations.value[c.id] ?? c.translation : c.translation
+          await alignAndStore(c.id, draft ?? '')
           break
         } catch (e) {
           if (String(e) === 'Error: cancelled') continue
