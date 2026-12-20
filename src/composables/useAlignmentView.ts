@@ -697,6 +697,11 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       if (res.status === 401) throw new Error('Sign in to run the meaning check.')
       if (!res.ok && res.status !== 409) {
         const body = (await res.json().catch(() => ({}))) as { error?: string }
+        if (res.status === 400 && body.error?.startsWith('Nothing to judge')) {
+          // not a failure: every aligned word group already has a verdict
+          judgeOutcome.value = { text: 'Check meaning: nothing new to judge — every aligned passage already has its verdicts.', error: false }
+          return
+        }
         throw new Error(body.error ?? `HTTP ${res.status}`)
       }
       const deadline = Date.now() + JUDGE_WAIT_MS
