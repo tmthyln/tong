@@ -54,9 +54,17 @@ import {
 } from '../lib/agent/proactivity'
 
 /**
- * Model that drives the agent's reasoning/tool loop (function-calling on Workers AI).
+ * Model that drives the agent's chat, branches and alignment follow-ups (function-calling on Workers AI). Not yet
+ * benchmarked for those: on the proactive eval it often writes tool calls as text instead of calling them.
  */
 const AGENT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
+
+/**
+ * Model for proactive turns, chosen by eval/agent-proactive (2026-12-20): with the passages in the prompt it fixed
+ * every planted draft error and left correct drafts alone; llama-3.3-70b asked "Do you need help?" and quizzed the
+ * user about invented terms.
+ */
+const PROACTIVE_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1214'
 
 const SYSTEM_PROMPT = `You are a collaborative translation assistant for a single user reading Chinese (Mandarin) documents in a web app.
 
@@ -505,7 +513,7 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
       )).filter((p): p is PassageContext => p != null)
       const workersai = createWorkersAI({ binding: this.env.AI })
       await generateText({
-        model: workersai(AGENT_MODEL),
+        model: workersai(PROACTIVE_MODEL),
         system: buildProactivePrompt(this.state.focus, summarizeRecentActions(actions), pending.map(describePending), passages),
         prompt: PROACTIVE_USER_PROMPT,
         tools: this.buildRootTools(),
