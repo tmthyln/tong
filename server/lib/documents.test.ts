@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { storeUploadedFile } from './documents'
+import { storeUploadedFile, uploadedFileMimetype } from './documents'
 
 // Helper to create a mock File
 function createMockFile(
@@ -139,5 +139,35 @@ describe('storeUploadedFile', () => {
         },
       })
     )
+  })
+})
+describe('uploadedFileMimetype', () => {
+  const mimetypeOf = async (content: string, name: string, type: string) => {
+    const file = createMockFile(content, name, type)
+    return uploadedFileMimetype(file, await file.arrayBuffer())
+  }
+
+  it('keeps a specific browser type', async () => {
+    expect(await mimetypeOf('x', 'a.md', 'text/markdown')).toBe('text/markdown')
+    expect(await mimetypeOf('x', 'a.bin', 'application/pdf')).toBe('application/pdf')
+  })
+
+  it('infers an empty or generic type from the extension', async () => {
+    expect(await mimetypeOf('# hi', '第一章.md', '')).toBe('text/markdown')
+    expect(await mimetypeOf('PK..', 'Notes.DOCX', 'application/octet-stream')).toBe(
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    )
+  })
+
+  it('recognises a PDF by its magic bytes', async () => {
+    expect(await mimetypeOf('%PDF-1.7', 'scan', '')).toBe('application/pdf')
+  })
+
+  it('normalises text/x-markdown', async () => {
+    expect(await mimetypeOf('x', 'a.markdown', 'text/x-markdown')).toBe('text/markdown')
+  })
+
+  it('falls back to octet-stream when nothing is known', async () => {
+    expect(await mimetypeOf('\x00', 'blob', '')).toBe('application/octet-stream')
   })
 })

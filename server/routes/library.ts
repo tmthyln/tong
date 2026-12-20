@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono'
 import {
-  storeUploadedFile,
+  uploadedFileMimetype,
   storeOriginalFile,
   type NewFileInfo,
   type UploadedFileInfo,
@@ -1422,7 +1422,15 @@ libraryRoutes.post('/document', async (c) => {
     return c.json({ error: 'Folder not found' }, 404)
   }
 
-  const fileInfo = await storeUploadedFile(file, c.env)
+  // Reject what ingestion can't read before storing it, or the document would
+  // sit at "Pending" forever after its extraction step throws.
+  const data = await file.arrayBuffer()
+  const mimetype = uploadedFileMimetype(file, data)
+  if (!isSupportedMimetype(mimetype)) {
+    return c.json({ error: `Unsupported file type: ${file.name} (${mimetype})` }, 415)
+  }
+
+  const fileInfo = await storeOriginalFile({ data, filename: file.name, mimetype }, c.env)
   return respondWithIngest(c, fileInfo, folderId, 'Document uploaded and processing started')
 })
 

@@ -1,3 +1,5 @@
+import { inferGenericMimetype } from './mimetype'
+
 interface BaseFileInfo {
   location: string
   filename: string
@@ -82,15 +84,25 @@ export async function storeOriginalFile(
   }
 }
 
+/**
+ * Mimetype of an uploaded file: the browser's File.type when specific,
+ * otherwise inferred from magic bytes and the filename's extension (browsers
+ * often send an empty type for .md and other less common extensions).
+ */
+export function uploadedFileMimetype(file: File, data: ArrayBuffer): string {
+  return inferGenericMimetype(file.type, file.name, data)
+}
+
 export async function storeUploadedFile(
   file: File,
   env: Env
 ): Promise<UploadedFileInfo> {
+  const data = await file.arrayBuffer()
   return storeOriginalFile(
     {
-      data: await file.arrayBuffer(),
+      data,
       filename: file.name,
-      mimetype: file.type || 'application/octet-stream',
+      mimetype: uploadedFileMimetype(file, data),
     },
     env
   )
