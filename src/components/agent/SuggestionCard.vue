@@ -101,7 +101,7 @@ const KIND_META: Record<Suggestion['kind'], { icon: string; label: string; color
           autofocus
           label="Edit before accepting"
         />
-        <div v-else class="suggestion-text" :aria-label="diff ? 'Changes to the current draft' : 'Suggested draft'">
+        <div v-else class="suggestion-text" role="group" :aria-label="diff ? 'Changes to the current draft' : 'Suggested draft'">
           <template v-if="diff">
             <span v-for="(part, k) in diff" :key="k" :class="`diff-${part.type}`">{{ part.text }}</span>
           </template>

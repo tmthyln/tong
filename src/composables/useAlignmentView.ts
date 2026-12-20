@@ -193,6 +193,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     await nextTick()
     paintClassification()
     paintSelection()
+    paintEntityCounterparts()
   }
 
   /**
@@ -553,10 +554,16 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
    * Counterparts in the drafts of the source spans given (the mentions of a clicked entity), highlighted like the
    * mentions themselves; none clears it.
    */
-  function highlightSourceCounterparts(spans: Element[]) {
+  let entitySpans: (() => Element[]) | null = null
+  function highlightSourceCounterparts(spans: (() => Element[]) | null) {
+    entitySpans = spans
+    paintEntityCounterparts()
+  }
+  /** Also re-run when a chunk's alignment arrives or changes (setEntry), so the highlight follows edits. */
+  function paintEntityCounterparts() {
     const ranges: Range[] = []
-    if (on.value) {
-      for (const span of spans) {
+    if (on.value && entitySpans) {
+      for (const span of entitySpans()) {
         const box = span.closest<HTMLElement>('.translation-chunk-text[data-chunk-id]')
         const id = box ? Number(box.dataset.chunkId) : NaN
         const entry = byChunk.value.get(id)
@@ -769,7 +776,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     el.scrollIntoView({ block: 'center', behavior: 'smooth' })
     for (let t = 0; t < 40 && gen === goGen; t++) {
       const issues = chunkIssues(target.chunkId)
-      const match = issues.find((i) => i.message === target.issue.message) ?? issues[0]
+      const match = issues.find((i) => i.message === target.issue.message)
       const ranges = match && flashIssue(target.chunkId, match)
       if (ranges) {
         // the passage can be taller than the screen: bring the flagged words themselves to the middle

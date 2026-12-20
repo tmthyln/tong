@@ -16,8 +16,11 @@ const thinking = computed(() => state.value?.status === 'thinking')
 const dismissingAll = ref(false)
 async function dismissAll() {
   dismissingAll.value = true
-  for (const s of pending.value) await resolveSuggestion(s.id, 'dismiss')
-  dismissingAll.value = false
+  try {
+    for (const s of [...pending.value]) await resolveSuggestion(s.id, 'dismiss')
+  } finally {
+    dismissingAll.value = false
+  }
 }
 
 const chatInput = ref('')

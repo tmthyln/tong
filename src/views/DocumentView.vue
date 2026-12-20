@@ -347,8 +347,8 @@ const {
 // A clicked entity's mentions are highlighted in the source: highlight their counterparts in the drafts too.
 watch([activeEntityId, activeParentId], async () => {
   await nextTick()
-  highlightSourceCounterparts(activeEntityId.value == null ? []
-    : [...window.document.querySelectorAll('.entity-underline--highlighted, .entity-underline--highlighted-solo')])
+  highlightSourceCounterparts(activeEntityId.value == null ? null
+    : () => [...window.document.querySelectorAll('.entity-underline--highlighted, .entity-underline--highlighted-solo')])
 })
 
 // Opening the Check meaning menu refreshes the server's estimate (the background pass may have aligned more since).
@@ -360,20 +360,38 @@ const judgeSnackbar = computed({
 /** Chunks with a draft (the meaning check covers these). */
 const draftedChunks = computed(() => document.value?.chunks.filter((c) => (translations.value[c.id] ?? c.translation ?? '').trim()).length ?? 0)
 
-/** Signed in, every drafted chunk aligned and stored, and none with unjudged groups: a run would find nothing. */
+/**
+ * Probably nothing new to judge (the server's estimate counts stored alignments, which may predate an edit not yet
+ * re-aligned): said in the menu, but Run stays available — the server answers "nothing to judge" if so.
+ */
 const nothingToJudge = computed(() => {
   const info = judgeInfo.value
   return !!info && judgeSignedIn.value && info.estimate.groups === 0 && info.estimate.chunks >= draftedChunks.value
 })
 
-/** Position in the document's issue list (navigation with the header's arrows). */
-const issueCursor = ref(-1)
-watch(() => documentIssues.value.length, () => { issueCursor.value = -1 })
+/**
+ * The issue last navigated to, by identity: the list changes as chunks align on screen (stored issues are replaced by
+ * freshly classified ones), and a position would then point at another issue.
+ */
+const currentIssue = ref<{ chunkId: number; message: string } | null>(null)
+const issueCursor = computed(() => {
+  const c = currentIssue.value
+  return c ? documentIssues.value.findIndex((d) => d.chunkId === c.chunkId && d.issue.message === c.message) : -1
+})
 function stepIssue(delta: number) {
-  const n = documentIssues.value.length
-  if (!n) return
-  issueCursor.value = ((issueCursor.value < 0 && delta < 0 ? 0 : issueCursor.value) + delta + n) % n
-  void goToIssue(documentIssues.value[issueCursor.value]!)
+  const list = documentIssues.value
+  if (!list.length) return
+  let i = issueCursor.value
+  if (i < 0 && currentIssue.value) {
+    // the issue went away: continue from where it was in reading order
+    const order = document.value?.chunks.map((c) => c.id) ?? []
+    const at = order.indexOf(currentIssue.value.chunkId)
+    const nextIdx = list.findIndex((d) => order.indexOf(d.chunkId) > at)
+    i = (nextIdx < 0 ? list.length : nextIdx) - (delta > 0 ? 1 : 0)
+  }
+  const target = list[((i < 0 && delta < 0 ? 0 : i) + delta + list.length) % list.length]!
+  currentIssue.value = { chunkId: target.chunkId, message: target.issue.message }
+  void goToIssue(target)
 }
 
 // Human and agent edits are aligned (and stored) automatically; MT drafts only when shown in the alignment view.
@@ -651,7 +669,7 @@ onUnmounted(() => {
               </v-alert>
               <div class="text-body-2 mb-2">
                 <template v-if="judgeSignedIn && judgeInfo && nothingToJudge">
-                  All {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? ' has' : 's have' }} been judged. Edit a draft to check it again.
+                  All {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? ' has' : 's have' }} been judged; drafts edited since are aligned and judged when you run it again.
                 </template>
                 <template v-else-if="judgeSignedIn && judgeInfo">
                   {{ judgeInfo.estimate.groups }} groups to judge in {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? '' : 's' }}
@@ -674,7 +692,7 @@ onUnmounted(() => {
                 <template v-if="judgeInfo.run.error"> · {{ judgeInfo.run.error }}</template>
               </div>
               <div v-if="judgeInfo?.error" class="text-caption text-error mb-2">{{ judgeInfo.error }}</div>
-              <v-btn color="primary" size="small" :disabled="!!judgeBusy || !judgeSignedIn || nothingToJudge" @click="judgeMenuOpen = false; startJudge()">Run</v-btn>
+              <v-btn color="primary" size="small" :variant="nothingToJudge ? 'tonal' : 'flat'" :disabled="!!judgeBusy || !judgeSignedIn" @click="judgeMenuOpen = false; startJudge()">Run</v-btn>
             </v-card>
           </v-menu>
           <v-btn
@@ -783,8 +801,7 @@ onUnmounted(() => {
                 :data-chunk-id="chunk.id"
                 title="Click to edit"
                 tabindex="0"
-                role="button"
-                :aria-label="`Translation of passage ${chunkIndex + 1}, word-aligned to the source. Press Enter to edit.`"
+                aria-describedby="aligned-draft-hint"
                 @click="startEdit(chunk.id, $event)"
                 @keydown.enter.self.prevent="startEdit(chunk.id)"
                 @keydown.space.self.prevent="startEdit(chunk.id)"
@@ -838,8 +855,7 @@ onUnmounted(() => {
                       v-for="(issue, k) in chunkAlignmentIssues(chunk.id)"
                       :key="k"
                       class="alignment-issue-line"
-                      prepend-icon="mdi-alert-outline"
-                      title="Show these words"
+                      prepend-icon="mdi-crosshairs-gps"
                       @click="flashIssue(chunk.id, issue)"
                     >{{ issue.message }}</v-list-item>
                   </v-list>
@@ -940,6 +956,8 @@ onUnmounted(() => {
     </div>
   </div>
 
+  <span id="aligned-draft-hint" class="d-sr-only">Translation draft, word-aligned to the source. Press Enter to edit it.</span>
+
   <v-snackbar v-model="judgeSnackbar" :color="judgeOutcome?.error ? 'error' : undefined" :timeout="judgeOutcome?.error ? -1 : 8000" location="bottom">
     {{ judgeOutcome?.text }}
     <template #actions>
@@ -972,7 +990,10 @@ onUnmounted(() => {
           <v-icon size="small" icon="mdi-check" color="success" /> {{ toolbar.notice }}
         </div>
         <div v-else-if="toolbar.confirmDelete" class="d-flex align-center ga-1 px-2 py-1" role="alert">
-          <span class="text-body-2">Delete “{{ toolbar.text }}” and all {{ activeEntityInfo?.mentions ?? '' }} of its mentions in this document?</span>
+          <span class="text-body-2">
+            <template v-if="activeEntityInfo?.cascades">Delete “{{ toolbar.text }}” and all {{ activeEntityInfo.mentions }} of its mentions in this document?</template>
+            <template v-else>Delete this entity mention “{{ toolbar.text }}”?</template>
+          </span>
           <v-btn size="small" variant="text" @click="toolbar.confirmDelete = false">Cancel</v-btn>
           <v-btn size="small" variant="flat" color="error" :loading="toolbar.loading" @click="deleteEntity">Delete</v-btn>
         </div>

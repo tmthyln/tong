@@ -84,6 +84,12 @@ export function findPendingDuplicate(list: Suggestion[], payload: SuggestionPayl
   return list.find((s) => s.status === 'pending' && suggestionKey(s.payload) === key) ?? null
 }
 
+/** Pending translation suggestions for `chunkId` dismissed (superseded by a newer one about to be added). */
+export function supersedeTranslations(list: Suggestion[], chunkId: number): Suggestion[] {
+  return list.map((s) => (s.status === 'pending' && s.payload.kind === 'translation' && s.payload.chunkId === chunkId
+    ? { ...s, status: 'dismissed' as const } : s))
+}
+
 /** Resolved suggestions kept in synced state (newest); older ones are dropped so state does not grow without bound. */
 export const RESOLVED_KEPT = 50
 

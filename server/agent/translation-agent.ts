@@ -21,6 +21,7 @@ import {
   findSuggestion,
   findPendingDuplicate,
   pruneResolved,
+  supersedeTranslations,
   translationSuggestionProblem,
   type Suggestion,
   type SuggestionPayload,
@@ -147,7 +148,11 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
       payload,
       originBranchId,
     })
-    this.setState({ ...this.state, suggestions: addSuggestion(this.state.suggestions, suggestion) })
+    // A newer translation for a chunk supersedes a pending one (they would compete for the same draft).
+    const kept = payload.kind === 'translation'
+      ? supersedeTranslations(this.state.suggestions, payload.chunkId)
+      : this.state.suggestions
+    this.setState({ ...this.state, suggestions: addSuggestion(kept, suggestion) })
     return suggestion.id
   }
 
@@ -507,12 +512,14 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
     if (rows.length === 0) return
 
     const actions = rows.map((r) => JSON.parse(r.payload) as ActionEvent)
+    // The user has not caught up with what is waiting here (the focused document, plus questions): adding more only
+    // buries it. Checked before the cursor moves, so these actions are considered once the user has caught up.
+    const focusDoc = this.state.focus.documentId
+    const pending = this.state.suggestions.filter((s) => s.status === 'pending' && (s.documentId == null || s.documentId === focusDoc))
+    if (pending.length >= MAX_PENDING_FOR_PROACTIVE) return
     this.setMeta('lastConsideredActionId', String(rows[rows.length - 1].id))
 
     if (!shouldConsider(actions)) return
-    // The user has not caught up with what is waiting: adding more only buries it.
-    const pending = this.state.suggestions.filter((s) => s.status === 'pending')
-    if (pending.length >= MAX_PENDING_FOR_PROACTIVE) return
 
     this.setState({ ...this.state, status: 'thinking' })
     try {

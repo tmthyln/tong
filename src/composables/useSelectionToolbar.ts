@@ -58,11 +58,6 @@ export function useSelectionToolbar(
     failLoading:              false,
     /** A short confirmation shown in the toolbar before it closes. */
     notice:                   null as string | null,
-    /** Bottom of the selection / entity (viewport y): the popup flips below it when there is no room above. */
-    anchorBottom:             0,
-    /** Where the popup points (selection centre / top, viewport coords); x / y become its top-left once clamped. */
-    anchorX:                  0,
-    anchorY:                  0,
   })
 
   const toolbarDragged = ref(false)
@@ -89,6 +84,8 @@ export function useSelectionToolbar(
       label: parent?.label ?? entity.label ?? null,
       preferredTranslation: parent?.preferredTranslation ?? entity.preferredTranslation ?? null,
       mentions,
+      /** Deleting removes every mention (a document entity); else only this mention. */
+      cascades: entity.parentId != null,
     }
   })
 
@@ -116,32 +113,38 @@ export function useSelectionToolbar(
     return drawer ? drawer.getBoundingClientRect().right : 0
   }
 
+  /**
+   * Place the popup next to what it is about: centred above the selection (or entity), below it when there is no room
+   * above, inside the viewport. Re-run whenever the popup changes size or mode; the anchor is a live range, so this
+   * also follows scrolling. A popup the user dragged only gets kept on screen.
+   */
   function clampToViewport() {
     const el = toolbarRef.value
     if (!el) return
     const rect = el.getBoundingClientRect()
-    if (!toolbarDragged.value) {
-      toolbarDragged.value = true
-      toolbar.value.x = rect.left
-      toolbar.value.y = rect.top
-    }
     const margin = 8
     const topMin = appBarHeight() + margin
     const leftMin = navDrawerRight() + margin
-    if (rect.right > window.innerWidth - margin)
-      toolbar.value.x -= rect.right - (window.innerWidth - margin)
-    if (rect.left < leftMin)
-      toolbar.value.x += leftMin - rect.left
-    const below = toolbar.value.anchorBottom + 6
-    if (!userMoved && rect.top < topMin && below + rect.height <= window.innerHeight - margin) {
-      // no room above the selection: flip below it rather than slide down over the words it is about
-      toolbar.value.y = below
+    const maxX = Math.max(leftMin, window.innerWidth - margin - rect.width)
+    const maxY = Math.max(topMin, window.innerHeight - margin - rect.height)
+    toolbarDragged.value = true // from here on x / y are the popup's top-left corner
+    const a = userMoved ? null : anchorRect()
+    if (a) {
+      const above = a.top - 6 - rect.height
+      const below = a.bottom + 6
+      toolbar.value.x = Math.max(leftMin, Math.min(a.left + a.width / 2 - rect.width / 2, maxX))
+      toolbar.value.y = above >= topMin ? above : below <= maxY ? below : Math.max(topMin, Math.min(above, maxY))
       return
     }
-    if (rect.bottom > window.innerHeight - margin)
-      toolbar.value.y -= rect.bottom - (window.innerHeight - margin)
-    if (rect.top < topMin)
-      toolbar.value.y += topMin - rect.top
+    toolbar.value.x = Math.max(leftMin, Math.min(rect.left, maxX))
+    toolbar.value.y = Math.max(topMin, Math.min(rect.top, maxY))
+  }
+
+  /** The selection / clicked entity the popup belongs to (null once it has left the page). */
+  let anchorRange: Range | null = null
+  function anchorRect(): DOMRect | null {
+    const r = anchorRange?.getBoundingClientRect()
+    return r && (r.width || r.height) ? r : null
   }
 
   function applyEntityHighlights() {
@@ -164,10 +167,7 @@ export function useSelectionToolbar(
 
   /** A new mode (Define, summary, …) changes the popup's size: point it at the selection again, unless the user moved it. */
   function reanchor() {
-    if (userMoved) return
-    toolbarDragged.value = false
-    toolbar.value.x = toolbar.value.anchorX
-    toolbar.value.y = toolbar.value.anchorY
+    void reclamp()
   }
 
   // ── Drag ───────────────────────────────────────────────────────────────────
@@ -267,6 +267,7 @@ export function useSelectionToolbar(
       const chunkId = el ? Number(el.getAttribute('data-chunk-id')) : null
 
       const range = sel.getRangeAt(0)
+      anchorRange = range.cloneRange()
       const context = rangeContext(el ?? null, range)
       // trim() moved the selection's edges: keep the context next to the text itself.
       const lead = raw.length - raw.trimStart().length
@@ -282,7 +283,6 @@ export function useSelectionToolbar(
       toolbarDragged.value = false
       userMoved = false
       toolbar.value = {
-        anchorBottom: selRect.bottom, anchorX: x, anchorY: y,
         show: true, x, y, text,
         mode: 'actions', before, after, loading: false, error: null,
         chunkId,
@@ -311,11 +311,11 @@ export function useSelectionToolbar(
     const rect = target.getBoundingClientRect()
     const span = window.document.createRange()
     span.selectNodeContents(target)
+    anchorRange = span
     const { before, after } = rangeContext(chunkEl, span)
     toolbarDragged.value = false
     userMoved = false
     toolbar.value = {
-      anchorBottom: rect.bottom, anchorX: rect.left + rect.width / 2, anchorY: rect.top,
       show: true,
       x: rect.left + rect.width / 2,
       y: rect.top,
@@ -451,7 +451,7 @@ export function useSelectionToolbar(
       agent.recordAction({ type: 'term_failed', term: failedTerm, at: new Date().toISOString() })
       toolbar.value.notice = `“${failedTerm}” marked as not known in your lexicon`
       const shown = toolbar.value
-      setTimeout(() => { if (toolbar.value === shown && shown.notice) toolbar.value.show = false }, 1600)
+      setTimeout(() => { if (toolbar.value === shown && shown.notice && shown.mode === 'actions') toolbar.value.show = false }, 1600)
     } catch (e) {
       toolbar.value.error = e instanceof Error ? e.message : 'Mark failed'
     } finally {

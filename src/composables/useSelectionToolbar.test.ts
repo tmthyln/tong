@@ -41,7 +41,7 @@ afterEach(() => {
 describe('a clicked entity', () => {
   it('is described by its document entity: type, name, preferred translation and mentions', () => {
     const { t } = open()
-    expect(t.activeEntityInfo.value).toEqual({ type: 'ORGANIZATION', label: '唐门', preferredTranslation: 'the Tang Sect', mentions: 3 })
+    expect(t.activeEntityInfo.value).toEqual({ type: 'ORGANIZATION', label: '唐门', preferredTranslation: 'the Tang Sect', mentions: 3, cascades: true })
   })
 
   it('is deleted only after a confirmation', async () => {

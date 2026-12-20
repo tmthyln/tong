@@ -5,6 +5,7 @@ import {
   setSuggestionStatus,
   findPendingDuplicate,
   pruneResolved,
+  supersedeTranslations,
   translationSuggestionProblem,
   findSuggestion,
   pendingSuggestions,
@@ -126,5 +127,14 @@ describe('translationSuggestionProblem', () => {
 
   it('rejects a chunk that is not in the document', () => {
     expect(translationSuggestionProblem(draft, null)).toContain('No such chunk')
+  })
+})
+
+describe('supersedeTranslations', () => {
+  it('dismisses pending translation suggestions for the chunk only', () => {
+    const t = (id: string, chunkId: number) =>
+      makeSuggestion({ id, createdAt: 't', payload: { kind: 'translation', documentId: 1, chunkId, translation: id } })
+    const out = supersedeTranslations([t('a', 4), t('b', 5)], 4)
+    expect(out.map((s) => [s.id, s.status])).toEqual([['a', 'dismissed'], ['b', 'pending']])
   })
 })
