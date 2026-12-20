@@ -151,3 +151,15 @@ export function createUserFacingTools(deps: UserFacingToolDeps): ToolSet {
     }),
   }
 }
+
+/** The root agent's investigate tool: `launch` starts a branch toward the goal and returns its id. */
+export function createInvestigateTool(launch: (goal: string) => Promise<string>): ToolSet {
+  return {
+    investigate: tool({
+      description:
+        'Spin off a deeper investigation branch for a complex, multi-part task. Returns once the branch is launched.',
+      inputSchema: z.object({ goal: z.string().describe('What the branch should investigate') }),
+      execute: async ({ goal }) => `Launched investigation branch ${await launch(goal)}.`,
+    }),
+  }
+}

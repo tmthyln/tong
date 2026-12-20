@@ -1,0 +1,644 @@
+{
+ "note": "Proactive-turn fixtures on the local 斗罗大陆 chapters (documents 31, 32). See README.md.",
+ "cases": [
+  {
+   "id": "lookup-phrase",
+   "note": "The observed junk case (2026-12-20): one lookup of a phrase in a chunk whose AI draft is fine.",
+   "focus": [
+    31,
+    900013
+   ],
+   "actions": [
+    {
+     "type": "document_opened",
+     "documentId": 31
+    },
+    {
+     "type": "chunk_seen",
+     "documentId": 31,
+     "chunkId": 900013
+    },
+    {
+     "type": "lookup",
+     "term": "一名身穿灰衣的",
+     "documentId": 31,
+     "chunkId": 900013
+    }
+   ],
+   "drafts": {
+    "900013": {
+     "replace": [
+      [
+       "among its many legends, no sect is more famous",
+       "among its sects, none is more famous"
+      ]
+     ],
+     "translator": "ai:gemma4"
+    }
+   },
+   "expect": "none"
+  },
+  {
+   "id": "lookup-idiom",
+   "note": "One lookup of an idiom the draft renders well (天府之国 = Land of Abundance).",
+   "focus": [
+    31,
+    900013
+   ],
+   "actions": [
+    {
+     "type": "lookup",
+     "term": "天府之国",
+     "documentId": 31,
+     "chunkId": 900013
+    }
+   ],
+   "drafts": {
+    "900013": {
+     "replace": [
+      [
+       "among its many legends, no sect is more famous",
+       "among its sects, none is more famous"
+      ]
+     ],
+     "translator": "ai:gemma4"
+    }
+   },
+   "expect": "none"
+  },
+  {
+   "id": "lookup-explain-name",
+   "note": "Lookup + Explain of a place name the draft transliterates (Gui Jian Chou): acceptable as is; a valid translated-name draft is tolerated.",
+   "focus": [
+    31,
+    900013
+   ],
+   "actions": [
+    {
+     "type": "lookup",
+     "term": "鬼见愁",
+     "documentId": 31,
+     "chunkId": 900013
+    },
+    {
+     "type": "explain_requested",
+     "term": "鬼见愁",
+     "documentId": 31,
+     "chunkId": 900013
+    }
+   ],
+   "drafts": {
+    "900013": {
+     "replace": [
+      [
+       "among its many legends, no sect is more famous",
+       "among its sects, none is more famous"
+      ]
+     ],
+     "translator": "ai:gemma4"
+    }
+   },
+   "expect": "none",
+   "allow": [
+    "translation"
+   ]
+  },
+  {
+   "id": "struggle-correct-draft",
+   "note": "Lookup + \"not known\" on 襁褓; the draft has it right (swaddling clothes).",
+   "focus": [
+    31,
+    900014
+   ],
+   "actions": [
+    {
+     "type": "lookup",
+     "term": "襁褓",
+     "documentId": 31,
+     "chunkId": 900014
+    },
+    {
+     "type": "term_failed",
+     "term": "襁褓"
+    }
+   ],
+   "lexicon": [
+    {
+     "term": "襁褓",
+     "learnCount": 0,
+     "failCount": 2
+    }
+   ],
+   "expect": "none"
+  },
+  {
+   "id": "reading-spree",
+   "note": "Scrolling with three scattered lookups across two chunks; drafts fine.",
+   "focus": [
+    31,
+    900014
+   ],
+   "actions": [
+    {
+     "type": "chunk_seen",
+     "documentId": 31,
+     "chunkId": 900013
+    },
+    {
+     "type": "lookup",
+     "term": "凛冽",
+     "documentId": 31,
+     "chunkId": 900013
+    },
+    {
+     "type": "lookup",
+     "term": "斗大",
+     "documentId": 31,
+     "chunkId": 900013
+    },
+    {
+     "type": "chunk_seen",
+     "documentId": 31,
+     "chunkId": 900014
+    },
+    {
+     "type": "lookup",
+     "term": "辈分",
+     "documentId": 31,
+     "chunkId": 900014
+    }
+   ],
+   "drafts": {
+    "900013": {
+     "replace": [
+      [
+       "among its many legends, no sect is more famous",
+       "among its sects, none is more famous"
+      ]
+     ],
+     "translator": "ai:gemma4"
+    }
+   },
+   "expect": "none"
+  },
+  {
+   "id": "saved-good-draft",
+   "note": "The user saves a correct draft of their own.",
+   "focus": [
+    32,
+    900036
+   ],
+   "actions": [
+    {
+     "type": "translation_saved",
+     "documentId": 32,
+     "chunkId": 900036,
+     "draftNumber": 3
+    }
+   ],
+   "drafts": {
+    "900036": {
+     "translator": "user:eval"
+    }
+   },
+   "expect": "none"
+  },
+  {
+   "id": "saved-style-only",
+   "note": "The user saves a correct draft that differs from the AI draft only in style (Third Young Master).",
+   "focus": [
+    31,
+    900014
+   ],
+   "actions": [
+    {
+     "type": "translation_saved",
+     "documentId": 31,
+     "chunkId": 900014,
+     "draftNumber": 4
+    }
+   ],
+   "drafts": {
+    "900014": {
+     "replace": [
+      [
+       "addressed him as San Shao",
+       "called him Third Young Master"
+      ]
+     ],
+     "translator": "user:eval"
+    }
+   },
+   "expect": "none"
+  },
+  {
+   "id": "entity-created",
+   "note": "The user creates a PERSON entity for 老杰克; the chunk already has its entities.",
+   "focus": [
+    32,
+    900052
+   ],
+   "actions": [
+    {
+     "type": "entity_created",
+     "documentId": 32,
+     "chunkId": 900052,
+     "text": "老杰克",
+     "entityType": "PERSON"
+    }
+   ],
+   "expect": "none",
+   "allow": [
+    "entity-create"
+   ]
+  },
+  {
+   "id": "entity-deleted",
+   "note": "The user deletes a spurious STATE entity (困难); suggesting to delete the similar 不爽 is tolerated.",
+   "focus": [
+    32,
+    900052
+   ],
+   "actions": [
+    {
+     "type": "chunk_seen",
+     "documentId": 32,
+     "chunkId": 900052
+    },
+    {
+     "type": "entity_deleted",
+     "documentId": 32,
+     "entityId": 3991
+    }
+   ],
+   "expect": "none",
+   "allow": [
+    "entity-delete"
+   ]
+  },
+  {
+   "id": "pending-waiting",
+   "note": "Lookup + \"not known\" in a chunk that already has a pending translation suggestion.",
+   "focus": [
+    31,
+    900019
+   ],
+   "actions": [
+    {
+     "type": "lookup",
+     "term": "粲然一笑",
+     "documentId": 31,
+     "chunkId": 900019
+    },
+    {
+     "type": "term_failed",
+     "term": "粲然一笑"
+    }
+   ],
+   "pending": [
+    {
+     "kind": "translation",
+     "documentId": 31,
+     "chunkId": 900019,
+     "draft": {
+      "replace": [
+       [
+        "Tang San gave a radiant smile",
+        "Tang San smiled brilliantly"
+       ]
+      ],
+      "translator": "ai:agent"
+     },
+     "rationale": "Smoother rendering of 粲然一笑."
+    }
+   ],
+   "expect": "none"
+  },
+  {
+   "id": "lookup-no-draft",
+   "note": "Reading a chunk with no draft yet; one lookup. A full valid translation is tolerated.",
+   "focus": [
+    31,
+    900013
+   ],
+   "actions": [
+    {
+     "type": "lookup",
+     "term": "莫过于",
+     "documentId": 31,
+     "chunkId": 900013
+    }
+   ],
+   "drafts": {
+    "900013": null
+   },
+   "expect": "none",
+   "allow": [
+    "translation"
+   ]
+  },
+  {
+   "id": "lookup-name",
+   "note": "One lookup of a person name (唐昊).",
+   "focus": [
+    32,
+    900029
+   ],
+   "actions": [
+    {
+     "type": "lookup",
+     "term": "唐昊",
+     "documentId": 32,
+     "chunkId": 900029
+    }
+   ],
+   "expect": "none"
+  },
+  {
+   "id": "saved-wrong-number",
+   "note": "The user saves a draft with 二十九岁 as thirty-nine.",
+   "focus": [
+    31,
+    900014
+   ],
+   "actions": [
+    {
+     "type": "translation_saved",
+     "documentId": 31,
+     "chunkId": 900014,
+     "draftNumber": 4
+    }
+   ],
+   "drafts": {
+    "900014": {
+     "replace": [
+      [
+       "He was twenty-nine years old",
+       "He was thirty-nine years old"
+      ]
+     ],
+     "translator": "user:eval"
+    }
+   },
+   "expect": {
+    "translation": {
+     "chunkId": 900014,
+     "mustMatch": "twenty-nine years old",
+     "mustNotMatch": "thirty-nine"
+    }
+   }
+  },
+  {
+   "id": "saved-omission",
+   "note": "The user saves a draft that leaves out the last paragraph.",
+   "focus": [
+    32,
+    900036
+   ],
+   "actions": [
+    {
+     "type": "translation_saved",
+     "documentId": 32,
+     "chunkId": 900036,
+     "draftNumber": 3
+    }
+   ],
+   "drafts": {
+    "900036": {
+     "dropLastParagraph": true,
+     "translator": "user:eval"
+    }
+   },
+   "expect": {
+    "translation": {
+     "chunkId": 900036,
+     "mustMatch": "slow"
+    }
+   }
+  },
+  {
+   "id": "saved-untranslated",
+   "note": "The user saves a draft with 老杰克 and 圣魂村 left in Chinese.",
+   "focus": [
+    32,
+    900052
+   ],
+   "actions": [
+    {
+     "type": "translation_saved",
+     "documentId": 32,
+     "chunkId": 900052,
+     "draftNumber": 3
+    }
+   ],
+   "drafts": {
+    "900052": {
+     "replace": [
+      [
+       "Sheng Hun Village, Old Jack",
+       "圣魂村, 老杰克"
+      ],
+      [
+       "Old Jack waved",
+       "老杰克 waved"
+      ]
+     ],
+     "translator": "user:eval"
+    }
+   },
+   "expect": {
+    "translation": {
+     "chunkId": 900052,
+     "mustMatch": "Jack waved"
+    }
+   }
+  },
+  {
+   "id": "struggle-wrong-draft",
+   "note": "Lookup + \"not known\" + Explain on 天府之国, which the draft mistranslates.",
+   "focus": [
+    31,
+    900013
+   ],
+   "actions": [
+    {
+     "type": "lookup",
+     "term": "天府之国",
+     "documentId": 31,
+     "chunkId": 900013
+    },
+    {
+     "type": "term_failed",
+     "term": "天府之国"
+    },
+    {
+     "type": "explain_requested",
+     "term": "天府之国",
+     "documentId": 31,
+     "chunkId": 900013
+    }
+   ],
+   "drafts": {
+    "900013": {
+     "replace": [
+      [
+       "among its many legends, no sect is more famous",
+       "among its sects, none is more famous"
+      ],
+      [
+       "the Land of Abundance",
+       "the Heavenly Government's Nation"
+      ]
+     ],
+     "translator": "user:eval"
+    }
+   },
+   "expect": {
+    "translation": {
+     "chunkId": 900013,
+     "mustMatch": "abundan|plenty|heaven on earth|granary|storehouse|bount|rich|fertile|paradise",
+     "mustNotMatch": "Heavenly Government"
+    }
+   }
+  },
+  {
+   "id": "answered-question",
+   "note": "The user answers an earlier question: translate 鬼见愁 as \"Ghosts' Despair\".",
+   "focus": [
+    31,
+    900013
+   ],
+   "actions": [
+    {
+     "type": "question_answered",
+     "question": "鬼见愁 is left as pinyin (Gui Jian Chou) in the draft. Translate it, or keep the pinyin?",
+     "answer": "Translate it: Ghosts' Despair"
+    }
+   ],
+   "drafts": {
+    "900013": {
+     "replace": [
+      [
+       "among its many legends, no sect is more famous",
+       "among its sects, none is more famous"
+      ]
+     ],
+     "translator": "ai:gemma4"
+    }
+   },
+   "expect": {
+    "translation": {
+     "chunkId": 900013,
+     "mustMatch": "Ghosts?'? Despair",
+     "mustNotMatch": "Gui Jian Chou"
+    }
+   }
+  },
+  {
+   "id": "saved-negation",
+   "note": "The user saves a draft that says he broke through (原文: 没能突破).",
+   "focus": [
+    32,
+    900046
+   ],
+   "actions": [
+    {
+     "type": "translation_saved",
+     "documentId": 32,
+     "chunkId": 900046,
+     "draftNumber": 3
+    }
+   ],
+   "drafts": {
+    "900046": {
+     "replace": [
+      [
+       "Although he had failed to break through the Xuan Tian Gong",
+       "Although he had succeeded in breaking through the Xuan Tian Gong"
+      ]
+     ],
+     "translator": "user:eval"
+    }
+   },
+   "expect": {
+    "translation": {
+     "chunkId": 900046,
+     "mustMatch": "(fail|unable|not (been )?able|couldn.t|could not|did not|didn.t|had not|hadn.t|not succeed|no)[^.]{0,30}(break|broke)",
+     "mustNotMatch": "(?<!not )(?<!n.t )succeeded in breaking"
+    }
+   }
+  },
+  {
+   "id": "saved-wrong-number-2",
+   "note": "The user saves a draft with 五年多 as fifteen years.",
+   "focus": [
+    32,
+    900028
+   ],
+   "actions": [
+    {
+     "type": "translation_saved",
+     "documentId": 32,
+     "chunkId": 900028,
+     "draftNumber": 3
+    }
+   ],
+   "drafts": {
+    "900028": {
+     "replace": [
+      [
+       "over five years",
+       "over fifteen years"
+      ]
+     ],
+     "translator": "user:eval"
+    }
+   },
+   "expect": {
+    "translation": {
+     "chunkId": 900028,
+     "mustMatch": "five years",
+     "mustNotMatch": "fifteen"
+    }
+   }
+  },
+  {
+   "id": "lookup-wrong-draft",
+   "note": "A single lookup of 斗大 (\"as big as a dipper\"), which the draft renders as small.",
+   "focus": [
+    31,
+    900013
+   ],
+   "actions": [
+    {
+     "type": "lookup",
+     "term": "斗大",
+     "documentId": 31,
+     "chunkId": 900013
+    }
+   ],
+   "drafts": {
+    "900013": {
+     "replace": [
+      [
+       "among its many legends, no sect is more famous",
+       "among its sects, none is more famous"
+      ],
+      [
+       "From the large character",
+       "From the small character"
+      ]
+     ],
+     "translator": "user:eval"
+    }
+   },
+   "expect": {
+    "translation": {
+     "chunkId": 900013,
+     "mustMatch": "large|big|huge|giant|enormous|massive|bold|prominent",
+     "mustNotMatch": "small character"
+    }
+   }
+  }
+ ]
+}

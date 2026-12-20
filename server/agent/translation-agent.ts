@@ -3,7 +3,7 @@ import { alignmentFixPrompt, parseAlignmentFix, type FollowUpInput } from '../li
 import { convertToModelMessages, streamText, generateText, stepCountIs } from 'ai'
 import { createWorkersAI } from 'workers-ai-provider'
 import { callable } from 'agents'
-import { createSelfTools, createUserFacingTools } from '../lib/agent/tools'
+import { createSelfTools, createUserFacingTools, createInvestigateTool } from '../lib/agent/tools'
 import {
   explainTermInContext,
   disambiguateTerm,
@@ -41,19 +41,20 @@ import {
 import { createBranchTools, buildBranchSystemPrompt } from '../lib/agent/branch'
 import {
   PROACTIVE_DEBOUNCE_SECONDS,
+  PROACTIVE_MAX_STEPS,
+  PROACTIVE_USER_PROMPT,
   shouldConsider,
   summarizeRecentActions,
   buildProactivePrompt,
+  describePending,
+  loadPassage,
+  passagesFor,
   MAX_PENDING_FOR_PROACTIVE,
+  type PassageContext,
 } from '../lib/agent/proactivity'
-import { tool } from 'ai'
-import { z } from 'zod'
 
 /**
- * Model that drives the agent's reasoning/tool loop. Llama 3.3 70b supports
- * function-calling on Workers AI and is the same model the standalone Explain
- * feature already uses. Heavy extraction tasks keep using Kimi-K2.6 via their
- * existing pipelines (called as tools later).
+ * Model that drives the agent's reasoning/tool loop (function-calling on Workers AI).
  */
 const AGENT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
 
@@ -84,17 +85,6 @@ type OnChatOptions = Parameters<AIChatAgent<Env>['onChatMessage']>[1]
  * Instance name = userId (see `server/index.ts` routing). The class is a thin
  * orchestration shell; logic lives in testable functions under `server/lib/agent/`.
  */
-/** A pending suggestion in a line, for the proactive prompt's "already waiting" list. */
-function describePending(s: Suggestion): string {
-  const p = s.payload
-  switch (p.kind) {
-    case 'question': return `question: ${p.question}`
-    case 'translation': return `new translation for chunk ${p.chunkId}`
-    case 'entity-create': return `create ${p.entityType} entity "${p.text}" in chunk ${p.chunkId}`
-    case 'entity-delete': return `delete entity ${p.label ?? p.entityId}`
-  }
-}
-
 export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
   initialState: TranslationAgentState = { focus: INITIAL_FOCUS, status: 'idle', suggestions: [], branches: [] }
 
@@ -127,14 +117,8 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
   private userFacingTools() {
     return createUserFacingTools({
       addSuggestion: (payload) => this.queueSuggestion(payload),
-      checkTranslation: async (documentId, chunkId, translation) => {
-        const chunk = await this.env.DB.prepare(
-          `SELECT c.content AS source,
-             (SELECT t.content FROM translation_chunk t WHERE t.text_chunk_id = c.id ORDER BY t.draft_number DESC LIMIT 1) AS draft
-           FROM text_chunk c WHERE c.id = ? AND c.source_document_id = ?`,
-        ).bind(chunkId, documentId).first<{ source: string; draft: string | null }>()
-        return translationSuggestionProblem(translation, chunk)
-      },
+      checkTranslation: async (documentId, chunkId, translation) =>
+        translationSuggestionProblem(translation, await loadPassage(this.env.DB, documentId, chunkId)),
     })
   }
 
@@ -200,15 +184,7 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
         documentId: this.state.focus.documentId ?? undefined,
       }),
       ...this.userFacingTools(),
-      investigate: tool({
-        description:
-          'Spin off a deeper investigation branch for a complex, multi-part task. Returns once the branch is launched.',
-        inputSchema: z.object({ goal: z.string().describe('What the branch should investigate') }),
-        execute: async ({ goal }) => {
-          const { branchId } = await this.investigate(goal)
-          return `Launched investigation branch ${branchId}.`
-        },
-      }),
+      ...createInvestigateTool(async (goal) => (await this.investigate(goal)).branchId),
     }
   }
 
@@ -523,13 +499,17 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
 
     this.setState({ ...this.state, status: 'thinking' })
     try {
+      // The passages the actions are about (source + current draft): without them the model can only guess.
+      const passages = (await Promise.all(
+        passagesFor(actions, this.state.focus).map((p) => loadPassage(this.env.DB, p.documentId, p.chunkId)),
+      )).filter((p): p is PassageContext => p != null)
       const workersai = createWorkersAI({ binding: this.env.AI })
       await generateText({
         model: workersai(AGENT_MODEL),
-        system: buildProactivePrompt(this.state.focus, summarizeRecentActions(actions), pending.map(describePending)),
-        prompt: 'Consider whether to help right now.',
+        system: buildProactivePrompt(this.state.focus, summarizeRecentActions(actions), pending.map(describePending), passages),
+        prompt: PROACTIVE_USER_PROMPT,
         tools: this.buildRootTools(),
-        stopWhen: stepCountIs(MAX_TOOL_STEPS),
+        stopWhen: stepCountIs(PROACTIVE_MAX_STEPS),
       })
     } catch (err) {
       console.error('[agent] proactive turn failed', err)
