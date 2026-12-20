@@ -167,3 +167,52 @@ test.describe('library page', () => {
     await expect(table.getByText('Ready')).toBeVisible({ timeout: 10_000 })
   })
 })
+
+test.describe('failed processing', () => {
+  test('marks a failed document, says which step failed, and retries extraction', async ({ page }) => {
+    const reingested: string[] = []
+    let retried = false
+    await page.route('**/api/library**', async (route) => {
+      const url = new URL(route.request().url())
+      if (url.pathname === '/api/library') return route.fulfill({ json: { tree: [] } })
+      if (url.pathname === '/api/library/document') {
+        const failedExtraction = doc(1, {
+          parent_id: null,
+          title: 'Scanned chapter',
+          processing_status: retried ? 'pending' : 'failed',
+          processing_failures: retried ? [] : [{ kind: 'document_stored', error: 'Unsupported mimetype: application/zip' }],
+        })
+        const failedLater = doc(2, {
+          parent_id: null,
+          title: 'Half done',
+          processing_status: 'failed',
+          processing_failures: [{ kind: 'chunk_embedding', error: '3 of 9 chunk embeddings rejected' }],
+        })
+        return route.fulfill({ json: { documents: [failedExtraction, failedLater], nextToken: null } })
+      }
+      if (url.pathname.endsWith('/reingest')) {
+        reingested.push(url.pathname)
+        retried = true
+        return route.fulfill({ status: 202, json: { documentId: 1, workflowId: 'wf' } })
+      }
+      return route.fallback()
+    })
+
+    await page.goto('/library')
+    const table = page.getByTestId('documents-table')
+    await expect(table.getByTestId('status-failed')).toHaveCount(2)
+
+    const halfDone = table.locator('tbody tr', { hasText: 'Half done' })
+    await halfDone.getByTestId('status-failed').hover()
+    await expect(page.getByText('Embedding failed: 3 of 9 chunk embeddings rejected')).toBeVisible()
+    // Only a failed extraction can be retried from scratch.
+    await expect(halfDone.getByTestId('retry-ingest')).toHaveCount(0)
+
+    const scanned = table.locator('tbody tr', { hasText: 'Scanned chapter' })
+    await scanned.getByTestId('retry-ingest').click()
+    await expect(page.getByText('Processing “Scanned chapter” again.')).toBeVisible()
+    await expect(scanned.getByText('Pending')).toBeVisible()
+    expect(reingested).toEqual(['/api/library/document/1/reingest'])
+    await page.screenshot({ path: 'test-results/library-failed-status.png' })
+  })
+})

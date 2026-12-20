@@ -5,6 +5,7 @@ import {
   failEnrichmentRun,
   withEnrichmentRun,
   computeProcessingStatus,
+  processingFailures,
   type EnrichmentRunSummary,
 } from './enrichment-run'
 
@@ -199,10 +200,33 @@ describe('computeProcessingStatus', () => {
     expect(computeProcessingStatus(allPreprocessingCompleted())).toBe('ready')
   })
 
-  it('returns processing when a preprocessing kind failed', () => {
+  it('returns failed when a preprocessing kind failed and nothing is running', () => {
     const runs = allPreprocessingCompleted()
     runs[6] = run('initial_translation_refinement', 'failed', 7)
+    expect(computeProcessingStatus(runs)).toBe('failed')
+  })
+
+  it('returns failed when storing the original failed', () => {
+    expect(computeProcessingStatus([run('document_stored', 'failed', 1)])).toBe('failed')
+  })
+
+  it('keeps processing while a later step runs after a partial failure', () => {
+    // The workflow continues past rejected chunk embeddings.
+    const runs = [
+      run('document_stored', 'completed', 1),
+      run('chunk_embedding', 'failed', 2),
+      run('entity_extraction', 'in_progress', 3),
+    ]
     expect(computeProcessingStatus(runs)).toBe('processing')
+  })
+
+  it('clears a failure once a newer run of that kind completes', () => {
+    const runs = [
+      ...allPreprocessingCompleted().filter((r) => r.kind !== 'chunk_embedding'),
+      run('chunk_embedding', 'failed', 20, '2026-01-01T00:00:00.000Z'),
+      run('chunk_embedding', 'completed', 21, '2026-01-02T00:00:00.000Z'),
+    ]
+    expect(computeProcessingStatus(runs)).toBe('ready')
   })
 
   it('ignores entity_resolution when deciding ready', () => {
@@ -216,7 +240,7 @@ describe('computeProcessingStatus', () => {
       run('initial_translation', 'failed', 99, '2026-01-02T00:00:00.000Z'),
     ]
     // The failed run is newer (later startedAt), so it wins over the completed one.
-    expect(computeProcessingStatus(runs)).toBe('processing')
+    expect(computeProcessingStatus(runs)).toBe('failed')
   })
 
   it('breaks startedAt ties using the higher id', () => {
@@ -225,6 +249,33 @@ describe('computeProcessingStatus', () => {
       run('initial_translation', 'failed', 100),
     ]
     // Same startedAt as the original id-6 completed run; id 100 > 6 so it wins.
-    expect(computeProcessingStatus(runs)).toBe('processing')
+    expect(computeProcessingStatus(runs)).toBe('failed')
+  })
+})
+
+describe('processingFailures', () => {
+  const run = (kind: string, status: string, id: number, error: string | null = null) => ({
+    id,
+    kind,
+    status,
+    startedAt: `2026-01-01T00:00:0${id % 10}.000Z`,
+    error,
+  })
+
+  it('lists the latest failed preprocessing runs in pipeline order', () => {
+    const runs = [
+      run('initial_translation', 'failed', 5, 'MT down'),
+      run('document_stored', 'completed', 1),
+      run('chunk_embedding', 'failed', 2, '3 of 9 chunk embeddings rejected'),
+      run('entity_resolution', 'failed', 6, 'not preprocessing'),
+    ]
+    expect(processingFailures(runs)).toEqual([
+      { kind: 'chunk_embedding', error: '3 of 9 chunk embeddings rejected' },
+      { kind: 'initial_translation', error: 'MT down' },
+    ])
+  })
+
+  it('ignores a failure superseded by a newer run', () => {
+    expect(processingFailures([run('chunk_embedding', 'failed', 1, 'x'), run('chunk_embedding', 'completed', 2)])).toEqual([])
   })
 })

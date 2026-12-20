@@ -101,13 +101,19 @@ export async function withEnrichmentRun<T>(
   }
 }
 
-export type ProcessingStatus = 'pending' | 'processing' | 'ready'
+export type ProcessingStatus = 'pending' | 'processing' | 'ready' | 'failed'
 
 export interface EnrichmentRunSummary {
   id: number
   kind: string
   status: string
   startedAt: string
+  error?: string | null
+}
+
+export interface ProcessingFailure {
+  kind: string
+  error: string | null
 }
 
 /**
@@ -125,12 +131,7 @@ export const PREPROCESSING_KINDS: EnrichmentKind[] = [
   'initial_translation_refinement',
 ]
 
-/**
- * Derive a document's 3-state processing status from its enrichment runs.
- * Only the latest run per kind counts, where "latest" means highest
- * startedAt, then highest id as a tiebreaker.
- */
-export function computeProcessingStatus(runs: EnrichmentRunSummary[]): ProcessingStatus {
+function latestRunByKind(runs: EnrichmentRunSummary[]): Map<string, EnrichmentRunSummary> {
   const latestByKind = new Map<string, EnrichmentRunSummary>()
   for (const run of runs) {
     const existing = latestByKind.get(run.kind)
@@ -142,12 +143,43 @@ export function computeProcessingStatus(runs: EnrichmentRunSummary[]): Processin
       latestByKind.set(run.kind, run)
     }
   }
+  return latestByKind
+}
+
+/**
+ * Preprocessing steps whose latest run failed, in pipeline order. Only the
+ * latest run per kind counts, so a successful retry clears its failure.
+ */
+export function processingFailures(runs: EnrichmentRunSummary[]): ProcessingFailure[] {
+  const latestByKind = latestRunByKind(runs)
+  return PREPROCESSING_KINDS.flatMap((kind) => {
+    const run = latestByKind.get(kind)
+    return run?.status === 'failed' ? [{ kind, error: run.error ?? null }] : []
+  })
+}
+
+/**
+ * Derive a document's processing status from its enrichment runs. Only the
+ * latest run per kind counts, where "latest" means highest startedAt, then
+ * highest id as a tiebreaker.
+ *
+ * - pending: the original isn't stored and chunked yet
+ * - processing: preprocessing is under way
+ * - ready: every preprocessing step completed
+ * - failed: a preprocessing step failed and none is still running. The ingest
+ *   workflow carries on past some partial failures (a few rejected chunk
+ *   embeddings), so a failure only becomes the status once nothing is left in
+ *   progress.
+ */
+export function computeProcessingStatus(runs: EnrichmentRunSummary[]): ProcessingStatus {
+  const latestByKind = latestRunByKind(runs)
+  const latest = PREPROCESSING_KINDS.map((kind) => latestByKind.get(kind))
+  const running = latest.some((run) => run?.status === 'in_progress')
+  if (!running && latest.some((run) => run?.status === 'failed')) return 'failed'
 
   const stored = latestByKind.get('document_stored')
   if (!stored || stored.status !== 'completed') return 'pending'
 
-  const allDone = PREPROCESSING_KINDS.every(
-    (kind) => latestByKind.get(kind)?.status === 'completed'
-  )
+  const allDone = latest.every((run) => run?.status === 'completed')
   return allDone ? 'ready' : 'processing'
 }

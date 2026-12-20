@@ -118,3 +118,16 @@ Three separately tested and committed phases:
 2. Upload handler + ingest workflow restructuring.
 3. List-endpoint `processing_status` + LibraryView column + DocumentView
    translate-mode warning.
+
+## Addendum (2026-12-19): Failed state
+
+A fourth state, **Failed**, was added at the user's request: before, a failed
+step left a document showing Pending or Processing forever. A document is
+Failed when the latest run of some preprocessing kind failed and no
+preprocessing run is still `in_progress` (the ingest workflow continues past
+partial failures such as rejected chunk embeddings, so a failure only becomes
+the status once the pipeline has stopped). A newer completed run of that kind
+clears it. The list endpoint also returns `processing_failures` (kind + error,
+pipeline order), shown in the chip's tooltip; when text extraction
+(`document_stored`) failed, the table offers Retry via
+`POST /api/library/document/:id/reingest`.

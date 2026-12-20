@@ -12,7 +12,9 @@ interface Document {
   date_last_accessed: string | null
   extracted_doc_char_count: number | null
   extracted_doc_unique_char_count: number | null
-  processing_status: 'pending' | 'processing' | 'ready'
+  processing_status: 'pending' | 'processing' | 'ready' | 'failed'
+  /** Failed preprocessing steps (kind + error) when processing_status is 'failed'. */
+  processing_failures?: { kind: string; error: string | null }[]
 }
 
 /** The name the tree shows: the extracted title, else the uploaded filename. */
@@ -150,6 +152,7 @@ const folderTypes = [
   { title: 'Series', value: 'series' },
   { title: 'Collection', value: 'collection' },
 ]
+const newFolderParentId = ref<number | null>(null)
 const creatingFolder = ref(false)
 const createFolderError = ref<string | null>(null)
 
@@ -160,12 +163,68 @@ const selectedDocument = ref<Document | null>(null)
 const selectedFolderId = ref<number | null>(null)
 const currentFolderId = ref<number | null>(null)
 const currentFolderName = computed(() =>
-  currentFolderId.value === null
-    ? null
-    : (folders.value.find((f) => f.id === currentFolderId.value)?.name ?? null),
+  currentFolderId.value === null ? null : (folderPaths.value.get(currentFolderId.value) ?? null),
 )
-const sortedFolders = computed(() =>
-  [...folders.value].sort((a, b) => naturalCompare(a.name, b.name)),
+
+/** Each folder's path from the root ("Series / Book"), so same-named folders are told apart. */
+const folderPaths = computed(() => {
+  const byId = new Map(folders.value.map((f) => [f.id, f]))
+  const paths = new Map<number, string>()
+  for (const folder of folders.value) {
+    const names: string[] = []
+    const seen = new Set<number>()
+    let cursor: Folder | undefined = folder
+    while (cursor && !seen.has(cursor.id)) {
+      seen.add(cursor.id)
+      names.unshift(cursor.name)
+      cursor = cursor.parentId === null ? undefined : byId.get(cursor.parentId)
+    }
+    paths.set(folder.id, names.join(' / '))
+  }
+  return paths
+})
+
+interface FolderOption extends Folder {
+  path: string
+}
+const sortedFolders = computed<FolderOption[]>(() =>
+  folders.value
+    .map((f) => ({ ...f, path: folderPaths.value.get(f.id) ?? f.name }))
+    .sort((a, b) => naturalCompare(a.path, b.path)),
+)
+
+/** The folder and everything inside it: where it cannot be moved to. */
+function folderAndDescendants(folderId: number): Set<number> {
+  const out = new Set<number>([folderId])
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const f of folders.value) {
+      if (f.parentId !== null && out.has(f.parentId) && !out.has(f.id)) {
+        out.add(f.id)
+        grew = true
+      }
+    }
+  }
+  return out
+}
+
+// Move folder dialog
+const moveFolderDialog = ref(false)
+const moveFolderTarget = ref<FolderRef | null>(null)
+const moveFolderParentId = ref<number | null>(null)
+const moveFolderCurrentParentId = ref<number | null>(null)
+const movingFolder = ref(false)
+const moveFolderError = ref<string | null>(null)
+const moveFolderOptions = computed(() => {
+  if (!moveFolderTarget.value) return sortedFolders.value
+  const excluded = folderAndDescendants(moveFolderTarget.value.id)
+  return sortedFolders.value.filter((f) => !excluded.has(f.id))
+})
+const moveFolderCurrentPath = computed(() =>
+  moveFolderCurrentParentId.value === null
+    ? null
+    : (folderPaths.value.get(moveFolderCurrentParentId.value) ?? null),
 )
 const movingDocument = ref(false)
 const moveError = ref<string | null>(null)
@@ -242,12 +301,60 @@ const statusChipColor: Record<Document['processing_status'], string> = {
   pending: 'grey',
   processing: 'blue',
   ready: 'green',
+  failed: 'error',
 }
 
 const statusChipLabel: Record<Document['processing_status'], string> = {
   pending: 'Pending',
   processing: 'Processing',
   ready: 'Ready',
+  failed: 'Failed',
+}
+
+const STEP_LABELS: Record<string, string> = {
+  document_stored: 'Text extraction',
+  chunk_embedding: 'Embedding',
+  entity_extraction: 'Entity extraction',
+  coreference_resolution: 'Coreference',
+  relationship_extraction: 'Relationship extraction',
+  initial_translation: 'Initial translation',
+  initial_translation_refinement: 'Translation refinement',
+}
+
+function failureSummary(doc: Document): string {
+  return (doc.processing_failures ?? [])
+    .map((f) => `${STEP_LABELS[f.kind] ?? f.kind} failed${f.error ? `: ${f.error}` : ''}`)
+    .join('\n')
+}
+
+// Retry re-runs ingestion from scratch, which the server allows only while the
+// document has no chunks — i.e. when text extraction itself failed.
+function canRetry(doc: Document): boolean {
+  return (
+    doc.processing_status === 'failed' &&
+    (doc.processing_failures ?? []).some((f) => f.kind === 'document_stored')
+  )
+}
+
+const retryingIds = ref(new Set<number>())
+
+async function retryIngest(doc: Document) {
+  retryingIds.value = new Set(retryingIds.value).add(doc.id)
+  uploadError.value = null
+  uploadSuccess.value = null
+  try {
+    const response = await fetch(`/api/library/document/${doc.id}/reingest`, { method: 'POST' })
+    const result = (await response.json().catch(() => ({}))) as { error?: string }
+    if (!response.ok) throw new Error(result.error || `Retry failed (HTTP ${response.status})`)
+    uploadSuccess.value = `Processing “${displayName(doc)}” again.`
+    await fetchDocuments()
+  } catch (err) {
+    uploadError.value = err instanceof Error ? err.message : 'Retry failed'
+  } finally {
+    const next = new Set(retryingIds.value)
+    next.delete(doc.id)
+    retryingIds.value = next
+  }
 }
 
 function downloadDocument(doc: Document) {
@@ -299,18 +406,27 @@ async function fetchDocuments({ quiet = false } = {}) {
 }
 
 // While any document is still being ingested, poll so its status chip moves on
-// without a reload. Stop once nothing has changed for a while (a failed step
-// leaves a document "Processing" for good).
+// without a reload. Stop once nothing has changed for a while (a workflow that
+// dies without recording a failure would otherwise be polled forever). A
+// "Failed" seen just after a change gets a short grace period: between two
+// pipeline steps a partial failure can look final for a moment.
 const STATUS_POLL_MS = 5000
 const STATUS_POLL_IDLE_LIMIT_MS = 10 * 60 * 1000
+const FAILED_GRACE_MS = 60 * 1000
 let statusTimer: ReturnType<typeof setTimeout> | null = null
 let lastStatusChange = Date.now()
 
 function scheduleStatusRefresh() {
   if (statusTimer) clearTimeout(statusTimer)
   statusTimer = null
-  const inFlight = documents.value.some((d) => d.processing_status !== 'ready')
-  if (!inFlight || Date.now() - lastStatusChange > STATUS_POLL_IDLE_LIMIT_MS) return
+  const sinceChange = Date.now() - lastStatusChange
+  const inFlight = documents.value.some(
+    (d) =>
+      d.processing_status === 'pending' ||
+      d.processing_status === 'processing' ||
+      (d.processing_status === 'failed' && sinceChange < FAILED_GRACE_MS),
+  )
+  if (!inFlight || sinceChange > STATUS_POLL_IDLE_LIMIT_MS) return
   statusTimer = setTimeout(() => void fetchDocuments({ quiet: true }), STATUS_POLL_MS)
 }
 
@@ -335,13 +451,28 @@ async function fetchDirectoryTree({ quiet = false } = {}) {
   }
 }
 
-async function openCreateFolderDialog() {
+async function openCreateFolderDialog(parentId: number | null = null) {
   newFolderName.value = ''
   newFolderType.value = 'collection'
   newFolderScopeId.value = null
+  newFolderParentId.value = parentId
   createFolderError.value = null
-  await fetchScopes()
+  await Promise.all([fetchScopes(), fetchFolders()])
   createFolderDialog.value = true
+}
+
+function openCreateSubfolderDialog() {
+  if (!contextMenuTarget.value || contextMenuTarget.value.type !== 'folder') return
+  const parentId = folderIdOf(contextMenuTarget.value)
+  contextMenu.value = false
+  openCreateFolderDialog(parentId)
+}
+
+/** Expand a folder in the tree, so a folder just put inside it is in view. */
+function expandFolder(folderId: number | null) {
+  if (folderId === null) return
+  const node = `group-${folderId}`
+  if (!openFolders.value.includes(node)) openFolders.value = [...openFolders.value, node]
 }
 
 async function createFolder() {
@@ -361,6 +492,7 @@ async function createFolder() {
         name: newFolderName.value.trim(),
         groupType: newFolderType.value,
         knowledgeScopeId: newFolderScopeId.value,
+        parentId: newFolderParentId.value,
       }),
     })
 
@@ -370,9 +502,11 @@ async function createFolder() {
     }
 
     createFolderDialog.value = false
+    expandFolder(newFolderParentId.value)
     newFolderName.value = ''
     newFolderType.value = 'collection'
     newFolderScopeId.value = null
+    newFolderParentId.value = null
     await fetchDirectoryTree()
   } catch (err) {
     createFolderError.value = err instanceof Error ? err.message : 'Failed to create folder'
@@ -497,6 +631,44 @@ async function renameFolder() {
     renameFolderError.value = err instanceof Error ? err.message : 'Failed to rename folder'
   } finally {
     renamingFolder.value = false
+  }
+}
+
+async function openMoveFolderDialog() {
+  if (!contextMenuTarget.value || contextMenuTarget.value.type !== 'folder') return
+  const target = { id: folderIdOf(contextMenuTarget.value), name: contextMenuTarget.value.name }
+  contextMenu.value = false
+  moveFolderTarget.value = target
+  moveFolderError.value = null
+  await fetchFolders()
+  // Start from where the folder is, so "Move" never silently means "to the root".
+  moveFolderCurrentParentId.value = folders.value.find((f) => f.id === target.id)?.parentId ?? null
+  moveFolderParentId.value = moveFolderCurrentParentId.value
+  moveFolderDialog.value = true
+}
+
+async function moveFolder() {
+  if (!moveFolderTarget.value) return
+  movingFolder.value = true
+  moveFolderError.value = null
+  try {
+    const response = await fetch(`/api/library/folder/${moveFolderTarget.value.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: moveFolderParentId.value }),
+    })
+    if (!response.ok) {
+      const data = await response.json()
+      throw new Error(data.error || 'Failed to move folder')
+    }
+    moveFolderDialog.value = false
+    expandFolder(moveFolderParentId.value)
+    moveFolderTarget.value = null
+    await Promise.all([fetchDirectoryTree(), fetchFolders()])
+  } catch (err) {
+    moveFolderError.value = err instanceof Error ? err.message : 'Failed to move folder'
+  } finally {
+    movingFolder.value = false
   }
 }
 
@@ -899,7 +1071,7 @@ async function submitGutenbergImport() {
         <v-btn
           variant="outlined"
           prepend-icon="mdi-folder-plus"
-          @click="openCreateFolderDialog"
+          @click="openCreateFolderDialog()"
         >
           Create Folder
         </v-btn>
@@ -1074,7 +1246,22 @@ async function submitGutenbergImport() {
           </v-chip>
         </template>
         <template #item.processing_status="{ item }">
-          <v-chip :color="statusChipColor[item.processing_status]" size="small" variant="tonal">
+          <v-tooltip v-if="item.processing_status === 'failed'" location="top" max-width="420">
+            <template #activator="{ props: tip }">
+              <v-chip
+                v-bind="tip"
+                :color="statusChipColor.failed"
+                size="small"
+                variant="tonal"
+                prepend-icon="mdi-alert-circle-outline"
+                data-testid="status-failed"
+              >
+                {{ statusChipLabel.failed }}
+              </v-chip>
+            </template>
+            <span class="failure-summary">{{ failureSummary(item) || 'A processing step failed.' }}</span>
+          </v-tooltip>
+          <v-chip v-else :color="statusChipColor[item.processing_status]" size="small" variant="tonal">
             {{ statusChipLabel[item.processing_status] }}
           </v-chip>
         </template>
@@ -1086,6 +1273,17 @@ async function submitGutenbergImport() {
         </template>
         <template #item.actions="{ item }">
           <div class="d-flex flex-nowrap">
+            <v-btn
+              v-if="canRetry(item)"
+              icon="mdi-refresh"
+              size="small"
+              variant="text"
+              color="error"
+              title="Retry processing"
+              :loading="retryingIds.has(item.id)"
+              data-testid="retry-ingest"
+              @click="retryIngest(item)"
+            />
             <v-btn
               icon="mdi-folder-move"
               size="small"
@@ -1305,6 +1503,19 @@ async function submitGutenbergImport() {
             variant="outlined"
             class="mb-4"
           />
+          <v-autocomplete
+            v-model="newFolderParentId"
+            :items="sortedFolders"
+            item-title="path"
+            item-value="id"
+            label="Inside folder"
+            variant="outlined"
+            clearable
+            persistent-placeholder
+            placeholder="Library root (no folder)"
+            class="mb-4"
+            data-testid="new-folder-parent"
+          />
           <KnowledgeScopePicker
             v-model="newFolderScopeId"
             label="Knowledge scope affinity (optional)"
@@ -1349,7 +1560,7 @@ async function submitGutenbergImport() {
           <v-autocomplete
             v-model="selectedFolderId"
             :items="sortedFolders"
-            item-title="name"
+            item-title="path"
             item-value="id"
             label="Destination folder"
             variant="outlined"
@@ -1379,6 +1590,60 @@ async function submitGutenbergImport() {
             :disabled="selectedFolderId === currentFolderId"
             data-testid="move-submit"
             @click="moveDocumentToFolder"
+          >
+            Move
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <!-- Move Folder Dialog -->
+    <v-dialog v-model="moveFolderDialog" max-width="400">
+      <v-card>
+        <v-card-title>Move Folder</v-card-title>
+        <v-card-text>
+          <v-alert v-if="moveFolderError" type="error" density="compact" class="mb-4">
+            {{ moveFolderError }}
+          </v-alert>
+          <p v-if="moveFolderTarget" class="text-body-2 mb-1">
+            Moving: <strong>{{ moveFolderTarget.name }}</strong>
+          </p>
+          <p class="text-caption text-medium-emphasis mb-4" data-testid="move-folder-current">
+            Currently in: {{ moveFolderCurrentPath ?? 'Library root' }}
+          </p>
+          <v-autocomplete
+            v-model="moveFolderParentId"
+            :items="moveFolderOptions"
+            item-title="path"
+            item-value="id"
+            label="Move into"
+            variant="outlined"
+            clearable
+            persistent-placeholder
+            placeholder="Library root"
+            hint="Documents keep their knowledge scopes; those without one inherit from their new parent folders."
+            persistent-hint
+            data-testid="move-folder-parent"
+          >
+            <template #item="{ props, item }">
+              <v-list-item v-bind="props">
+                <template #append>
+                  <v-chip size="x-small" variant="text">{{ item.raw.groupType }}</v-chip>
+                </template>
+              </v-list-item>
+            </template>
+          </v-autocomplete>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="moveFolderDialog = false">Cancel</v-btn>
+          <v-btn
+            color="primary"
+            variant="flat"
+            :loading="movingFolder"
+            :disabled="moveFolderParentId === moveFolderCurrentParentId"
+            data-testid="move-folder-submit"
+            @click="moveFolder"
           >
             Move
           </v-btn>
@@ -1498,8 +1763,14 @@ async function submitGutenbergImport() {
           <v-list-item prepend-icon="mdi-web" @click="triggerImportUrlToFolder">
             <v-list-item-title>Import URL to Folder</v-list-item-title>
           </v-list-item>
+          <v-list-item prepend-icon="mdi-folder-plus" @click="openCreateSubfolderDialog">
+            <v-list-item-title>New Subfolder</v-list-item-title>
+          </v-list-item>
           <v-list-item prepend-icon="mdi-pencil" @click="openRenameFolderDialog">
             <v-list-item-title>Edit Folder</v-list-item-title>
+          </v-list-item>
+          <v-list-item prepend-icon="mdi-folder-move" @click="openMoveFolderDialog">
+            <v-list-item-title>Move Folder</v-list-item-title>
           </v-list-item>
         </template>
         <template v-else-if="contextMenuTarget?.type === 'document'">
@@ -1533,6 +1804,10 @@ async function submitGutenbergImport() {
   /* Wrap long chapter titles instead of cutting off the part that tells them apart. */
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.failure-summary {
+  white-space: pre-line;
 }
 
 .recent-card {
