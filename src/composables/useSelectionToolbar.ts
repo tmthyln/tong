@@ -209,15 +209,26 @@ export function useSelectionToolbar(
 
   // ── Mouse event handlers ──────────────────────────────────────────────────
 
-  function onDocumentMouseDown(e: MouseEvent) {
-    if (toolbarRef.value?.contains(e.target as Node)) return
-    if ((e.target as Element).closest?.('.entity-underline')) return
-    if ((e.target as Element).closest?.('.v-overlay')) return
+  function closeToolbar() {
     toolbar.value.show = false
     activeEntityId.value   = null
     activeEntityText.value = null
     activeParentId.value   = null
     applyEntityHighlights()
+  }
+
+  function onDocumentMouseDown(e: MouseEvent) {
+    if (toolbarRef.value?.contains(e.target as Node)) return
+    if ((e.target as Element).closest?.('.entity-underline')) return
+    if ((e.target as Element).closest?.('.v-overlay')) return
+    closeToolbar()
+  }
+
+  /** Escape closes the toolbar or popup (unless a menu inside it handles the key first). */
+  function onDocumentKeyDown(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || e.defaultPrevented || !toolbar.value.show) return
+    if ((e.target as Element | null)?.closest?.('.v-overlay')) return
+    closeToolbar()
   }
 
   function onContentDblClick(e: MouseEvent) {
@@ -513,10 +524,12 @@ export function useSelectionToolbar(
 
   onMounted(() => {
     window.document.addEventListener('mousedown', onDocumentMouseDown)
+    window.document.addEventListener('keydown', onDocumentKeyDown)
   })
 
   onUnmounted(() => {
     window.document.removeEventListener('mousedown', onDocumentMouseDown)
+    window.document.removeEventListener('keydown', onDocumentKeyDown)
     window.removeEventListener('pointermove', onDragMove)
     window.removeEventListener('pointerup', onDragEnd)
   })
