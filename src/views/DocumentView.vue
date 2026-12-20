@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
+import { ref, onMounted, onBeforeUnmount, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { useLocalStorage } from '@vueuse/core'
 import { marked } from 'marked'
@@ -10,6 +10,7 @@ import { useSelectionToolbar } from '../composables/useSelectionToolbar'
 import { useTranslationAgent } from '../composables/useTranslationAgent'
 import { useAlignmentView } from '../composables/useAlignmentView'
 import InlineSuggestions from '../components/agent/InlineSuggestions.vue'
+import TranslationEditor from '../components/translation/TranslationEditor.vue'
 import type { Entity, Chunk, Document, SimilarDoc } from '../types/document'
 import { isTranslationNotReady, type EnrichmentRunStatus } from '../composables/translationReadiness'
 
@@ -61,11 +62,15 @@ function scheduleSeen(chunkId: number) {
 }
 
 function onVisibilityChange() {
-  if (window.document.visibilityState === 'hidden') flushSeen(true)
+  if (window.document.visibilityState === 'hidden') {
+    flushSeen(true)
+    flushAllSaves()
+  }
 }
 
 function onPageHide() {
   flushSeen(true)
+  flushAllSaves()
 }
 
 const documentTitle = computed(() => {
@@ -249,32 +254,64 @@ const {
   currentDraftIndices,
   focusedChunkId,
   saveStatus,
-  compareState,
+  comparison,
   draftMenuOpen,
-  diffEditorRefs,
   scheduleSave,
   flushSave,
-  loadDraft,
+  flushAllSaves,
   startCompare,
-  exitCompare,
-  onDiffInput,
+  closeCompare,
   onDraftChanged,
   shownDraftMeta,
-  viewingOlderDraft,
   restoreDraft,
-  showLatestDraft,
   retranslating,
   retranslated,
   watchRetranslation,
 } = useTranslation(document, computeOverview, documentMode)
 
-/** Compare → "Restore draft N": leave compare without saving its editor, open draft N and make it the latest. */
-async function restoreComparedDraft(chunk: Chunk) {
-  const i = compareState.value[chunk.id]?.draftIndex
-  if (i == null) return
-  delete compareState.value[chunk.id]
-  await loadDraft(chunk, i)
-  restoreDraft(chunk)
+const comparedChunk = computed(() => document.value?.chunks.find((c) => c.id === comparison.value?.chunkId) ?? null)
+const comparedMeta = computed(() => {
+  const c = comparedChunk.value, cmp = comparison.value
+  return c && cmp ? c.translationDrafts?.find((d) => d.draftNumber === c.availableTranslationDrafts[cmp.draftIndex - 1]) ?? null : null
+})
+
+/** Compare → "Restore draft N": make draft N the passage's text again, as a new draft. */
+function restoreComparedDraft() {
+  const c = comparedChunk.value, i = comparison.value?.draftIndex
+  if (c && i != null) void restoreDraft(c, i)
+}
+
+// ── The translation editor ────────────────────────────────────────────────────
+
+const editorRef = ref<InstanceType<typeof TranslationEditor> | null>(null)
+const chunkIds = computed(() => document.value?.chunks.map((c) => c.id) ?? [])
+/** Height of each passage's row (source, translation and passage rail side by side), from the editor's measurement. */
+const rowHeights = ref<Record<number, number>>({})
+const rowStyle = (chunkId: number) => (rowHeights.value[chunkId] ? { minHeight: `${rowHeights.value[chunkId]}px` } : undefined)
+const passageClasses = computed<Record<number, string>>(() =>
+  focusedChunkId.value != null ? { [focusedChunkId.value]: 'cm-passage--active' } : {})
+
+/** Natural height of what sits beside a passage's translation: its source (with inline suggestions) or its rail. */
+function sideHeight(chunkId: number): number | null {
+  const src = window.document.querySelector<HTMLElement>(`[data-row-inner="${chunkId}"]`)
+  const rail = window.document.querySelector<HTMLElement>(`[data-rail-inner="${chunkId}"]`)
+  if (!src && !rail) return null
+  return Math.max(src?.offsetHeight ?? 0, rail?.offsetHeight ?? 0)
+}
+
+const rowObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => editorRef.value?.remeasure())
+function observeRowInner(el: unknown) {
+  if (el instanceof HTMLElement) rowObserver?.observe(el)
+}
+
+function onEditorEdit(chunkId: number, text: string) {
+  translations.value[chunkId] = text
+  scheduleSave(chunkId)
+}
+
+function onEditorFocus(chunkId: number | null) {
+  focusedChunkId.value = chunkId
+  if (chunkId == null) flushAllSaves()
 }
 
 /** The hover note stays on screen near the right edge (it is up to 360px wide). */
@@ -310,7 +347,6 @@ const {
   alignmentEnabled,
   alignmentOn,
   toggleAlignment,
-  editingChunkId,
   alignmentComputing,
   isAligned,
   alignerStatus,
@@ -319,8 +355,8 @@ const {
   alignerError,
   onAlignmentMouseMove,
   onAlignmentMouseLeave,
-  startEdit,
-  stopEdit,
+  setDraftSurface,
+  paintAlignmentSelection,
   registerAlignmentSource,
   alignmentHoverNote,
   chunkAlignmentIssues,
@@ -340,10 +376,8 @@ const {
   flashIssue,
   judgeOutcome,
   highlightSourceCounterparts,
-} = useAlignmentView(document, translations, translationMode, (chunkId) => {
-  const chunk = document.value?.chunks.find((c) => c.id === chunkId)
-  return !chunk || !viewingOlderDraft(chunk)
-})
+} = useAlignmentView(document, translations, translationMode)
+watch(editorRef, (ed) => setDraftSurface(ed?.surface ?? null))
 // A clicked entity's mentions are highlighted in the source: highlight their counterparts in the drafts too.
 watch([activeEntityId, activeParentId], async () => {
   await nextTick()
@@ -501,7 +535,7 @@ watch(translationMode, async (val) => {
   }
   await nextTick()
   computeOverview()
-  const grid = window.document.querySelector<HTMLElement>('.translation-grid')
+  const grid = window.document.querySelector<HTMLElement>('.tx-columns')
   if (grid) {
     gridResizeObserver = new ResizeObserver(computeOverview)
     gridResizeObserver.observe(grid)
@@ -573,12 +607,16 @@ onMounted(() => {
   fetchEnrichments()
 })
 
+// pending edits are saved before useTranslation's own unmount clears their timers
+onBeforeUnmount(() => flushAllSaves())
+
 onUnmounted(() => {
   window.removeEventListener('resize', computeOverview)
   window.document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('pagehide', onPageHide)
   flushSeen(true)
   gridResizeObserver?.disconnect()
+  rowObserver?.disconnect()
   chunkObserver?.disconnect()
   chunkObserver = null
   observedChunks.clear()
@@ -739,115 +777,105 @@ onUnmounted(() => {
         @mousemove="onAlignmentMouseMove"
         @mouseleave="onAlignmentMouseLeave"
       >
-        <v-card class="translation-text-card" />
-        <div class="translation-grid">
-          <template v-for="(chunk, chunkIndex) in document.chunks" :key="chunk.id">
-            <div
-              class="document-content translation-chunk-text"
-              :class="{
-                'translation-chunk-text--active': focusedChunkId === chunk.id,
-                'translation-chunk-text--ai':    translationMode && translatorStatus(chunk) === 'ai',
-                'translation-chunk-text--self':  translationMode && translatorStatus(chunk) === 'self',
-                'translation-chunk-text--other': translationMode && translatorStatus(chunk) === 'other',
-              }"
-              :data-chunk-id="chunk.id"
-              :ref="(el) => registerAlignmentSource(chunk.id, el as Element | null)"
-              v-html="renderChunk(chunk)"
-            />
-            <div v-if="documentMode === 'translation'" class="translation-chunk-input" :data-chunk-id="chunk.id">
-              <!-- An older draft opened from the history -->
-              <div v-if="viewingOlderDraft(chunk) && !compareState[chunk.id]" class="older-draft-bar" role="status">
-                <v-icon size="small" icon="mdi-history" />
-                <span>Viewing older draft {{ currentDraftIndices[chunk.id] }} of {{ chunk.availableTranslationDrafts.length }}. Edits are saved as a new draft.</span>
-                <v-spacer />
-                <v-btn size="x-small" variant="text" @click="restoreDraft(chunk)">Restore as latest</v-btn>
-                <v-btn size="x-small" variant="text" @click="showLatestDraft(chunk)">Back to latest</v-btn>
-              </div>
-              <!-- Compare mode: side-by-side diff -->
-              <template v-if="compareState[chunk.id]">
-                <div class="diff-view">
-                  <div class="diff-panel">
-                    <div class="diff-panel-header">Draft {{ compareState[chunk.id]!.draftIndex }}</div>
-                    <div class="diff-content" v-html="compareState[chunk.id]!.oldHtml"></div>
-                  </div>
-                  <div class="diff-panel">
-                    <div class="diff-panel-header">Draft {{ currentDraftIndices[chunk.id] }} (editing)</div>
-                    <div
-                      contenteditable="true"
-                      class="diff-content diff-content--editable"
-                      :ref="(el) => { diffEditorRefs[chunk.id] = el as HTMLElement | null }"
-                      @input="onDiffInput(chunk.id, $event)"
-                    />
-                  </div>
-                </div>
-                <div class="diff-exit-row">
-                  <v-btn
-                    v-if="canEdit"
-                    size="small"
-                    variant="text"
-                    density="compact"
-                    prepend-icon="mdi-history"
-                    @click="restoreComparedDraft(chunk)"
-                  >Restore draft {{ compareState[chunk.id]!.draftIndex }}</v-btn>
-                  <v-btn size="small" variant="text" density="compact" @click="exitCompare(chunk.id)">Done</v-btn>
-                </div>
-              </template>
-
-              <!-- Alignment view: the draft as text, word-aligned to the source; click to edit -->
-              <div
-                v-else-if="alignmentOn && editingChunkId !== chunk.id && translations[chunk.id]"
-                class="aligned-draft"
-                :class="{ 'aligned-draft--pending': !isAligned(chunk.id) }"
-                :data-chunk-id="chunk.id"
-                title="Click to edit"
-                tabindex="0"
-                aria-describedby="aligned-draft-hint"
-                @click="startEdit(chunk.id, $event)"
-                @keydown.enter.self.prevent="startEdit(chunk.id)"
-                @keydown.space.self.prevent="startEdit(chunk.id)"
-              >{{ translations[chunk.id] }}</div>
-
-              <!-- Normal mode: textarea -->
-              <template v-else>
-                <v-textarea
-                  v-model="translations[chunk.id]"
-                  variant="outlined"
-                  hide-details
-                  auto-grow
-                  rows="3"
-                  :readonly="!canEdit"
-                  :aria-label="`Translation of passage ${chunkIndex + 1}`"
-                  :placeholder="canEdit ? 'Translation…' : 'No translation yet'"
-                  @focus="focusedChunkId = chunk.id"
-                  @blur="focusedChunkId = null; flushSave(chunk.id); stopEdit(chunk.id)"
-                  @input="scheduleSave(chunk.id)"
-                  @keydown.esc="($event.target as HTMLElement).blur()"
+        <!-- Translation: the source passages beside one continuous editor and a rail of passage details -->
+        <div v-if="documentMode === 'translation'" class="tx-columns">
+          <v-card class="tx-source">
+            <div v-for="chunk in document.chunks" :key="chunk.id" class="tx-row" :style="rowStyle(chunk.id)">
+              <div :ref="observeRowInner" class="tx-row-inner" :data-row-inner="chunk.id">
+                <div
+                  class="document-content translation-chunk-text"
+                  :class="{
+                    'translation-chunk-text--active': focusedChunkId === chunk.id,
+                    'translation-chunk-text--ai':    translatorStatus(chunk) === 'ai',
+                    'translation-chunk-text--self':  translatorStatus(chunk) === 'self',
+                    'translation-chunk-text--other': translatorStatus(chunk) === 'other',
+                  }"
+                  :data-chunk-id="chunk.id"
+                  :ref="(el) => registerAlignmentSource(chunk.id, el as Element | null)"
+                  v-html="renderChunk(chunk)"
                 />
-              </template>
-
-              <!-- Below-box meta row -->
-              <div v-if="chunk.availableTranslationDrafts.length > 0 || chunk.translationTranslator || saveStatus[chunk.id] || retranslating.has(chunk.id) || (alignmentOn && chunkAlignmentIssues(chunk.id).length)" class="translation-meta-row">
-                <span v-if="shownDraftMeta(chunk).translator" class="translation-draft-label" :title="shownDraftMeta(chunk).translator ?? ''">
+                <InlineSuggestions
+                  :chunk-id="chunk.id"
+                  :current-draft="translations[chunk.id] ?? chunk.translation"
+                  :show-translations="true"
+                />
+              </div>
+            </div>
+          </v-card>
+          <div class="tx-target translation-chunk-input">
+            <TranslationEditor
+              ref="editorRef"
+              :chunk-ids="chunkIds"
+              :texts="translations"
+              :editable="canEdit"
+              :passage-classes="passageClasses"
+              :source-height="sideHeight"
+              :label="`Translation of ${documentTitle}`"
+              @edit="onEditorEdit"
+              @focus-passage="onEditorFocus"
+              @selection-change="paintAlignmentSelection"
+              @rows="rowHeights = $event"
+            />
+          </div>
+          <div class="tx-rail" aria-label="Passage details">
+            <div v-for="(chunk, chunkIndex) in document.chunks" :key="chunk.id" class="tx-row" :style="rowStyle(chunk.id)">
+              <div :ref="observeRowInner" class="tx-rail-inner" :data-rail-inner="chunk.id">
+                <v-menu v-if="chunk.availableTranslationDrafts.length > 0" v-model="draftMenuOpen[chunk.id]" location="bottom end">
+                  <template #activator="{ props }">
+                    <button
+                      v-bind="props"
+                      type="button"
+                      class="draft-picker-trigger"
+                      :title="`History of passage ${chunkIndex + 1}: ${chunk.availableTranslationDrafts.length} draft${chunk.availableTranslationDrafts.length === 1 ? '' : 's'}`"
+                      :aria-label="`History of passage ${chunkIndex + 1}`"
+                    >
+                      <v-icon size="14" icon="mdi-history" />
+                      {{ chunk.availableTranslationDrafts.length }}<span class="tx-rail-label"> draft{{ chunk.availableTranslationDrafts.length === 1 ? '' : 's' }}</span>
+                    </button>
+                  </template>
+                  <v-list density="compact" nav max-width="460">
+                    <v-list-subheader>Passage {{ chunkIndex + 1 }} · open a draft to compare or restore it</v-list-subheader>
+                    <v-list-item
+                      v-for="i in chunk.availableTranslationDrafts.length"
+                      :key="i"
+                      class="draft-history-item"
+                      @click="startCompare(chunk, i)"
+                    >
+                      <v-list-item-title>
+                        Draft {{ i }}<span v-if="i === chunk.availableTranslationDrafts.length" class="text-medium-emphasis"> (latest)</span>
+                        <template v-if="chunk.translationDrafts?.[i - 1]">
+                          <span class="text-medium-emphasis"> · {{ translatorLabel(chunk.translationDrafts[i - 1]!.translator, userId) }}<template v-if="chunk.translationDrafts[i - 1]!.dateLastModified"> · {{ formatDate(chunk.translationDrafts[i - 1]!.dateLastModified) }}</template></span>
+                        </template>
+                      </v-list-item-title>
+                      <v-list-item-subtitle v-if="chunk.translationDrafts?.[i - 1]?.preview" class="draft-history-preview">{{ chunk.translationDrafts[i - 1]!.preview }}</v-list-item-subtitle>
+                    </v-list-item>
+                  </v-list>
+                </v-menu>
+                <span v-if="shownDraftMeta(chunk).translator" class="tx-rail-author tx-rail-label" :title="shownDraftMeta(chunk).translator ?? ''">
                   {{ translatorLabel(shownDraftMeta(chunk).translator, userId) }}<template v-if="shownDraftMeta(chunk).dateLastModified"> · {{ formatDate(shownDraftMeta(chunk).dateLastModified) }}</template>
                 </span>
-                <span v-if="retranslated[chunk.id] && !retranslating.has(chunk.id)" class="translation-save-status">
-                  Retranslated with your preferred term ·
-                  <button type="button" class="inline-link" @click="startCompare(chunk, retranslated[chunk.id]!)">compare with draft {{ retranslated[chunk.id] }}</button>
+                <span v-if="retranslating.has(chunk.id)" class="translation-save-status" title="Retranslating with your preferred term">
+                  <v-progress-circular indeterminate size="12" width="2" /><span class="tx-rail-label"> Retranslating…</span>
                 </span>
-                <span v-if="retranslating.has(chunk.id)" class="translation-save-status">
-                  <v-progress-circular indeterminate size="12" width="2" class="mr-1" />Retranslating with your preferred term…
+                <span v-else-if="retranslated[chunk.id]" class="translation-save-status">
+                  <span class="tx-rail-label">Retranslated with your preferred term · </span>
+                  <button type="button" class="inline-link" :title="`Compare with draft ${retranslated[chunk.id]}`" @click="startCompare(chunk, retranslated[chunk.id]!)">compare</button>
                 </span>
-                <span v-if="!canEdit && focusedChunkId === chunk.id" class="translation-save-status text-medium-emphasis">Sign in to edit translations</span>
-                <span v-if="saveStatus[chunk.id] === 'saving'" class="translation-save-status">Saving…</span>
-                <span v-else-if="saveStatus[chunk.id] === 'saved'" class="translation-save-status text-success">Saved</span>
+                <span v-if="!canEdit && focusedChunkId === chunk.id" class="translation-save-status text-medium-emphasis">Sign in to edit</span>
+                <span v-if="saveStatus[chunk.id] === 'saving'" class="translation-save-status" title="Saving…">
+                  <v-icon size="14" icon="mdi-cloud-upload-outline" /><span class="tx-rail-label"> Saving…</span>
+                </span>
+                <span v-else-if="saveStatus[chunk.id] === 'saved'" class="translation-save-status text-success" title="Saved">
+                  <v-icon size="14" icon="mdi-cloud-check-outline" /><span class="tx-rail-label"> Saved</span>
+                </span>
                 <span v-else-if="saveStatus[chunk.id] === 'error'" class="translation-save-status text-error" role="alert">
-                  Not saved
+                  <v-icon size="14" icon="mdi-cloud-alert-outline" /> Not saved
                   <v-btn size="x-small" variant="text" color="error" @click="scheduleSave(chunk.id); flushSave(chunk.id)">Retry</v-btn>
                 </span>
-                <v-menu v-if="alignmentOn && chunkAlignmentIssues(chunk.id).length" open-on-hover open-on-click location="top">
+                <v-menu v-if="alignmentOn && chunkAlignmentIssues(chunk.id).length" open-on-hover open-on-click location="left">
                   <template #activator="{ props }">
                     <v-chip v-bind="props" size="x-small" color="error" variant="tonal" prepend-icon="mdi-alert-outline" class="alignment-issue-chip" link>
-                      {{ chunkAlignmentIssues(chunk.id).length }} issue{{ chunkAlignmentIssues(chunk.id).length === 1 ? '' : 's' }}
+                      {{ chunkAlignmentIssues(chunk.id).length }}<span class="tx-rail-label">&nbsp;issue{{ chunkAlignmentIssues(chunk.id).length === 1 ? '' : 's' }}</span>
                     </v-chip>
                   </template>
                   <v-list density="compact" max-width="420">
@@ -860,45 +888,24 @@ onUnmounted(() => {
                     >{{ issue.message }}</v-list-item>
                   </v-list>
                 </v-menu>
-                <div v-if="chunk.availableTranslationDrafts.length > 0" class="translation-draft-label">
-                  <v-menu v-model="draftMenuOpen[chunk.id]" location="bottom end">
-                    <template #activator="{ props }">
-                      <button v-bind="props" type="button" class="draft-picker-trigger" :title="'Draft history'">
-                        <v-icon size="14" icon="mdi-history" />
-                        Draft {{ currentDraftIndices[chunk.id] }} of {{ chunk.availableTranslationDrafts.length }}
-                      </button>
-                    </template>
-                    <v-list density="compact" nav max-width="460">
-                      <v-list-item
-                        v-for="i in chunk.availableTranslationDrafts.length"
-                        :key="i"
-                        :active="currentDraftIndices[chunk.id] === i"
-                        class="draft-history-item"
-                        @click="loadDraft(chunk, i); draftMenuOpen[chunk.id] = false"
-                      >
-                        <v-list-item-title>
-                          Draft {{ i }}<span v-if="i === chunk.availableTranslationDrafts.length" class="text-medium-emphasis"> (latest)</span>
-                          <template v-if="chunk.translationDrafts?.[i - 1]">
-                            <span class="text-medium-emphasis"> · {{ translatorLabel(chunk.translationDrafts[i - 1]!.translator, userId) }}<template v-if="chunk.translationDrafts[i - 1]!.dateLastModified"> · {{ formatDate(chunk.translationDrafts[i - 1]!.dateLastModified) }}</template></span>
-                          </template>
-                        </v-list-item-title>
-                        <v-list-item-subtitle v-if="chunk.translationDrafts?.[i - 1]?.preview" class="draft-history-preview">{{ chunk.translationDrafts[i - 1]!.preview }}</v-list-item-subtitle>
-                        <template #append>
-                          <v-btn
-                            icon="mdi-compare"
-                            size="x-small"
-                            variant="text"
-                            :title="`Compare draft ${i} with the draft on screen`"
-                            @click.stop="startCompare(chunk, i)"
-                          />
-                        </template>
-                      </v-list-item>
-                    </v-list>
-                  </v-menu>
-                </div>
               </div>
             </div>
-            <div v-else-if="documentMode === 'reader'" class="reader-chunk-annotation">
+          </div>
+        </div>
+
+        <!-- Reading / reader: the source passages (with reader annotations) -->
+        <template v-else>
+        <v-card class="translation-text-card" />
+        <div class="translation-grid">
+          <template v-for="chunk in document.chunks" :key="chunk.id">
+            <div
+              class="document-content translation-chunk-text"
+              :class="{ 'translation-chunk-text--active': focusedChunkId === chunk.id }"
+              :data-chunk-id="chunk.id"
+              :ref="(el) => registerAlignmentSource(chunk.id, el as Element | null)"
+              v-html="renderChunk(chunk)"
+            />
+            <div v-if="documentMode === 'reader'" class="reader-chunk-annotation">
               <template v-if="chunk.entities.some(e => firstOccurrenceEntityIds.has(e.id))">
                 <div
                   v-for="entity in chunk.entities.filter(e => firstOccurrenceEntityIds.has(e.id))"
@@ -926,11 +933,12 @@ onUnmounted(() => {
             <InlineSuggestions
               :chunk-id="chunk.id"
               :current-draft="translations[chunk.id] ?? chunk.translation"
-              :show-translations="documentMode === 'translation'"
+              :show-translations="false"
               class="inline-suggestions-row"
             />
           </template>
         </div>
+        </template>
       </div>
     </template>
 
@@ -956,7 +964,34 @@ onUnmounted(() => {
     </div>
   </div>
 
-  <span id="aligned-draft-hint" class="d-sr-only">Translation draft, word-aligned to the source. Press Enter to edit it.</span>
+  <v-dialog :model-value="comparison != null" max-width="760" @update:model-value="(v) => { if (!v) closeCompare() }">
+    <v-card v-if="comparison && comparedChunk">
+      <v-card-title class="text-h6">
+        Passage {{ document!.chunks.indexOf(comparedChunk) + 1 }}: draft {{ comparison.draftIndex }} → current text
+      </v-card-title>
+      <v-card-subtitle v-if="comparedMeta">
+        Draft {{ comparison.draftIndex }} by {{ translatorLabel(comparedMeta.translator, userId) }}<template v-if="comparedMeta.dateLastModified">, {{ formatDate(comparedMeta.dateLastModified) }}</template>
+      </v-card-subtitle>
+      <v-card-text>
+        <div class="compare-legend text-medium-emphasis">
+          <span class="diff-removed">only in draft {{ comparison.draftIndex }}</span>
+          <span class="diff-added">only in the current text</span>
+        </div>
+        <div class="compare-diff" role="document"><template v-for="(part, k) in comparison.parts" :key="k"><del v-if="part.removed" class="diff-removed">{{ part.value }}</del><ins v-else-if="part.added" class="diff-added">{{ part.value }}</ins><span v-else>{{ part.value }}</span></template></div>
+        <div v-if="!comparison.parts.some((p) => p.added || p.removed)" class="text-medium-emphasis mt-2">Same as the current text.</div>
+      </v-card-text>
+      <v-card-actions>
+        <v-btn
+          v-if="canEdit && comparison.draftIndex < comparedChunk.availableTranslationDrafts.length && comparison.parts.some((p) => p.added || p.removed)"
+          variant="tonal"
+          prepend-icon="mdi-history"
+          @click="restoreComparedDraft"
+        >Restore draft {{ comparison.draftIndex }}</v-btn>
+        <v-spacer />
+        <v-btn variant="text" @click="closeCompare">Close</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
 
   <v-snackbar v-model="judgeSnackbar" :color="judgeOutcome?.error ? 'error' : undefined" :timeout="judgeOutcome?.error ? -1 : 8000" location="bottom">
     {{ judgeOutcome?.text }}
@@ -1316,11 +1351,88 @@ onUnmounted(() => {
   padding-bottom: 16px;
 }
 
-.translation-chunk-input {
-  padding: 8px 0;
+/* Translation mode: source | editor | passage rail, rows aligned by the editor (rowHeights) */
+.tx-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 168px;
+  column-gap: 16px;
+  align-items: start;
+}
+
+.tx-source,
+.tx-target,
+.tx-rail {
+  padding: 16px 0;
+}
+
+.tx-row {
+  box-sizing: border-box;
+}
+
+/* flow-root: the last paragraph's margin counts in the measured height */
+.tx-row-inner,
+.tx-rail-inner {
+  display: flow-root;
+}
+
+.tx-rail-inner {
   display: flex;
-  flex-direction: column;
-  align-items: stretch;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  padding-top: 4px;
+  font-size: 0.8rem;
+  color: rgba(var(--v-theme-on-surface), 0.6);
+}
+
+.tx-rail-author {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.tx-rail .translation-save-status {
+  font-size: 0.8rem;
+}
+
+/* Narrower screens: the rail keeps its icons and counts, labels go to tooltips */
+@media (max-width: 1279px) {
+  .tx-columns {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 52px;
+    column-gap: 8px;
+  }
+  .tx-rail-label {
+    display: none;
+  }
+  .tx-rail-inner {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+.compare-diff {
+  font-size: 1.05rem;
+  line-height: 1.8;
+  white-space: pre-wrap;
+}
+
+.compare-legend {
+  display: flex;
+  gap: 12px;
+  font-size: 0.8rem;
+  margin-bottom: 8px;
+}
+
+.diff-removed {
+  background: rgba(var(--v-theme-error), 0.15);
+  text-decoration: line-through;
+  color: rgba(var(--v-theme-on-surface), 0.7);
+}
+
+.diff-added {
+  background: rgba(var(--v-theme-success), 0.2);
+  text-decoration: none;
 }
 
 .translation-meta-row {
@@ -1368,83 +1480,17 @@ onUnmounted(() => {
   text-overflow: ellipsis;
 }
 
-.older-draft-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.85rem;
-  padding: 2px 4px 2px 8px;
-  margin-bottom: 4px;
-  border-radius: 4px;
-  background: rgba(var(--v-theme-info), 0.12);
-}
 
-.diff-view {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  border: 1px solid rgba(var(--v-theme-on-surface), 0.12);
-  border-radius: 4px;
-  overflow: hidden;
-}
 
-.diff-panel {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
 
-.diff-panel + .diff-panel {
-  border-left: 1px solid rgba(var(--v-theme-on-surface), 0.12);
-}
 
-.diff-panel-header {
-  font-size: 0.72rem;
-  font-weight: 500;
-  letter-spacing: 0.03em;
-  padding: 4px 10px;
-  background: rgba(var(--v-theme-on-surface), 0.04);
-  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.08);
-  color: rgba(var(--v-theme-on-surface), 0.5);
-}
 
-.diff-content {
-  padding: 10px;
-  font-size: 1rem;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-  min-height: 80px;
-}
 
-.diff-content--editable {
-  outline: none;
-  cursor: text;
-}
 
-.diff-content--editable:focus {
-  background: rgba(var(--v-theme-primary), 0.03);
-}
 
-.diff-content :deep(.diff-removed) {
-  background: rgba(239, 68, 68, 0.15);
-  text-decoration: line-through;
-  color: rgba(var(--v-theme-on-surface), 0.6);
-}
 
-.diff-content :deep(.diff-added) {
-  background: rgba(34, 197, 94, 0.18);
-}
 
-.diff-exit-row {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 2px;
-}
 
-.translation-chunk-input :deep(.v-textarea textarea) {
-  font-size: 1rem;
-  line-height: 1.6;
-}
 
 /* Word alignment view */
 .aligner-status {
@@ -1452,26 +1498,8 @@ onUnmounted(() => {
   opacity: 0.7;
 }
 
-.aligned-draft {
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  border-radius: 4px;
-  padding: 16px;
-  min-height: 92px;
-  font-size: 1rem;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  cursor: text;
-}
 
-.aligned-draft:hover {
-  border-color: rgba(var(--v-theme-on-surface), 0.6);
-}
 
-.aligned-draft:focus-visible {
-  outline: 2px solid rgb(var(--v-theme-primary));
-  outline-offset: 1px;
-}
 
 .entity-info {
   display: flex;
@@ -1492,9 +1520,6 @@ onUnmounted(() => {
   font-size: 0.85rem;
 }
 
-.aligned-draft--pending {
-  border-style: dashed;
-}
 
 .alignment-note {
   position: fixed;

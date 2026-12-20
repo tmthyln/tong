@@ -1,0 +1,151 @@
+/* The translation editor (CodeMirror 6). Unscoped: CodeMirror builds its own DOM. Matches .document-content. */
+
+.translation-editor .cm-editor {
+  font-size: 1.1rem;
+  background: transparent;
+  color: rgb(var(--v-theme-on-surface));
+}
+.translation-editor .cm-editor.cm-focused {
+  outline: none;
+}
+.translation-editor .cm-scroller {
+  font-family: inherit;
+  line-height: 1.8;
+  overflow: visible;
+}
+.translation-editor .cm-content {
+  padding: 0;
+  caret-color: rgb(var(--v-theme-primary));
+}
+.translation-editor .cm-line {
+  padding: 0 8px 0 18px;
+  border-left: 2px solid transparent;
+  transition: border-color 0.15s ease;
+}
+.translation-editor .cm-cursor {
+  border-left-color: rgb(var(--v-theme-primary));
+  border-left-width: 2px;
+}
+.translation-editor .cm-selectionBackground,
+.translation-editor .cm-focused .cm-selectionBackground {
+  background: rgba(var(--v-theme-primary), 0.22) !important;
+}
+
+/* The passage being edited: a quiet edge, like the source passage beside it. */
+.translation-editor .cm-passage--active {
+  border-left-color: rgba(var(--v-theme-primary), 0.5);
+}
+
+.translation-editor .cm-passage-spacer {
+  pointer-events: none;
+}
+.translation-editor .cm-passage-placeholder {
+  color: rgba(var(--v-theme-on-surface), 0.38);
+  font-style: italic;
+  pointer-events: none;
+}
+
+/* ── Markdown live preview ── */
+.translation-editor .cm-md-h {
+  font-weight: 600;
+  line-height: 1.4;
+}
+.translation-editor .cm-md-h1 { font-size: 1.6em; }
+.translation-editor .cm-md-h2 { font-size: 1.35em; }
+.translation-editor .cm-md-h3 { font-size: 1.15em; }
+.translation-editor .cm-md-em { font-style: italic; }
+.translation-editor .cm-md-strong { font-weight: 700; }
+.translation-editor .cm-md-strike { text-decoration: line-through; }
+.translation-editor .cm-md-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+  background: rgba(var(--v-theme-on-surface), 0.07);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+.translation-editor .cm-md-link {
+  color: rgb(var(--v-theme-primary));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.translation-editor .cm-md-quote {
+  border-left: 3px solid rgba(var(--v-theme-on-surface), 0.2) !important;
+  color: rgba(var(--v-theme-on-surface), 0.75);
+}
+.translation-editor .cm-md-bullet {
+  color: rgba(var(--v-theme-on-surface), 0.6);
+}
+.translation-editor .cm-md-hr {
+  display: inline-block;
+  width: 100%;
+  border-top: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  vertical-align: middle;
+}
+
+/* ── Alignment mark layers (same look as the source side's ::highlight() rules in DocumentView) ── */
+.translation-editor .cm-align-hover { background-color: rgba(var(--v-theme-primary), 0.28); }
+.translation-editor .cm-align-focus { background-color: rgba(var(--v-theme-primary), 0.14); }
+.translation-editor .cm-align-selection {
+  background-color: rgba(var(--v-theme-secondary), 0.35);
+  text-decoration: underline solid rgba(var(--v-theme-secondary), 0.9);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+.translation-editor .cm-align-addition {
+  text-decoration: underline dotted rgba(var(--v-theme-warning), 0.9);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+.translation-editor .cm-align-partial {
+  text-decoration: underline dashed rgba(var(--v-theme-info), 0.8);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.translation-editor .cm-align-issue {
+  background-color: rgba(var(--v-theme-error), 0.12);
+  text-decoration: underline wavy rgba(var(--v-theme-error), 0.95);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.translation-editor .cm-align-entity { background-color: rgba(var(--v-theme-primary), 0.35); }
+.translation-editor .cm-align-flash {
+  background-color: rgba(var(--v-theme-warning), 0.55);
+  color: rgb(var(--v-theme-on-surface));
+}
+/* marks of a passage edited since it was aligned: kept in place, faded until it is aligned again */
+.translation-editor .cm-mark-stale {
+  background-color: transparent !important;
+  text-decoration-color: rgba(var(--v-theme-on-surface), 0.3) !important;
+}
+
+/* Find / replace across the whole translation (Mod-F) */
+/* floats under the page header: an in-flow panel would push the passages out of line with their source */
+.translation-editor .cm-panels {
+  position: fixed !important;
+  top: calc(var(--v-layout-top, 64px) + 64px) !important;
+  right: 24px;
+  left: auto !important;
+  width: min(480px, calc(100vw - 48px));
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity)) !important;
+  border-radius: 6px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+  z-index: 6;
+  padding: 4px;
+}
+.translation-editor .cm-panels input,
+.translation-editor .cm-panels button {
+  color: inherit;
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 4px;
+  padding: 1px 6px;
+  margin: 2px;
+  background: transparent;
+}
+.translation-editor .cm-searchMatch {
+  background: rgba(var(--v-theme-warning), 0.3);
+}
+.translation-editor .cm-searchMatch-selected {
+  background: rgba(var(--v-theme-warning), 0.6);
+}

@@ -26,7 +26,15 @@
 	"dependencies": {
 		"@cloudflare/ai-chat": "^0.8.5",
 		"@cloudflare/containers": "^0.3.7",
+		"@codemirror/commands": "^6.11.2",
+		"@codemirror/lang-markdown": "^6.5.3",
+		"@codemirror/language": "^6.13.1",
+		"@codemirror/search": "^6.7.3",
+		"@codemirror/state": "^6.7.6",
+		"@codemirror/view": "^6.44.3",
 		"@huggingface/tokenizers": "^0.2.0",
+		"@lezer/highlight": "^1.2.5",
+		"@lezer/markdown": "^1.8.3",
 		"@mdi/font": "^7.4.47",
 		"@vueuse/core": "^14.2.1",
 		"agents": "^0.16.0",
@@ -43,6 +51,8 @@
 		"vue-router": "^4.6.4",
 		"vuetify": "^3.11.8",
 		"workers-ai-provider": "^3.1.14",
+		"y-codemirror.next": "^0.3.6",
+		"yjs": "^13.6.33",
 		"zod": "^4.4.3"
 	},
 	"devDependencies": {

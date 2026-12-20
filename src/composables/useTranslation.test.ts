@@ -139,42 +139,61 @@ describe('draft history', () => {
   }
   const putBody = () => JSON.parse(String(vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === 'PUT')![1]!.body))
 
-  it('saves with the draft the edit started from, so an older draft never overwrites the latest', async () => {
+  it('saves edits with the latest draft as their base', async () => {
     const { t, chunk } = await withTwoDrafts()
-    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ content: 'I have a book' })))
-    await t.loadDraft(chunk, 1)
-    expect(t.viewingOlderDraft(chunk)).toBe(true)
-    expect(t.shownDraftMeta(chunk).translator).toBe('mt:google')
-    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ draftNumber: 3, translator: 'user:tester', dateLastModified: '2026-12-17T00:00:00Z', created: true })))
-    t.translations.value[7] = 'I have one book'
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ draftNumber: 2, translator: 'user:tester', dateLastModified: '2026-12-17T00:00:00Z', created: false })))
+    t.translations.value[7] = 'I own one book'
     t.scheduleSave(7)
     await vi.advanceTimersByTimeAsync(3000)
-    expect(putBody()).toEqual({ content: 'I have one book', baseDraft: 1 })
-    expect(chunk.availableTranslationDrafts).toEqual([1, 2, 3])
-    expect(t.currentDraftIndices.value[7]).toBe(3)
-    expect(t.viewingOlderDraft(chunk)).toBe(false)
-    expect(chunk.translationDrafts!.at(-1)).toMatchObject({ draftNumber: 3, translator: 'user:tester', preview: 'I have one book' })
+    expect(putBody()).toEqual({ content: 'I own one book', baseDraft: 2 })
+    expect(chunk.availableTranslationDrafts).toEqual([1, 2])
+    expect(t.shownDraftMeta(chunk).translator).toBe('user:tester')
   })
 
-  it('restores an older draft as a new latest draft', async () => {
+  it('does not save text that is back to the latest draft (typed and undone)', async () => {
     const { t, chunk } = await withTwoDrafts()
-    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ content: 'I have a book' })))
-    await t.loadDraft(chunk, 1)
-    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ draftNumber: 3, translator: 'user:tester', dateLastModified: '2026-12-17T00:00:00Z', created: true })))
-    t.restoreDraft(chunk)
-    await vi.advanceTimersByTimeAsync(0)
-    expect(putBody()).toEqual({ content: 'I have a book', baseDraft: 1 })
-    expect(t.currentDraftIndices.value[7]).toBe(3)
+    chunk.translation = 'I own a book'
+    chunk.translationDraftNumber = 2
+    t.translations.value[7] = 'I own a book'
+    t.scheduleSave(7)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0)
+    expect(t.saveStatus.value[7]).toBeUndefined()
   })
 
-  it('saves edits made in compare mode', async () => {
+  it('compares an earlier draft with the current text', async () => {
+    const { t, chunk } = await withTwoDrafts()
+    t.translations.value[7] = 'I own a book'
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ content: 'I have a book' })))
+    await t.startCompare(chunk, 1)
+    expect(t.comparison.value).toMatchObject({ chunkId: 7, draftIndex: 1, text: 'I have a book' })
+    expect(t.comparison.value!.parts.filter((p) => p.added || p.removed).map((p) => [p.added ? '+' : '-', p.value]))
+      .toEqual([['-', 'have'], ['+', 'own']])
+  })
+
+  it('restores an earlier draft as a new latest draft', async () => {
     const { t, chunk } = await withTwoDrafts()
     vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ content: 'I have a book' })))
     await t.startCompare(chunk, 1)
-    t.onDiffInput(7, { target: { textContent: 'I own one book' } } as unknown as Event)
-    t.exitCompare(7)
-    await vi.advanceTimersByTimeAsync(0)
-    expect(putBody()).toEqual({ content: 'I own one book', baseDraft: 2 })
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ draftNumber: 3, translator: 'user:tester', dateLastModified: '2026-12-17T00:00:00Z', created: true })))
+    await t.restoreDraft(chunk, 1)
+    expect(putBody()).toEqual({ content: 'I have a book', baseDraft: 1 }) // an older base: the server writes a new draft
+    expect(t.translations.value[7]).toBe('I have a book')
+    expect(t.currentDraftIndices.value[7]).toBe(3)
+    expect(t.comparison.value).toBeNull()
+  })
+
+  it('saves pending edits before restoring, so the restore builds on them', async () => {
+    const { t, chunk } = await withTwoDrafts()
+    t.translations.value[7] = 'typing…'
+    t.scheduleSave(7)
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ content: 'I have a book' })))
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ draftNumber: 3, translator: 'user:tester', dateLastModified: 'x', created: true })))
+    await t.restoreDraft(chunk, 1)
+    await vi.advanceTimersByTimeAsync(3000)
+    const puts = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PUT')
+    expect(puts).toHaveLength(1) // the pending edit is replaced by the restore, not saved after it
+    expect(t.translations.value[7]).toBe('I have a book')
   })
 
   it('shows a retranslated draft when it lands, unless the user is editing that chunk', async () => {
@@ -217,24 +236,6 @@ describe('draft history', () => {
     release()
     await vi.advanceTimersByTimeAsync(0)
     expect(bodies[1]).toEqual({ content: 'two', baseDraft: 3 })
-  })
-
-  it('leaves the draft on screen alone when a save answers after the user opened another draft', async () => {
-    const { t, chunk } = await withTwoDrafts()
-    let release!: () => void
-    vi.mocked(fetch).mockImplementation(async (url) => {
-      if (String(url).includes('?draft=')) return new Response(JSON.stringify({ content: 'I have a book' }))
-      await new Promise<void>((r) => { release = r })
-      return new Response(JSON.stringify({ draftNumber: 2, translator: 'user:tester', dateLastModified: 'x', created: false }))
-    })
-    t.translations.value[7] = 'I own one book'
-    t.scheduleSave(7); t.flushSave(7)
-    await vi.advanceTimersByTimeAsync(0)
-    const loading = t.loadDraft(chunk, 1) // waits for the save in flight
-    release()
-    await loading
-    expect(t.currentDraftIndices.value[7]).toBe(1)
-    expect(t.translations.value[7]).toBe('I have a book')
   })
 
   it('does not take a draft the user saved for the retranslation it waits for', async () => {

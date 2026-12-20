@@ -1,0 +1,360 @@
+/**
+ * CodeMirror extensions of the translation editor: passages (segment markers kept intact and drawn as row spacers),
+ * markdown live preview (syntax shown only where the caret is), placeholders for untranslated passages, and named
+ * mark layers (alignment marks, hover / selection counterparts, flashes) set from outside.
+ */
+import { Annotation, EditorSelection, EditorState, Facet, RangeSet, StateEffect, StateField, Transaction } from '@codemirror/state'
+import type { Extension, Range, Text } from '@codemirror/state'
+import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view'
+import type { DecorationSet, ViewUpdate } from '@codemirror/view'
+import { syntaxTree } from '@codemirror/language'
+import { ySyncAnnotation } from 'y-codemirror.next'
+import { parseSegments, protectChanges, segmentAt } from './segments'
+import type { Segment } from './segments'
+
+/** Changes made by the page itself (a draft that arrived, a restore): never trimmed, never merged with typing. */
+export const externalChange = Annotation.define<boolean>()
+
+// ── Passages ─────────────────────────────────────────────────────────────────
+
+export const segmentsField = StateField.define<Segment[]>({
+  create: (s) => parseSegments(s.doc),
+  update: (v, tr) => (tr.docChanged ? parseSegments(tr.state.doc) : v),
+})
+
+/** Edits typed, pasted or deleted by the user never remove or split a passage marker. */
+const protectMarkers = EditorState.transactionFilter.of((tr) => {
+  if (!tr.docChanged || tr.annotation(externalChange) || tr.annotation(Transaction.remote)) return tr
+  // changes from the shared document (other tabs, the agent) must apply as sent
+  if (tr.annotation(ySyncAnnotation) !== undefined) return tr
+  const fixed = protectChanges(tr.startState.field(segmentsField), tr.startState.doc.length, tr.changes)
+  if (!fixed) return tr
+  const changes = tr.startState.changes(fixed)
+  if (changes.empty) return [] // nothing left of the edit (e.g. Backspace at the start of a passage)
+  // Typing and deleting leave a caret: put it after what was inserted (or where text went), inside a passage.
+  const segs = parseSegments(changes.apply(tr.startState.doc))
+  const selection = EditorSelection.create(
+    tr.startState.selection.ranges.map((r) => {
+      let caret = caretInPassage(segs, changes.mapPos(r.from, 1))
+      // text moved to the start of the passage (typed before the first marker): the caret follows it
+      changes.iterChanges((_fa, _ta, fromB, toB, ins) => { if (fromB === caret && ins.length) caret = toB })
+      return EditorSelection.cursor(caret)
+    }),
+    tr.startState.selection.mainIndex,
+  )
+  return {
+    changes,
+    selection,
+    effects: tr.effects,
+    scrollIntoView: tr.scrollIntoView,
+    userEvent: tr.annotation(Transaction.userEvent),
+  }
+})
+
+/** `pos`, or the nearest passage text position when it falls on a marker (or before the first). */
+function caretInPassage(segs: readonly Segment[], pos: number): number {
+  if (segmentAt(segs, pos)) return pos
+  const next = segs.find((s) => s.from > pos)
+  return next ? next.from : segs.at(-1)?.to ?? pos
+}
+
+/** Height (px) of the spacer drawn for each passage's marker, by chunk id: what aligns rows with the source column. */
+export const setRowPads = StateEffect.define<Record<number, number>>()
+const padsField = StateField.define<Record<number, number>>({
+  create: () => ({}),
+  update(v, tr) {
+    for (const e of tr.effects) if (e.is(setRowPads)) v = e.value
+    return v
+  },
+})
+
+/** Extra classes per passage (author, focus), set from outside. */
+export const setPassageClasses = StateEffect.define<Record<number, string>>()
+const classesField = StateField.define<Record<number, string>>({
+  create: () => ({}),
+  update(v, tr) {
+    for (const e of tr.effects) if (e.is(setPassageClasses)) v = e.value
+    return v
+  },
+})
+
+/** Placeholder for an empty passage ("" = none, e.g. read-only). `{n}` is the passage number. */
+export const passagePlaceholder = Facet.define<string, string>({ combine: (v) => v[0] ?? '' })
+
+class SpacerWidget extends WidgetType {
+  constructor(readonly index: number, readonly height: number) { super() }
+  eq(o: SpacerWidget) { return o.index === this.index && o.height === this.height }
+  toDOM() {
+    const d = document.createElement('div')
+    d.className = 'cm-passage-spacer'
+    this.updateDOM(d)
+    return d
+  }
+  updateDOM(dom: HTMLElement) {
+    dom.style.height = `${this.height}px`
+    dom.dataset.passage = String(this.index + 1)
+    return true
+  }
+  get estimatedHeight() { return this.height }
+  ignoreEvent() { return false }
+}
+
+class PlaceholderWidget extends WidgetType {
+  constructor(readonly text: string) { super() }
+  eq(o: PlaceholderWidget) { return o.text === this.text }
+  toDOM() {
+    const s = document.createElement('span')
+    s.className = 'cm-passage-placeholder'
+    s.textContent = this.text
+    s.setAttribute('aria-hidden', 'true')
+    return s
+  }
+  ignoreEvent() { return false }
+}
+
+const lineDecoCache = new Map<string, Decoration>()
+function lineDeco(cls: string, chunkId: number): Decoration {
+  const key = `${cls}|${chunkId}`
+  let d = lineDecoCache.get(key)
+  if (!d) {
+    d = Decoration.line({ class: cls, attributes: { 'data-passage-id': String(chunkId) } })
+    lineDecoCache.set(key, d)
+  }
+  return d
+}
+
+function buildPassages(state: EditorState): { spacers: DecorationSet; lines: DecorationSet } {
+  const segs = state.field(segmentsField)
+  const pads = state.field(padsField)
+  const classes = state.field(classesField)
+  const placeholder = state.facet(passagePlaceholder)
+  const doc = state.doc
+  const spacers: Range<Decoration>[] = []
+  const lines: Range<Decoration>[] = []
+  for (const s of segs) {
+    spacers.push(Decoration.replace({ widget: new SpacerWidget(s.index, s.index === 0 ? 0 : pads[s.chunkId] ?? 16), block: true })
+      .range(s.markerFrom, s.markerTo))
+    const cls = `cm-passage${classes[s.chunkId] ? ` ${classes[s.chunkId]}` : ''}`
+    if (s.from > s.markerTo) {
+      for (let pos = s.from; ;) {
+        const line = doc.lineAt(pos)
+        lines.push(lineDeco(cls, s.chunkId).range(line.from))
+        if (line.to >= s.to) break
+        pos = line.to + 1
+      }
+      if (s.from === s.to && placeholder) {
+        lines.push(Decoration.widget({ widget: new PlaceholderWidget(placeholder.replace('{n}', String(s.index + 1))), side: 1 }).range(s.from))
+      }
+    }
+  }
+  return { spacers: Decoration.set(spacers), lines: Decoration.set(lines, true) }
+}
+
+const passagesField = StateField.define<{ spacers: DecorationSet; lines: DecorationSet }>({
+  create: buildPassages,
+  update(v, tr) {
+    const changed = tr.docChanged || tr.effects.some((e) => e.is(setRowPads) || e.is(setPassageClasses))
+    return changed || tr.startState.facet(passagePlaceholder) !== tr.state.facet(passagePlaceholder) ? buildPassages(tr.state) : v
+  },
+  provide: (f) => [
+    EditorView.decorations.from(f, (v) => v.spacers),
+    EditorView.decorations.from(f, (v) => v.lines),
+    EditorView.atomicRanges.of((view) => view.state.field(f).spacers),
+  ],
+})
+
+export function passages(): Extension {
+  return [segmentsField, padsField, classesField, passagesField, protectMarkers]
+}
+
+// ── Live preview ─────────────────────────────────────────────────────────────
+
+/** Ranges whose markdown is shown as source even off the caret (e.g. text under review in a suggestion). */
+export const revealRanges = Facet.define<ReadonlyArray<readonly [number, number]>, ReadonlyArray<readonly [number, number]>>({
+  combine: (v) => v.flat(),
+})
+
+const hidden = Decoration.replace({})
+const md = {
+  em: Decoration.mark({ class: 'cm-md-em' }),
+  strong: Decoration.mark({ class: 'cm-md-strong' }),
+  strike: Decoration.mark({ class: 'cm-md-strike' }),
+  code: Decoration.mark({ class: 'cm-md-code' }),
+  link: Decoration.mark({ class: 'cm-md-link' }),
+  quote: Decoration.line({ class: 'cm-md-quote' }),
+  heading: [1, 2, 3, 4, 5, 6].map((n) => Decoration.line({ class: `cm-md-h cm-md-h${n}` })),
+}
+
+class BulletWidget extends WidgetType {
+  eq() { return true }
+  toDOM() {
+    const s = document.createElement('span')
+    s.className = 'cm-md-bullet'
+    s.textContent = '•'
+    return s
+  }
+}
+const bullet = Decoration.replace({ widget: new BulletWidget() })
+
+class RuleWidget extends WidgetType {
+  eq() { return true }
+  toDOM() {
+    const s = document.createElement('span')
+    s.className = 'cm-md-hr'
+    return s
+  }
+}
+const rule = Decoration.replace({ widget: new RuleWidget() })
+
+/** Lines (as [from, to]) where markdown stays visible: those the selection touches while focused, plus `revealRanges`. */
+function activeRanges(view: EditorView): Array<readonly [number, number]> {
+  const out: Array<readonly [number, number]> = [...view.state.facet(revealRanges)]
+  if (view.hasFocus) {
+    for (const r of view.state.selection.ranges) {
+      out.push([view.state.doc.lineAt(r.from).from, view.state.doc.lineAt(r.to).to])
+    }
+  }
+  return out
+}
+
+function buildPreview(view: EditorView): DecorationSet {
+  const { state } = view
+  const doc: Text = state.doc
+  const active = activeRanges(view)
+  const isActive = (from: number, to: number) => {
+    const a = doc.lineAt(from).from, b = doc.lineAt(to).to
+    return active.some(([f, t]) => a <= t && b >= f)
+  }
+  const out: Range<Decoration>[] = []
+  const hide = (from: number, to: number) => { if (to > from) out.push(hidden.range(from, to)) }
+  for (const { from, to } of view.visibleRanges) {
+    syntaxTree(state).iterate({
+      from, to,
+      enter: (node) => {
+        const name = node.name
+        if (name === 'CommentBlock' || name === 'HTMLBlock') return false
+        const h = /^ATXHeading([1-6])$/.exec(name)
+        if (h) {
+          out.push(md.heading[Number(h[1]) - 1]!.range(doc.lineAt(node.from).from))
+          return
+        }
+        switch (name) {
+          case 'Emphasis': out.push(md.em.range(node.from, node.to)); return
+          case 'StrongEmphasis': out.push(md.strong.range(node.from, node.to)); return
+          case 'Strikethrough': out.push(md.strike.range(node.from, node.to)); return
+          case 'InlineCode': out.push(md.code.range(node.from, node.to)); return
+          case 'Link': out.push(md.link.range(node.from, node.to)); return
+          case 'Blockquote': {
+            for (let pos = node.from; pos <= node.to;) {
+              const line = doc.lineAt(pos)
+              out.push(md.quote.range(line.from))
+              pos = line.to + 1
+            }
+            return
+          }
+        }
+        if (isActive(node.from, node.to)) return
+        switch (name) {
+          case 'HeaderMark': {
+            const after = doc.sliceString(node.to, node.to + 1)
+            hide(node.from, after === ' ' ? node.to + 1 : node.to)
+            return
+          }
+          case 'QuoteMark': {
+            const after = doc.sliceString(node.to, node.to + 1)
+            hide(node.from, after === ' ' ? node.to + 1 : node.to)
+            return
+          }
+          case 'EmphasisMark':
+          case 'CodeMark':
+          case 'StrikethroughMark':
+          case 'LinkMark':
+            hide(node.from, node.to)
+            return
+          case 'URL':
+            if (node.node.parent?.name === 'Link') hide(node.from, node.to)
+            return
+          case 'ListMark':
+            if (/^[-*+]$/.test(doc.sliceString(node.from, node.to))) out.push(bullet.range(node.from, node.to))
+            return
+          case 'HorizontalRule':
+            out.push(rule.range(node.from, node.to))
+            return
+        }
+      },
+    })
+  }
+  return Decoration.set(out, true)
+}
+
+const livePreviewPlugin = ViewPlugin.fromClass(class {
+  decorations: DecorationSet
+  constructor(view: EditorView) { this.decorations = buildPreview(view) }
+  update(u: ViewUpdate) {
+    if (u.docChanged || u.viewportChanged || u.selectionSet || u.focusChanged
+        || syntaxTree(u.startState) !== syntaxTree(u.state)
+        || u.startState.facet(revealRanges) !== u.state.facet(revealRanges)) {
+      this.decorations = buildPreview(u.view)
+    }
+  }
+}, { decorations: (v) => v.decorations })
+
+export function livePreview(): Extension {
+  return livePreviewPlugin
+}
+
+// ── Mark layers ──────────────────────────────────────────────────────────────
+
+export interface MarkSpan { from: number; to: number }
+
+/**
+ * Replace the named layer's marks (class `cm-<name>`). Marks already in the layer inside `retain` ranges are kept, as
+ * stale (`cm-mark-stale`): marks of a passage being edited stay visible, dimmed, until its alignment catches up.
+ */
+export const setMarkLayer = StateEffect.define<{ name: string; spans: readonly MarkSpan[]; retain?: ReadonlyArray<readonly [number, number]> }>()
+
+const markDecoCache = new Map<string, Decoration>()
+function markDeco(name: string, stale: boolean): Decoration {
+  const key = `${name}|${stale}`
+  let d = markDecoCache.get(key)
+  if (!d) {
+    d = Decoration.mark({ class: `cm-${name}${stale ? ' cm-mark-stale' : ''}`, attributes: { 'data-layer': name } })
+    markDecoCache.set(key, d)
+  }
+  return d
+}
+
+const layersField = StateField.define<ReadonlyMap<string, DecorationSet>>({
+  create: () => new Map(),
+  update(value, tr) {
+    let next = value
+    if (tr.docChanged) {
+      const m = new Map<string, DecorationSet>()
+      for (const [k, v] of value) m.set(k, v.map(tr.changes))
+      next = m
+    }
+    for (const e of tr.effects) {
+      if (!e.is(setMarkLayer)) continue
+      if (next === value) next = new Map(value)
+      const { name, spans, retain = [] } = e.value
+      const ranges: Range<Decoration>[] = []
+      if (retain.length) {
+        next.get(name)?.between(0, tr.state.doc.length, (f, t) => {
+          if (retain.some(([a, b]) => f >= a && t <= b)) ranges.push(markDeco(name, true).range(f, t))
+        })
+      }
+      const len = tr.state.doc.length
+      for (const s of spans) {
+        const from = Math.max(0, s.from), to = Math.min(len, s.to)
+        if (to > from) ranges.push(markDeco(name, false).range(from, to))
+      }
+      ;(next as Map<string, DecorationSet>).set(name, Decoration.set(ranges, true))
+    }
+    return next
+  },
+  provide: (f) => EditorView.decorations.compute([f], (s) => RangeSet.join([...s.field(f).values()])),
+})
+
+export function markLayers(): Extension {
+  return layersField
+}

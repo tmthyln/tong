@@ -140,7 +140,7 @@ describe('opening a document (signed in)', () => {
       { id: 12, src: '你好', translation: 'hello' }, // stored, up to date
       { id: 13, src: '谢谢', translation: null }, // no draft
       { id: 14, src: '再见', translation: 'bye' }, // stored by an older aligner model
-      { id: 15, src: '好', translation: 'good' }, // another draft is shown
+      { id: 15, src: '好', translation: 'good' }, // unsaved edits on screen: the saved draft is stored
     ])
     storedRows = [await storedRow(12, '你好', 'hello'), await storedRow(14, '再见', 'bye', 'older-model')]
     open(doc, { translations: { 15: 'fine' } })
@@ -150,11 +150,11 @@ describe('opening a document (signed in)', () => {
     runIdle()
     await vi.waitFor(() => expect(puts).toHaveLength(3))
 
-    expect(fake.calls.map((c) => [c.src, c.tgt])).toEqual([['我有书', 'I have books'], ['再见', 'bye'], ['好', 'fine']])
+    expect(fake.calls.map((c) => [c.src, c.tgt])).toEqual([['我有书', 'I have books'], ['再见', 'bye'], ['好', 'good']])
     expect(puts).toEqual([
       { chunkId: 11, sourceText: '我有书', targetText: 'I have books' },
       { chunkId: 14, sourceText: '再见', targetText: 'bye' },
-      { chunkId: 15, sourceText: '好', targetText: 'fine' },
+      { chunkId: 15, sourceText: '好', targetText: 'good' },
     ])
   })
 
@@ -168,15 +168,6 @@ describe('opening a document (signed in)', () => {
     fake.calls[0]!.resolve(fakeAlignment('一', 'one'))
     await vi.waitFor(() => expect(fake.calls).toHaveLength(2))
     expect(fake.calls[1]!.tgt).toBe('two')
-  })
-
-  it('skips the chunk being edited (it is aligned when saved)', async () => {
-    const { view } = open(makeDoc([{ id: 1, src: '一', translation: 'one' }, { id: 2, src: '二', translation: 'two' }]))
-    view.editingChunkId.value = 1
-    runIdle()
-    await vi.waitFor(() => expect(puts).toHaveLength(1))
-    await settle()
-    expect(puts.map((p) => p.chunkId)).toEqual([2])
   })
 
   it('stops when the view unmounts', async () => {
@@ -301,10 +292,10 @@ describe('drafts saved while the chunk is being aligned', () => {
   })
 })
 
-describe('an older draft opened from the history', () => {
-  it('is not what the align-on-open pass stores: the latest draft is', async () => {
+describe('unsaved edits on screen', () => {
+  it('are not what the align-on-open pass stores: the saved draft is', async () => {
     open(makeDoc([{ id: 1, src: '我有书', translation: 'I have books' }]), {
-      translations: { 1: 'I have a book' }, isLatestDraft: () => false,
+      translations: { 1: 'I have a book' },
     })
     runIdle()
     await settle()

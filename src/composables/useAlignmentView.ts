@@ -11,6 +11,7 @@ import { computed, nextTick, onUnmounted, ref, shallowRef, triggerRef, watch, ty
 import type { Document } from '../types/document'
 import type { TextAlignment } from '../aligner/protocol'
 import { offsetAtPoint, rangeFor, setHighlight, sha256Hex, textOffset } from '../aligner/dom'
+import type { DraftSurface, PassageSpan } from '../editor/surface'
 import { counterpartRuns, wordsInRange } from '../aligner/selection'
 import { wordAtOffset } from '../aligner/words'
 import { useAligner } from './useAligner'
@@ -25,6 +26,8 @@ const STORAGE_KEY = 'tong.alignmentView'
 const MARKS_KEY = 'tong.alignmentMarks'
 /** How long Check meaning is waited for before the page stops polling (the run itself continues on the server). */
 const JUDGE_WAIT_MS = 10 * 60_000
+/** A passage being typed in is aligned again once the typing pauses this long. */
+const ENSURE_AFTER_TYPING_MS = 1200
 
 /** Which kinds of alignment mark are painted (the view's legend toggles them). */
 export interface AlignmentMarks {
@@ -77,14 +80,13 @@ interface StoredRow {
 }
 
 /**
- * `isLatestDraft(chunkId)`: whether the chunk shows its newest draft. An older draft opened from the history is aligned
- * for the view but never stored: the stored alignment (one per chunk) is what Check meaning judges.
+ * `isLatestDraft(chunkId)`: whether the text on screen may be stored as the chunk's alignment (the stored alignment, one
+ * per chunk, is what Check meaning judges). The translation side's marks are drawn by the editor (`setDraftSurface`).
  */
 export function useAlignmentView(document: Ref<Document | null>, translations: Ref<Record<number, string>>, active: Ref<boolean>,
   isLatestDraft: (chunkId: number) => boolean = () => true) {
   const aligner = useAligner()
   const enabled = ref(readStored())
-  const editingChunkId = ref<number | null>(null)
   const { userType } = useUser()
   /** Storing alignments and running the (paid) judge need a signed-in user; the public user is read-only. */
   const signedIn = computed(() => userType.value !== 'public')
@@ -144,8 +146,27 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
 
   const sourceEl = (chunkId: number) =>
     window.document.querySelector<HTMLElement>(`.translation-chunk-text[data-chunk-id="${chunkId}"]`)
-  const draftEl = (chunkId: number) =>
-    window.document.querySelector<HTMLElement>(`.aligned-draft[data-chunk-id="${chunkId}"]`)
+  /** The translation editor, which draws the translation side's marks (the source side uses CSS highlights). */
+  let surface: DraftSurface | null = null
+  function setDraftSurface(s: DraftSurface | null) {
+    surface = s
+    paintClassification()
+    paintEntityCounterparts()
+  }
+
+  /** One named highlight on both sides: DOM ranges in the source, passage spans in the editor. */
+  function paint(name: string, src: Range[], tgt: PassageSpan[], retain?: number[]) {
+    setHighlight(name, src)
+    surface?.setMarks(name, tgt, retain)
+  }
+
+  /** Chunk `id`'s translation-side word spans for word indexes `idx`. */
+  function tgtSpans(id: number, e: ChunkAlignment, idx: readonly number[]): PassageSpan[] {
+    return idx.flatMap((k) => {
+      const w = e.alignment.tgtWords[k]
+      return w ? [{ chunkId: id, from: w[0], to: w[1] }] : []
+    })
+  }
 
   /** Stored alignments of the document, fetched once; concurrent callers share the request. */
   function loadStored(docId: number): Promise<void> {
@@ -244,7 +265,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     if (!on.value || !doc) return
     const src = sourceEl(id)?.textContent ?? ''
     const tgt = translations.value[id] ?? ''
-    if (!src.trim() || !tgt.trim() || editingChunkId.value === id) return
+    if (!src.trim() || !tgt.trim()) return
     const cur = byChunk.value.get(id)
     if (cur && cur.src === src && cur.tgt === tgt) return
     if (computing.value.has(id)) return
@@ -346,9 +367,9 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     for (const c of doc.chunks) {
       for (;;) {
         if (gen !== passGen || document.value?.id !== doc.id || aligner.status.value === 'error') return
-        if (editingChunkId.value === c.id) break // unsaved; aligned when saved (onDraftChanged)
         try {
-          const draft = isLatestDraft(c.id) ? translations.value[c.id] ?? c.translation : c.translation
+          // the stored draft (unsaved edits are aligned once they are saved: onDraftChanged)
+          const draft = c.translation
           await alignAndStore(c.id, draft ?? '')
           break
         } catch (e) {
@@ -403,20 +424,30 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
    * issues and judged mistranslations marked on both sides, partial / paraphrase (judge) marked lightly.
    */
   function paintClassification() {
-    const sets: Record<string, Range[]> = { 'align-omission': [], 'align-addition': [], 'align-issue': [], 'align-partial': [] }
+    const names = ['align-omission', 'align-addition', 'align-issue', 'align-partial']
+    const src: Record<string, Range[]> = Object.fromEntries(names.map((n) => [n, []]))
+    const tgt: Record<string, PassageSpan[]> = Object.fromEntries(names.map((n) => [n, []]))
+    /** Passages edited since they were aligned: their marks stay (faded) until the new alignment arrives. */
+    const stale: number[] = []
     const show = marks.value
     if (on.value) {
       for (const [id, e] of byChunk.value) {
-        const sEl = sourceEl(id), tEl = draftEl(id)
-        if (!sEl || sEl.textContent !== e.src || translations.value[id] !== e.tgt) continue
+        const sEl = sourceEl(id)
+        if (!sEl || sEl.textContent !== e.src) continue
+        if (translations.value[id] !== e.tgt) {
+          stale.push(id)
+          continue
+        }
         const a = e.alignment
         const add = (name: string, idx: readonly number[], side: 'src' | 'tgt') => {
-          const el = side === 'src' ? sEl : tEl
-          if (!el) return
+          if (side === 'tgt') {
+            tgt[name]!.push(...tgtSpans(id, e, idx))
+            return
+          }
           for (const k of idx) {
-            const w = (side === 'src' ? a.srcWords : a.tgtWords)[k]
-            const r = w && rangeFor(el, w[0], w[1])
-            if (r) sets[name]!.push(r)
+            const w = a.srcWords[k]
+            const r = w && rangeFor(sEl, w[0], w[1])
+            if (r) src[name]!.push(r)
           }
         }
         // Confident mistranslations are issues too (confidentIssues), so they are painted once, below.
@@ -430,13 +461,13 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         if (show.issues) for (const i of confidentIssues(e.classification)) { add('align-issue', i.src, 'src'); add('align-issue', i.tgt, 'tgt') }
       }
     }
-    for (const [name, ranges] of Object.entries(sets)) setHighlight(name, ranges)
+    for (const name of names) paint(name, src[name]!, tgt[name]!, stale)
     setHighlight('align-unaligned', []) // superseded by the typed highlights
   }
 
   function clearHover() {
-    setHighlight('align-hover', [])
-    setHighlight('align-focus', [])
+    paint('align-hover', [], [])
+    paint('align-focus', [], [])
     hoverNote.value = null
   }
 
@@ -457,25 +488,29 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     if (!on.value) return
     const target = e.target as HTMLElement | null
     const srcBox = target?.closest<HTMLElement>('.translation-chunk-text[data-chunk-id]')
-    const tgtBox = srcBox ? null : target?.closest<HTMLElement>('.aligned-draft[data-chunk-id]')
-    const box = srcBox ?? tgtBox
-    const id = box ? Number(box.dataset.chunkId) : NaN
+    const hit = srcBox ? null : surface?.contains(target) ? surface.hit(e.clientX, e.clientY) : null
+    const id = srcBox ? Number(srcBox.dataset.chunkId) : hit?.chunkId ?? NaN
     const entry = byChunk.value.get(id)
-    if (!box || !entry || box.textContent !== (srcBox ? entry.src : entry.tgt)) return clearHover()
-    const off = offsetAtPoint(box, e.clientX, e.clientY)
+    if (!entry || (srcBox ? srcBox.textContent !== entry.src : translations.value[id] !== entry.tgt)) return clearHover()
+    const off = srcBox ? offsetAtPoint(srcBox, e.clientX, e.clientY) : hit?.offset ?? null
     const a = entry.alignment
     const word = off == null ? null : wordAtOffset(srcBox ? a.srcWords : a.tgtWords, off)
     if (word == null) return clearHover()
-    const other = srcBox ? draftEl(id) : sourceEl(id)
-    const otherWords = srcBox ? a.tgtWords : a.srcWords
+    const sEl = sourceEl(id)
     const side = (l: readonly number[]) => (srcBox ? l[0]! : l[1]!)
     const across = (l: readonly number[]) => (srcBox ? l[1]! : l[0]!)
     const hits = new Set(a.links.filter((l) => side(l) === word).map(across))
     // The hovered word plus every word on its side that shares a counterpart (美国 宇航 局 ↔ NASA): the unit being matched.
     const group = hits.size ? new Set(a.links.filter((l) => hits.has(across(l))).map(side)) : new Set<number>()
-    const words = srcBox ? a.srcWords : a.tgtWords
-    setHighlight('align-focus', [...group].flatMap((k) => rangeFor(box, ...words[k]!) ?? []))
-    setHighlight('align-hover', other ? [...hits].flatMap((k) => rangeFor(other, ...otherWords[k]!) ?? []) : [])
+    const srcRanges = (idx: Iterable<number>) =>
+      sEl ? [...idx].flatMap((k) => rangeFor(sEl, ...a.srcWords[k]!) ?? []) : []
+    if (srcBox) {
+      paint('align-focus', srcRanges(group), [])
+      paint('align-hover', [], tgtSpans(id, entry, [...hits]))
+    } else {
+      paint('align-focus', [], tgtSpans(id, entry, [...group]))
+      paint('align-hover', srcRanges(hits), [])
+    }
     const note = noteFor(entry, srcBox ? 'src' : 'tgt', word)
     hoverNote.value = note ? { ...note, x: e.clientX, y: e.clientY } : null
   }
@@ -485,24 +520,32 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
    * words merged into stretches (selection-based counterpart of the hover highlight).
    */
   function paintSelection() {
+    const clear = () => paint('align-selection', [], [])
+    if (!on.value) return clear()
+    // a selection in the translation editor (its own selection model), else a DOM selection in a source passage
+    const inEditor = surface?.selection() ?? null
+    if (inEditor) {
+      const entry = byChunk.value.get(inEditor.chunkId)
+      const sEl = sourceEl(inEditor.chunkId)
+      if (!entry || !sEl || translations.value[inEditor.chunkId] !== entry.tgt) return clear()
+      const a = entry.alignment
+      const runs = counterpartRuns(a.links, 'tgt', wordsInRange(a.tgtWords, inEditor.from, inEditor.to))
+      return paint('align-selection', runs.flatMap(([f, l]) => rangeFor(sEl, a.srcWords[f]![0], a.srcWords[l]![1]) ?? []), [])
+    }
     const sel = window.getSelection()
-    if (!on.value || !sel || sel.isCollapsed || !sel.rangeCount) return setHighlight('align-selection', [])
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return clear()
     const r = sel.getRangeAt(0)
     const anc = r.commonAncestorContainer
     const el = anc.nodeType === Node.ELEMENT_NODE ? (anc as Element) : anc.parentElement
-    const srcBox = el?.closest<HTMLElement>('.translation-chunk-text[data-chunk-id]')
-    const box = srcBox ?? el?.closest<HTMLElement>('.aligned-draft[data-chunk-id]')
+    const box = el?.closest<HTMLElement>('.translation-chunk-text[data-chunk-id]')
     const id = box ? Number(box.dataset.chunkId) : NaN
     const entry = byChunk.value.get(id)
-    if (!box || !entry || box.textContent !== (srcBox ? entry.src : entry.tgt)) return setHighlight('align-selection', [])
+    if (!box || !entry || box.textContent !== entry.src || translations.value[id] !== entry.tgt) return clear()
     const a = entry.alignment
     const start = textOffset(box, r.startContainer, r.startOffset)
     const end = textOffset(box, r.endContainer, r.endOffset)
-    const selected = wordsInRange(srcBox ? a.srcWords : a.tgtWords, start, end)
-    const other = srcBox ? draftEl(id) : sourceEl(id)
-    const otherWords = srcBox ? a.tgtWords : a.srcWords
-    const runs = counterpartRuns(a.links, srcBox ? 'src' : 'tgt', selected)
-    setHighlight('align-selection', other ? runs.flatMap(([f, l]) => rangeFor(other, otherWords[f]![0], otherWords[l]![1]) ?? []) : [])
+    const runs = counterpartRuns(a.links, 'src', wordsInRange(a.srcWords, start, end))
+    paint('align-selection', [], runs.map(([f, l]) => ({ chunkId: id, from: a.tgtWords[f]![0], to: a.tgtWords[l]![1] })))
   }
   window.document.addEventListener('selectionchange', paintSelection)
 
@@ -533,23 +576,6 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     }
   }
 
-  /** Edit a chunk's draft (from a click on the aligned draft: the caret goes where it was clicked; from the keyboard: the end). */
-  function startEdit(chunkId: number, e?: MouseEvent) {
-    // A drag-selection inside the draft also ends in a click: keep the selection (and its highlight) instead of editing.
-    const sel = window.getSelection()
-    const box = draftEl(chunkId)
-    if (sel && !sel.isCollapsed && box?.contains(sel.anchorNode)) return
-    const caret = e && box && e.detail > 0 ? offsetAtPoint(box, e.clientX, e.clientY) : null
-    editingChunkId.value = chunkId
-    clearHover()
-    nextTick(() => {
-      const ta = window.document.querySelector<HTMLTextAreaElement>(`.translation-chunk-input[data-chunk-id="${chunkId}"] textarea`)
-      if (!ta) return
-      ta.focus()
-      if (caret != null) ta.setSelectionRange(caret, caret)
-    })
-  }
-
   /**
    * Counterparts in the drafts of the source spans given (the mentions of a clicked entity), highlighted like the
    * mentions themselves; none clears it.
@@ -561,30 +587,21 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   }
   /** Also re-run when a chunk's alignment arrives or changes (setEntry), so the highlight follows edits. */
   function paintEntityCounterparts() {
-    const ranges: Range[] = []
+    const spans: PassageSpan[] = []
     if (on.value && entitySpans) {
       for (const span of entitySpans()) {
         const box = span.closest<HTMLElement>('.translation-chunk-text[data-chunk-id]')
         const id = box ? Number(box.dataset.chunkId) : NaN
         const entry = byChunk.value.get(id)
-        const other = draftEl(id)
-        if (!box || !entry || !other || box.textContent !== entry.src || other.textContent !== entry.tgt) continue
+        if (!box || !entry || box.textContent !== entry.src || translations.value[id] !== entry.tgt) continue
         const r = window.document.createRange()
         r.selectNodeContents(span)
         const a = entry.alignment
         const words = wordsInRange(a.srcWords, textOffset(box, r.startContainer, r.startOffset), textOffset(box, r.endContainer, r.endOffset))
-        for (const [f, l] of counterpartRuns(a.links, 'src', words)) {
-          const rr = rangeFor(other, a.tgtWords[f]![0], a.tgtWords[l]![1])
-          if (rr) ranges.push(rr)
-        }
+        for (const [f, l] of counterpartRuns(a.links, 'src', words)) spans.push({ chunkId: id, from: a.tgtWords[f]![0], to: a.tgtWords[l]![1] })
       }
     }
-    setHighlight('align-entity', ranges)
-  }
-
-  function stopEdit(chunkId: number) {
-    if (editingChunkId.value === chunkId) editingChunkId.value = null
-    if (on.value) nextTick(() => void ensure(chunkId))
+    paint('align-entity', [], spans)
   }
 
   watch(on, async (v) => {
@@ -599,9 +616,21 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     paintSelection()
   }, { immediate: true })
 
-  // Drafts arrive after the chunks render (and change on draft switches / edits): re-check the chunks on screen.
+  // Drafts arrive after the chunks render and change as the user types: re-check the chunks on screen, a passage being
+  // typed in once the typing pauses (its marks stay, faded, meanwhile).
+  const ensureTimers = new Map<number, ReturnType<typeof setTimeout>>()
   watch(translations, () => {
-    for (const id of visible) void ensure(id)
+    for (const id of visible) {
+      const e = byChunk.value.get(id)
+      if (!e) {
+        void ensure(id)
+        continue
+      }
+      if (e.tgt === (translations.value[id] ?? '')) continue
+      clearTimeout(ensureTimers.get(id))
+      ensureTimers.set(id, setTimeout(() => { ensureTimers.delete(id); void ensure(id) }, ENSURE_AFTER_TYPING_MS))
+    }
+    paintClassification()
     scheduleIssueIndex()
   }, { deep: true })
 
@@ -619,6 +648,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     judgeWaitGen++
     if (indexTimer) clearTimeout(indexTimer)
     if (flashTimer) clearTimeout(flashTimer)
+    for (const t of ensureTimers.values()) clearTimeout(t)
     setHighlight('align-flash', [])
     setHighlight('align-entity', [])
     if (idleHandle != null) cancelIdle(idleHandle)
@@ -758,18 +788,17 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
 
   /** Briefly emphasise an issue's words on both sides (from the issue list, a chunk's chip, or navigation). */
   let flashTimer: ReturnType<typeof setTimeout> | null = null
-  function flashIssue(chunkId: number, issue: AlignmentIssue): Range[] | null {
+  function flashIssue(chunkId: number, issue: AlignmentIssue): DOMRect | null {
     const e = byChunk.value.get(chunkId)
-    const sEl = sourceEl(chunkId), tEl = draftEl(chunkId)
+    const sEl = sourceEl(chunkId)
     if (!e || !sEl) return null
-    const ranges = [
-      ...issue.src.flatMap((k) => { const w = e.alignment.srcWords[k]; return (w && rangeFor(sEl, w[0], w[1])) || [] }),
-      ...(tEl ? issue.tgt.flatMap((k) => { const w = e.alignment.tgtWords[k]; return (w && rangeFor(tEl, w[0], w[1])) || [] }) : []),
-    ]
-    setHighlight('align-flash', ranges)
+    const src = issue.src.flatMap((k) => { const w = e.alignment.srcWords[k]; return (w && rangeFor(sEl, w[0], w[1])) || [] })
+    const tgt = translations.value[chunkId] === e.tgt ? tgtSpans(chunkId, e, issue.tgt) : []
+    paint('align-flash', src, tgt)
     if (flashTimer) clearTimeout(flashTimer)
-    flashTimer = setTimeout(() => setHighlight('align-flash', []), 2400)
-    return ranges.length > 0 ? ranges : null
+    flashTimer = setTimeout(() => paint('align-flash', [], []), 2400)
+    // where the flagged words are, to bring them on screen
+    return src[0]?.getBoundingClientRect() ?? (tgt[0] && surface?.rect(tgt[0])) ?? null
   }
 
   /** Scroll to a document issue and flash its words once the chunk is aligned (it may not be until it is on screen). */
@@ -782,10 +811,9 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     for (let t = 0; t < 40 && gen === goGen; t++) {
       const issues = chunkIssues(target.chunkId)
       const match = issues.find((i) => i.message === target.issue.message)
-      const ranges = match && flashIssue(target.chunkId, match)
-      if (ranges) {
+      const r = match && flashIssue(target.chunkId, match)
+      if (r) {
         // the passage can be taller than the screen: bring the flagged words themselves to the middle
-        const r = ranges[0]!.getBoundingClientRect()
         window.scrollBy({ top: r.top - window.innerHeight / 2, behavior: 'smooth' })
         return
       }
@@ -813,7 +841,6 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     loadJudge,
     alignmentOn: on,
     toggleAlignment: toggle,
-    editingChunkId,
     alignmentComputing: computing,
     isAligned,
     alignerStatus: aligner.status,
@@ -822,8 +849,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     alignerError: aligner.error,
     onAlignmentMouseMove: onMouseMove,
     onAlignmentMouseLeave: clearHover,
-    startEdit,
-    stopEdit,
+    setDraftSurface,
+    paintAlignmentSelection: paintSelection,
     registerAlignmentSource: registerSource,
     alignInBackground,
     highlightSourceCounterparts,
