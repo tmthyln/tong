@@ -27,7 +27,18 @@ const DOCS = Array.from({ length: 25 }, (_, i) =>
   doc(i + 1, i === 4 ? { original_doc_mimetype: DOCX, title: 'Word notes' } : {})
 )
 
+const folderNode = (id: number, name: string, groupType: string, children: unknown[] = []) => ({
+  id: `group-${id}`,
+  name,
+  type: 'folder',
+  groupType,
+  children,
+})
+
 const TREE = [
+  folderNode(2, 'Other shelf', 'collection'),
+  folderNode(3, 'Series A', 'series', [folderNode(4, 'Book', 'book')]),
+  folderNode(5, 'Series B', 'series', [folderNode(6, 'Book', 'book')]),
   {
     id: 'group-1',
     name: '测试之书',
@@ -53,10 +64,16 @@ const TREE = [
 const FOLDERS = [
   { id: 1, name: '测试之书', parentId: null, groupType: 'book', knowledgeScopeId: null },
   { id: 2, name: 'Other shelf', parentId: null, groupType: 'collection', knowledgeScopeId: null },
+  // Two folders named "Book", told apart only by their paths.
+  { id: 3, name: 'Series A', parentId: null, groupType: 'series', knowledgeScopeId: null },
+  { id: 4, name: 'Book', parentId: 3, groupType: 'book', knowledgeScopeId: null },
+  { id: 5, name: 'Series B', parentId: null, groupType: 'series', knowledgeScopeId: null },
+  { id: 6, name: 'Book', parentId: 5, groupType: 'book', knowledgeScopeId: null },
 ]
 
 async function mockLibrary(page: Page) {
   const patches: unknown[] = []
+  const folderWrites: Array<{ method: string; path: string; body: unknown }> = []
   await page.route('**/api/library**', async (route) => {
     const url = new URL(route.request().url())
     const method = route.request().method()
@@ -74,13 +91,17 @@ async function mockLibrary(page: Page) {
     if (url.pathname === '/api/library/folder' && method === 'GET') {
       return route.fulfill({ json: { folders: FOLDERS } })
     }
+    if (url.pathname.startsWith('/api/library/folder') && (method === 'POST' || method === 'PATCH')) {
+      folderWrites.push({ method, path: url.pathname, body: route.request().postDataJSON() })
+      return route.fulfill({ status: method === 'POST' ? 201 : 200, json: { id: 99, success: true } })
+    }
     if (url.pathname.startsWith('/api/library/document/') && method === 'PATCH') {
       patches.push(route.request().postDataJSON())
       return route.fulfill({ json: { success: true } })
     }
     return route.fallback()
   })
-  return patches
+  return { patches, folderWrites }
 }
 
 test.describe('library page', () => {
@@ -112,7 +133,7 @@ test.describe('library page', () => {
   })
 
   test('the move dialog starts at the current folder and never moves by accident', async ({ page }) => {
-    const patches = await mockLibrary(page)
+    const { patches } = await mockLibrary(page)
     await page.goto('/library')
     await page.getByTestId('document-search').locator('input').fill('第2章')
     await page.getByTestId('documents-table').locator('tbody tr').first().getByTitle('Move to folder').click()
@@ -127,6 +148,75 @@ test.describe('library page', () => {
     await dialog.getByTestId('move-submit').click()
     await expect(dialog).toBeHidden()
     expect(patches).toEqual([{ folderId: null }])
+  })
+
+  test('the move dialog names folders by path, so same-named folders differ', async ({ page }) => {
+    const { patches } = await mockLibrary(page)
+    await page.goto('/library')
+    await page.getByTestId('document-search').locator('input').fill('第2章')
+    await page.getByTestId('documents-table').locator('tbody tr').first().getByTitle('Move to folder').click()
+
+    const dialog = page.getByRole('dialog')
+    await dialog.getByTestId('move-folder-select').click()
+    // The tree's rows are options too: look only in the autocomplete's dropdown.
+    const options = page.locator('.v-autocomplete__content').getByRole('option')
+    await expect(options.filter({ hasText: 'Series A / Book' })).toHaveCount(1)
+    await options.filter({ hasText: 'Series B / Book' }).click()
+    await dialog.getByTestId('move-submit').click()
+    await expect(dialog).toBeHidden()
+    expect(patches).toEqual([{ folderId: 6 }])
+  })
+
+  test('creates a subfolder from a folder’s actions menu', async ({ page }) => {
+    const { folderWrites } = await mockLibrary(page)
+    await page.goto('/library')
+    await page.getByRole('button', { name: 'Actions for Series A' }).click()
+    await page.getByText('New Subfolder').click()
+
+    const dialog = page.getByRole('dialog')
+    await expect(dialog.getByTestId('new-folder-parent')).toContainText('Series A')
+    await dialog.getByLabel('Folder Name').fill('Book 2')
+    await dialog.getByRole('button', { name: 'Create' }).click()
+    await expect(dialog).toBeHidden()
+    expect(folderWrites).toEqual([
+      {
+        method: 'POST',
+        path: '/api/library/folder',
+        body: { name: 'Book 2', groupType: 'collection', knowledgeScopeId: null, parentId: 3 },
+      },
+    ])
+  })
+
+  test('the toolbar’s Create Folder still creates at the root', async ({ page }) => {
+    const { folderWrites } = await mockLibrary(page)
+    await page.goto('/library')
+    await page.getByRole('button', { name: 'Create Folder' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('Folder Name').fill('Loose')
+    await dialog.getByRole('button', { name: 'Create' }).click()
+    await expect(dialog).toBeHidden()
+    expect(folderWrites).toMatchObject([{ method: 'POST', body: { name: 'Loose', parentId: null } }])
+  })
+
+  test('moves a folder, never into itself or its own subfolders', async ({ page }) => {
+    const { folderWrites } = await mockLibrary(page)
+    await page.goto('/library')
+    await page.getByRole('button', { name: 'Actions for Series A' }).click()
+    await page.getByText('Move Folder').click()
+
+    const dialog = page.getByRole('dialog')
+    await expect(dialog.getByTestId('move-folder-current')).toHaveText('Currently in: Library root')
+    await expect(dialog.getByTestId('move-folder-submit')).toBeDisabled()
+
+    await dialog.getByTestId('move-folder-parent').click()
+    // The tree's rows are options too: look only in the autocomplete's dropdown.
+    const options = page.locator('.v-autocomplete__content').getByRole('option')
+    await expect(options.filter({ hasText: 'Series B / Book' })).toHaveCount(1)
+    await expect(options.filter({ hasText: 'Series A' })).toHaveCount(0)
+    await page.locator('.v-autocomplete__content').getByRole('option', { name: 'Series B series', exact: true }).click()
+    await dialog.getByTestId('move-folder-submit').click()
+    await expect(dialog).toBeHidden()
+    expect(folderWrites).toEqual([{ method: 'PATCH', path: '/api/library/folder/3', body: { parentId: 5 } }])
   })
 
   test('tree rows have a visible actions button', async ({ page }) => {
