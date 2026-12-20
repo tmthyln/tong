@@ -37,10 +37,32 @@ export interface Chunk {
 
 /** One translation draft in a chunk's history (GET /api/library/chunk/:id/drafts). */
 export interface DraftMeta {
+  /** Row id (absent from older servers): what `parentId` refers to. */
+  id?: number
   draftNumber: number
   translator: string
   dateLastModified: string | null
   preview: string
+  /** The stream it was written in (null = main). */
+  streamId?: number | null
+  /** The draft it was written from, and for a merge the other stream's draft (ids). */
+  parentId?: number | null
+  mergeParentId?: number | null
+}
+
+/**
+ * A document-wide translation stream besides main: a human-only practice stream (AI drafts and suggestions hidden) or an
+ * AI stream. It starts empty or follows the stream it was forked from until a passage is written in it.
+ */
+export interface TranslationStream {
+  id: number
+  documentId: number
+  name: string
+  kind: 'human' | 'ai'
+  owner: string | null
+  forkedFrom: number | null
+  startsEmpty: boolean
+  dateCreated: string
 }
 
 export interface Relationship {
@@ -90,4 +112,6 @@ export interface Document {
   chunks: Chunk[]
   relationships: Relationship[]
   chunkRelationships: ChunkRelationship[]
+  /** The stream shown (null or absent = main). */
+  translationStream?: TranslationStream | null
 }

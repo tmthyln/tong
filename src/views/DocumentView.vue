@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, onUnmounted, computed, watch, nextTick } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useLocalStorage } from '@vueuse/core'
 import { marked } from 'marked'
 import DefinePopup from '../components/dictionary/DefinePopup.vue'
@@ -11,12 +11,14 @@ import { useTranslationAgent } from '../composables/useTranslationAgent'
 import { useAlignmentView } from '../composables/useAlignmentView'
 import InlineSuggestions from '../components/agent/InlineSuggestions.vue'
 import TranslationEditor from '../components/translation/TranslationEditor.vue'
-import type { Entity, Chunk, Document, SimilarDoc } from '../types/document'
+import StreamSwitcher from '../components/translation/StreamSwitcher.vue'
+import type { Entity, Chunk, Document, SimilarDoc, TranslationStream } from '../types/document'
 import { isTranslationNotReady, type EnrichmentRunStatus } from '../composables/translationReadiness'
 
 type DocumentMode = 'reading' | 'translation' | 'reader'
 
 const route = useRoute()
+const router = useRouter()
 const { userId, userType } = useUser()
 /** The public user can read but not save: drafts are shown read-only. */
 const canEdit = computed(() => userType.value !== 'public')
@@ -259,6 +261,8 @@ const {
   scheduleSave,
   flushSave,
   flushAllSaves,
+  settleSaves,
+  resetTranslations,
   startCompare,
   closeCompare,
   onDraftChanged,
@@ -268,6 +272,27 @@ const {
   retranslated,
   watchRetranslation,
 } = useTranslation(document, computeOverview, documentMode)
+
+/**
+ * Where a draft in the history sits in the tree, when it is not simply the next step of the stream on screen: written in
+ * another stream (what this one follows or was forked from), or from an earlier draft than the one before it.
+ */
+function draftNote(chunk: Chunk, i: number): string {
+  const list = chunk.translationDrafts ?? []
+  const d = list[i]
+  if (!d) return ''
+  const here = currentStream.value?.id ?? null
+  if ((d.streamId ?? null) !== here) {
+    const s = d.streamId == null ? 'Main' : streams.value.find((x) => x.id === d.streamId)?.name ?? 'another stream'
+    return `in ${s}`
+  }
+  const prev = list[i - 1]
+  if (d.parentId != null && prev?.id != null && d.parentId !== prev.id) {
+    const parentIndex = list.findIndex((x) => x.id === d.parentId)
+    if (parentIndex >= 0) return `from draft ${parentIndex + 1}`
+  }
+  return ''
+}
 
 const comparedChunk = computed(() => document.value?.chunks.find((c) => c.id === comparison.value?.chunkId) ?? null)
 const comparedMeta = computed(() => {
@@ -280,6 +305,54 @@ function restoreComparedDraft() {
   const c = comparedChunk.value, i = comparison.value?.draftIndex
   if (c && i != null) void restoreDraft(c, i)
 }
+
+// ── Translation streams ───────────────────────────────────────────────────────
+
+/** The stream asked for in the URL (?stream=<id>; absent = main). */
+function requestedStreamId(): number | null {
+  const n = Number(route.query.stream)
+  return Number.isInteger(n) && n > 0 ? n : null
+}
+const streams = ref<TranslationStream[]>([])
+const currentStream = computed(() => document.value?.translationStream ?? null)
+/** A human-only practice stream: AI drafts and the agent's translation suggestions stay out of it. */
+const practicing = computed(() => currentStream.value?.kind === 'human')
+
+async function loadStreams() {
+  const id = route.params.id
+  try {
+    const res = await fetch(`/api/library/document/${id}/streams`)
+    streams.value = res.ok ? await res.json() as TranslationStream[] : []
+  } catch {
+    streams.value = []
+  }
+}
+
+function selectStream(streamId: number | null) {
+  void router.replace({ query: { ...route.query, stream: streamId ?? undefined } })
+}
+
+async function createStream(s: { name: string; kind: 'human' | 'ai'; from: 'main' | null }, done: (error: string | null) => void) {
+  try {
+    const res = await fetch(`/api/library/document/${route.params.id}/streams`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(s),
+    })
+    const data = await res.json() as TranslationStream & { error?: string }
+    if (!res.ok) return done(data.error ?? 'Could not create the stream')
+    streams.value = [...streams.value, data]
+    done(null)
+    selectStream(data.id)
+  } catch {
+    done('Could not create the stream')
+  }
+}
+
+// Switching stream: pending edits are saved to the stream they were typed in, then the other stream's texts load.
+watch(() => route.query.stream, async () => {
+  if ((document.value?.translationStream?.id ?? null) === requestedStreamId()) return
+  await settleSaves()
+  await fetchDocument()
+})
 
 // ── The translation editor ────────────────────────────────────────────────────
 
@@ -376,7 +449,7 @@ const {
   flashIssue,
   judgeOutcome,
   highlightSourceCounterparts,
-} = useAlignmentView(document, translations, translationMode)
+} = useAlignmentView(document, translations, translationMode, () => currentStream.value == null)
 watch(editorRef, (ed) => setDraftSurface(ed?.surface ?? null))
 // A clicked entity's mentions are highlighted in the source: highlight their counterparts in the drafts too.
 watch([activeEntityId, activeParentId], async () => {
@@ -482,12 +555,18 @@ async function fetchDocument() {
   error.value = null
 
   try {
-    const response = await fetch(`/api/library/document/${id}`)
+    const stream = requestedStreamId()
+    const response = await fetch(`/api/library/document/${id}${stream != null ? `?stream=${stream}` : ''}`)
     if (!response.ok) {
       const data = await response.json()
       throw new Error(data.error || 'Failed to fetch document')
     }
-    document.value = await response.json()
+    const next = await response.json() as Document
+    // another stream (or document): its texts replace the ones on screen (saves were settled before the switch)
+    if (document.value && (document.value.id !== next.id || (document.value.translationStream?.id ?? null) !== (next.translationStream?.id ?? null))) {
+      resetTranslations()
+    }
+    document.value = next
     if (document.value) {
       recordAgentAction({ type: 'document_opened', documentId: document.value.id, at: new Date().toISOString() })
     }
@@ -603,6 +682,7 @@ onMounted(() => {
   )
 
   fetchDocument()
+  void loadStreams()
   fetchSimilarDocs()
   fetchEnrichments()
 })
@@ -637,6 +717,13 @@ onUnmounted(() => {
         <v-btn icon="mdi-arrow-left" variant="text" to="/library" title="Back to the library" />
         <h1 class="text-h4 ml-2" :title="documentTitle">{{ documentTitle }}</h1>
         <template v-if="documentMode === 'translation'">
+          <StreamSwitcher
+            :streams="streams"
+            :current="currentStream"
+            :can-create="canEdit"
+            @select="selectStream"
+            @create="createStream"
+          />
           <span v-if="alignmentOn && alignerStatus === 'loading'" class="aligner-status mr-2">
             <template v-if="alignerProgress < 0.99">Loading aligner {{ Math.round(alignerProgress * 100) }}%</template>
             <template v-else>Starting aligner…</template>
@@ -691,7 +778,7 @@ onUnmounted(() => {
               </div>
             </v-card>
           </v-menu>
-          <v-menu v-if="alignmentOn" v-model="judgeMenuOpen" :close-on-content-click="false" location="bottom end">
+          <v-menu v-if="alignmentOn && !currentStream" v-model="judgeMenuOpen" :close-on-content-click="false" location="bottom end">
             <template #activator="{ props }">
               <v-btn v-bind="props" icon="mdi-scale-balance" variant="text" class="mr-1" :loading="!!judgeBusy" title="Check meaning: mistranslation judge" />
             </template>
@@ -760,6 +847,17 @@ onUnmounted(() => {
         Initial translation drafts are still being generated for this document. Some chunks may not have a translation yet.
       </v-alert>
 
+      <v-alert
+        v-if="documentMode === 'translation' && practicing"
+        type="info"
+        variant="tonal"
+        density="compact"
+        icon="mdi-account-edit-outline"
+        class="mb-4"
+      >
+        Practicing in “{{ currentStream!.name }}”: AI drafts and the agent's translation suggestions are hidden here. Main is unchanged.
+      </v-alert>
+
       <div v-if="entitySummary.distinct" class="mb-4">
         <v-chip size="small" variant="tonal" color="blue" prepend-icon="mdi-tag-multiple-outline">
           {{ entitySummary.distinct }} {{ entitySummary.distinct === 1 ? 'entity' : 'entities' }}
@@ -795,9 +893,10 @@ onUnmounted(() => {
                   v-html="renderChunk(chunk)"
                 />
                 <InlineSuggestions
+                  v-if="!practicing"
                   :chunk-id="chunk.id"
                   :current-draft="translations[chunk.id] ?? chunk.translation"
-                  :show-translations="true"
+                  :show-translations="!currentStream"
                 />
               </div>
             </div>
@@ -845,6 +944,12 @@ onUnmounted(() => {
                         Draft {{ i }}<span v-if="i === chunk.availableTranslationDrafts.length" class="text-medium-emphasis"> (latest)</span>
                         <template v-if="chunk.translationDrafts?.[i - 1]">
                           <span class="text-medium-emphasis"> · {{ translatorLabel(chunk.translationDrafts[i - 1]!.translator, userId) }}<template v-if="chunk.translationDrafts[i - 1]!.dateLastModified"> · {{ formatDate(chunk.translationDrafts[i - 1]!.dateLastModified) }}</template></span>
+                          <v-chip
+                            v-if="draftNote(chunk, i - 1)"
+                            size="x-small"
+                            variant="tonal"
+                            class="ml-1"
+                          >{{ draftNote(chunk, i - 1) }}</v-chip>
                         </template>
                       </v-list-item-title>
                       <v-list-item-subtitle v-if="chunk.translationDrafts?.[i - 1]?.preview" class="draft-history-preview">{{ chunk.translationDrafts[i - 1]!.preview }}</v-list-item-subtitle>

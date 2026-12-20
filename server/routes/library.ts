@@ -30,7 +30,8 @@ import { fetchVectorsByIds } from '../lib/chunk-vectors'
 import { extractTermsFromText } from '../lib/text-terms'
 import { runScopePromotion } from '../lib/scope-promotion-run'
 import { rerunDocumentCoreference } from '../lib/agent/entities'
-import { insertNextDraft } from '../lib/translation'
+import { createStream, getStream, headDraft, headsByChunk, insertNextDraft, lineageOf, listStreams, mayWrite } from '../lib/drafts'
+import type { StreamKind } from '../lib/drafts'
 import {
   computeProcessingStatus,
   processingFailures,
@@ -40,12 +41,60 @@ import {
 
 const libraryRoutes = new Hono<{ Bindings: Env }>()
 
-/** One translation draft as the draft history shows it: who wrote it, when, and its opening words. */
-export interface DraftMeta { draftNumber: number; translator: string; dateLastModified: string | null; preview: string }
-type DraftMetaRow = { draft_number: number; translator: string; date_last_modified: string | null; preview: string }
-const DRAFT_META_COLUMNS = 'draft_number, translator, date_last_modified, substr(content, 1, 120) AS preview'
-const draftMeta = (r: DraftMetaRow): DraftMeta =>
-  ({ draftNumber: r.draft_number, translator: r.translator, dateLastModified: r.date_last_modified, preview: r.preview })
+/**
+ * One translation draft as the draft history shows it: who wrote it, when, its opening words, and its place in the
+ * draft tree (stream; the draft it was written from; for a merge, the other stream's draft).
+ */
+export interface DraftMeta {
+  id: number
+  draftNumber: number
+  translator: string
+  dateLastModified: string | null
+  preview: string
+  streamId: number | null
+  parentId: number | null
+  mergeParentId: number | null
+}
+type DraftMetaRow = {
+  id: number; draft_number: number; translator: string; date_last_modified: string | null; preview: string
+  stream_id: number | null; parent_id: number | null; merge_parent_id: number | null
+}
+const DRAFT_META_COLUMNS = 'id, draft_number, translator, date_last_modified, substr(content, 1, 120) AS preview, stream_id, parent_id, merge_parent_id'
+const draftMeta = (r: DraftMetaRow): DraftMeta => ({
+  id: r.id, draftNumber: r.draft_number, translator: r.translator, dateLastModified: r.date_last_modified, preview: r.preview,
+  streamId: r.stream_id, parentId: r.parent_id, mergeParentId: r.merge_parent_id,
+})
+
+/**
+ * Per chunk, the history shown for a stream: the stream's own drafts plus everything its head descends from (for a
+ * forked stream, the drafts it was forked from), oldest first, so the head is the last one.
+ */
+function historyByChunk<R extends { id: number; text_chunk_id: number; draft_number: number; stream_id: number | null; parent_id: number | null }>(
+  all: readonly R[], heads: ReadonlyMap<number, R>, streamId: number | null,
+): Map<number, R[]> {
+  const byId = new Map(all.map((r) => [r.id, r]))
+  const keep = new Map<number, Set<R>>()
+  for (const r of all) if (r.stream_id === streamId) (keep.get(r.text_chunk_id) ?? keep.set(r.text_chunk_id, new Set()).get(r.text_chunk_id)!).add(r)
+  for (const [chunkId, head] of heads) {
+    const set = keep.get(chunkId) ?? keep.set(chunkId, new Set()).get(chunkId)!
+    const seen = new Set<number>()
+    for (let d: R | undefined = head; d && !seen.has(d.id); d = d.parent_id != null ? byId.get(d.parent_id) : undefined) {
+      seen.add(d.id)
+      set.add(d)
+    }
+  }
+  return new Map([...keep].map(([k, set]) => [k, [...set].sort((a, b) => a.draft_number - b.draft_number)]))
+}
+
+/** `?stream=<id>` (absent = main), checked against the document's streams; undefined when it names no stream of it. */
+async function requestedStream(c: { env: Env; req: { query: (k: string) => string | undefined } }, documentId: number) {
+  const streams = await listStreams(c.env.DB, documentId)
+  const raw = c.req.query('stream')
+  if (raw == null || raw === '' || raw === 'main') return { streams, stream: null, lineage: [null] as Array<number | null> }
+  const stream = streams.find((s) => s.id === Number(raw))
+  if (!stream) return undefined
+  return { streams, stream, lineage: lineageOf(stream.id, streams) }
+}
 
 export interface FolderAffinityRow {
   id: number
@@ -760,34 +809,27 @@ libraryRoutes.get('/document/:id', async (c) => {
   const translationsByChunkId: Record<number, { content: string; draftNumber: number; translator: string; dateLastModified: string | null }> = {}
   const availableDraftsByChunkId: Record<number, number[]> = {}
   const draftsByChunkId: Record<number, DraftMeta[]> = {}
+  // The stream shown (?stream=, main by default): each passage's head and history are read through its lineage.
+  const shown = await requestedStream(c, id)
+  if (!shown) return c.json({ error: 'Unknown stream' }, 404)
+  const inLineage = new Set(shown.lineage)
   if (chunkIds.length > 0) {
-    const [latestResult, allDraftsResult] = await Promise.all([
-      c.env.DB.prepare(
-        `SELECT text_chunk_id, content, draft_number, translator, date_last_modified
-         FROM translation_chunk
-         WHERE text_chunk_id IN (SELECT id FROM text_chunk WHERE source_document_id = ?)
-         GROUP BY text_chunk_id
-         HAVING draft_number = MAX(draft_number)`
-      )
-        .bind(id)
-        .all<{ text_chunk_id: number; content: string; draft_number: number; translator: string; date_last_modified: string | null }>(),
-      c.env.DB.prepare(
-        `SELECT text_chunk_id, ${DRAFT_META_COLUMNS}
-         FROM translation_chunk
-         WHERE text_chunk_id IN (SELECT id FROM text_chunk WHERE source_document_id = ?)
-         ORDER BY draft_number`
-      )
-        .bind(id)
-        .all<DraftMetaRow & { text_chunk_id: number }>(),
-    ])
-
-    for (const row of latestResult.results) {
-      translationsByChunkId[row.text_chunk_id] = { content: row.content, draftNumber: row.draft_number, translator: row.translator, dateLastModified: row.date_last_modified }
+    const allDraftsResult = await c.env.DB.prepare(
+      `SELECT text_chunk_id, ${DRAFT_META_COLUMNS}, content
+       FROM translation_chunk
+       WHERE text_chunk_id IN (SELECT id FROM text_chunk WHERE source_document_id = ?)
+       ORDER BY draft_number`
+    )
+      .bind(id)
+      .all<DraftMetaRow & { text_chunk_id: number; content: string }>()
+    const all = allDraftsResult.results
+    const heads = headsByChunk(all.filter((r) => inLineage.has(r.stream_id)), shown.lineage)
+    for (const [chunkId, row] of heads) {
+      translationsByChunkId[chunkId] = { content: row.content, draftNumber: row.draft_number, translator: row.translator, dateLastModified: row.date_last_modified }
     }
-    for (const row of allDraftsResult.results) {
-      if (!availableDraftsByChunkId[row.text_chunk_id]) availableDraftsByChunkId[row.text_chunk_id] = []
-      availableDraftsByChunkId[row.text_chunk_id].push(row.draft_number)
-      ;(draftsByChunkId[row.text_chunk_id] ??= []).push(draftMeta(row))
+    for (const [chunkId, rows] of historyByChunk(all, heads, shown.stream?.id ?? null)) {
+      availableDraftsByChunkId[chunkId] = rows.map((r) => r.draft_number)
+      draftsByChunkId[chunkId] = rows.map(draftMeta)
     }
   }
 
@@ -825,6 +867,7 @@ libraryRoutes.get('/document/:id', async (c) => {
     entities,
     chunks,
     chunkRelationships,
+    translationStream: shown.stream,
     relationships,
   })
 })
@@ -893,22 +936,65 @@ libraryRoutes.get('/chunk/:chunkId/translation', async (c) => {
   return c.json({ content: row.content })
 })
 
-// GET /api/library/chunk/:chunkId/drafts
-// Every draft of a chunk's translation (who, when, a preview) and the latest draft's content — the draft history menu,
-// and how an open document picks up drafts written in the background (term-preference retranslation).
+// GET /api/library/chunk/:chunkId/drafts?stream=
+// A chunk's translation history in a stream (who, when, a preview, its place in the draft tree) and the head's content
+// — the draft history menu, and how an open document picks up drafts written in the background (retranslation).
 libraryRoutes.get('/chunk/:chunkId/drafts', async (c) => {
   const chunkId = parseInt(c.req.param('chunkId'), 10)
   if (isNaN(chunkId)) return c.json({ error: 'Invalid chunk ID' }, 400)
+  const chunk = await c.env.DB.prepare('SELECT source_document_id FROM text_chunk WHERE id = ?').bind(chunkId)
+    .first<{ source_document_id: number }>()
+  if (!chunk) return c.json({ error: 'Not found' }, 404)
+  const shown = await requestedStream(c, chunk.source_document_id)
+  if (!shown) return c.json({ error: 'Unknown stream' }, 404)
   const { results } = await c.env.DB.prepare(
-    `SELECT ${DRAFT_META_COLUMNS}, content FROM translation_chunk WHERE text_chunk_id = ? ORDER BY draft_number`
+    `SELECT text_chunk_id, ${DRAFT_META_COLUMNS}, content FROM translation_chunk WHERE text_chunk_id = ? ORDER BY draft_number`
   )
     .bind(chunkId)
-    .all<DraftMetaRow & { content: string }>()
-  const last = results[results.length - 1]
+    .all<DraftMetaRow & { text_chunk_id: number; content: string }>()
+  const inLineage = new Set(shown.lineage)
+  const heads = headsByChunk(results.filter((r) => inLineage.has(r.stream_id)), shown.lineage)
+  const head = heads.get(chunkId)
   return c.json({
-    drafts: results.map(draftMeta),
-    latest: last ? { draftNumber: last.draft_number, content: last.content, translator: last.translator, dateLastModified: last.date_last_modified } : null,
+    drafts: (historyByChunk(results, heads, shown.stream?.id ?? null).get(chunkId) ?? []).map(draftMeta),
+    latest: head ? { draftNumber: head.draft_number, content: head.content, translator: head.translator, dateLastModified: head.date_last_modified } : null,
   })
+})
+
+// GET /api/library/document/:id/streams — the document's translation streams besides main.
+libraryRoutes.get('/document/:id/streams', async (c) => {
+  const id = parseInt(c.req.param('id'), 10)
+  if (isNaN(id)) return c.json({ error: 'Invalid document ID' }, 400)
+  return c.json(await listStreams(c.env.DB, id))
+})
+
+// POST /api/library/document/:id/streams { name, kind: 'human' | 'ai', from?: streamId | 'main' | null }
+// `from` absent or null: the stream starts empty (a human stream for practice); 'main' or a stream id: it follows that
+// stream until a passage is first written in it.
+libraryRoutes.post('/document/:id/streams', async (c) => {
+  const userId = getUserId(c)
+  if (userType(userId) === 'public') return c.json({ error: 'Unauthorized' }, 401)
+  const id = parseInt(c.req.param('id'), 10)
+  if (isNaN(id)) return c.json({ error: 'Invalid document ID' }, 400)
+  const body = await c.req.json<{ name?: string; kind?: StreamKind; from?: number | 'main' | null }>()
+  const name = body.name?.trim()
+  if (!name || name.length > 60) return c.json({ error: 'A name (up to 60 characters) is required' }, 400)
+  if (name.toLowerCase() === 'main') return c.json({ error: '“Main” is the shared stream' }, 400)
+  if (body.kind !== 'human' && body.kind !== 'ai') return c.json({ error: 'kind must be human or ai' }, 400)
+  const exists = await c.env.DB.prepare('SELECT 1 FROM document WHERE id = ?').bind(id).first()
+  if (!exists) return c.json({ error: 'Not found' }, 404)
+  const streams = await listStreams(c.env.DB, id)
+  if (streams.some((s) => s.name.toLowerCase() === name.toLowerCase())) return c.json({ error: 'A stream with that name exists' }, 409)
+  let forkedFrom: number | null = null
+  if (typeof body.from === 'number') {
+    if (!streams.some((s) => s.id === body.from)) return c.json({ error: 'Unknown stream to start from' }, 400)
+    forkedFrom = body.from
+  }
+  const stream = await createStream(c.env.DB, {
+    documentId: id, name, kind: body.kind, owner: body.kind === 'human' ? userId : null,
+    forkedFrom, startsEmpty: body.from == null,
+  })
+  return c.json(stream, 201)
 })
 
 libraryRoutes.put('/chunk/:chunkId/translation', async (c) => {
@@ -923,34 +1009,43 @@ libraryRoutes.put('/chunk/:chunkId/translation', async (c) => {
   }
 
   // baseDraft: the draft number the edit started from. Editing an older draft (or restoring one) must not overwrite
-  // the latest draft, even the user's own: it becomes a new draft.
-  const body = await c.req.json<{ content: string; baseDraft?: number | null }>()
+  // the latest draft, even the user's own: it becomes a new draft. streamId: the stream written to (absent = main).
+  const body = await c.req.json<{ content: string; baseDraft?: number | null; streamId?: number | null }>()
   if (typeof body.content !== 'string') {
     return c.json({ error: 'content is required' }, 400)
   }
 
+  const chunkRow = await c.env.DB.prepare('SELECT source_document_id FROM text_chunk WHERE id = ?').bind(chunkId)
+    .first<{ source_document_id: number }>()
+  if (!chunkRow) return c.json({ error: 'Not found' }, 404)
+  const streamId = typeof body.streamId === 'number' ? body.streamId : null
+  const stream = streamId == null ? null : await getStream(c.env.DB, streamId)
+  if (streamId != null && (!stream || stream.documentId !== chunkRow.source_document_id)) {
+    return c.json({ error: 'Unknown stream' }, 404)
+  }
+  if (!mayWrite(stream, userId)) return c.json({ error: 'This practice stream belongs to someone else' }, 403)
+
   const now = new Date().toISOString()
 
-  const latest = await c.env.DB.prepare(
-    'SELECT draft_number, translator FROM translation_chunk WHERE text_chunk_id = ? ORDER BY draft_number DESC LIMIT 1'
-  )
-    .bind(chunkId)
-    .first<{ draft_number: number; translator: string }>()
+  // The draft being edited is the passage's head in the stream (possibly a draft of the stream it follows); only the
+  // stream's own newest draft can be overwritten.
+  const lineage = stream ? lineageOf(stream.id, await listStreams(c.env.DB, stream.documentId)) : [null]
+  const head = await headDraft(c.env.DB, chunkId, lineage)
+  const own = head && head.stream_id === streamId ? head : null
 
   let draftNumber: number
   let created: boolean
 
-  const fromOlderDraft = latest != null && typeof body.baseDraft === 'number' && body.baseDraft !== latest.draft_number
-  if (!latest || fromOlderDraft || latest.translator !== userId) {
-    draftNumber = await insertNextDraft(c.env, chunkId, body.content, userId)
+  const fromOlderDraft = head != null && typeof body.baseDraft === 'number' && body.baseDraft !== head.draft_number
+  if (!own || fromOlderDraft || own.translator !== userId) {
+    draftNumber = await insertNextDraft(c.env, chunkId, body.content, userId, { streamId, parentId: head?.id ?? null })
     created = true
   } else {
-    draftNumber = latest.draft_number
+    draftNumber = own.draft_number
     await c.env.DB.prepare(
-      `UPDATE translation_chunk SET content = ?, translator = ?, date_last_modified = ?
-       WHERE text_chunk_id = ? AND draft_number = ?`
+      `UPDATE translation_chunk SET content = ?, translator = ?, date_last_modified = ? WHERE id = ?`
     )
-      .bind(body.content, userId, now, chunkId, draftNumber)
+      .bind(body.content, userId, now, own.id)
       .run()
     created = false
   }

@@ -322,7 +322,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
    */
   async function alignAndStore(id: number, tgt: string) {
     const doc = document.value
-    if (!doc || !signedIn.value || aligner.status.value === 'error') return
+    if (!doc || !signedIn.value || aligner.status.value === 'error' || !isLatestDraft(id)) return
     const src = sourceEl(id)?.textContent ?? '' // the rendered source (the grid renders in every mode), as the view hashes it
     if (!src.trim() || !tgt.trim()) return
     latestDraft.set(id, tgt)

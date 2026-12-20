@@ -53,6 +53,17 @@ export function useTranslation(
     draftChangeListeners.add(fn)
   }
 
+  /** The stream the document shows (null = main): saves and background drafts belong to it. */
+  const streamId = () => document.value?.translationStream?.id ?? null
+
+  /** Forget the texts on screen (another stream is about to be shown); call `settleSaves` first. */
+  function resetTranslations() {
+    translations.value = {}
+    currentDraftIndices.value = {}
+    saveStatus.value = {}
+    retranslated.value = {}
+  }
+
   function initTranslations() {
     if (!document.value) return
     for (const chunk of document.value.chunks) {
@@ -115,11 +126,12 @@ export function useTranslation(
       delete saveStatus.value[chunkId]
       return
     }
+    const stream = streamId()
     try {
       const res = await fetch(`/api/library/chunk/${chunkId}/translation`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content, baseDraft }),
+        body: JSON.stringify(stream == null ? { content, baseDraft } : { content, baseDraft, streamId: stream }),
       })
       // 401: signed out or the test session expired — the edit is not saved, and the user must know (not silently dropped)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -135,7 +147,8 @@ export function useTranslation(
       computeOverview()
 
       const documentId = document.value?.id
-      if (documentId != null) {
+      // practice in another stream is not the agent's business
+      if (documentId != null && stream == null) {
         recordAction({ type: 'translation_saved', documentId, chunkId, draftNumber: data.draftNumber, at: new Date().toISOString() })
       }
 
@@ -169,6 +182,12 @@ export function useTranslation(
   /** Save every passage with pending edits now (the editor lost focus, the page is hidden). */
   function flushAllSaves() {
     for (const id of Object.keys(saveTimers.value)) flushSave(Number(id))
+  }
+
+  /** Save pending edits and wait for every save in flight (before the document switches stream). */
+  async function settleSaves() {
+    flushAllSaves()
+    await Promise.allSettled([...saveChains.values()])
   }
 
   async function fetchDraft(chunkId: number, draftNumber: number): Promise<string | null> {
@@ -220,7 +239,7 @@ export function useTranslation(
   // A translation suggestion accepted (agent panel / inline): show the new draft unless the user has unsaved edits there.
   const offDraftApplied = onDraftApplied((d) => {
     const chunk = document.value?.id === d.documentId ? document.value.chunks.find(c => c.id === d.chunkId) : undefined
-    if (!chunk) return
+    if (!chunk || streamId() != null) return // accepted drafts go to main, not the stream on screen
     addDraft(chunk, d)
     if (d.chunkId in translations.value && !saveTimers.value[d.chunkId]) {
       translations.value[d.chunkId] = d.content
@@ -243,6 +262,7 @@ export function useTranslation(
   let polling = false
   let disposed = false
   function watchRetranslation(chunkIds: number[]) {
+    if (streamId() != null) return // retranslations are written to main
     for (const id of chunkIds) {
       const chunk = document.value?.chunks.find(c => c.id === id)
       if (chunk) awaitingDraft.set(id, { last: Math.max(0, ...chunk.availableTranslationDrafts), until: Date.now() + RETRANSLATE_TIMEOUT_MS })
@@ -299,6 +319,8 @@ export function useTranslation(
     scheduleSave,
     flushSave,
     flushAllSaves,
+    settleSaves,
+    resetTranslations,
     startCompare,
     closeCompare,
     onDraftChanged,
