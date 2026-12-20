@@ -16,7 +16,9 @@ import { isTranslationNotReady, type EnrichmentRunStatus } from '../composables/
 type DocumentMode = 'reading' | 'translation' | 'reader'
 
 const route = useRoute()
-const { userId } = useUser()
+const { userId, userType } = useUser()
+/** The public user can read but not save: drafts are shown read-only. */
+const canEdit = computed(() => userType.value !== 'public')
 const { recordAction: recordAgentAction } = useTranslationAgent()
 const documentMode = useLocalStorage<DocumentMode>('pref:documentMode', 'reading')
 const document = ref<Document | null>(null)
@@ -230,11 +232,12 @@ function updateScrollbarStyle(segments: Array<{ topPct: number; bottomPct: numbe
   }
   if (lastEnd < 100) stops.push(`transparent ${lastEnd.toFixed(3)}% 100%`)
   const gradient = `linear-gradient(to bottom, ${stops.join(', ')})`
+  // The page's own scrollbar only (html::): unscoped, every inner scroller (menus, diff panels) got the gradient.
   styleEl.textContent = [
-    '::-webkit-scrollbar { width: 12px; }',
-    `::-webkit-scrollbar-track { background: ${gradient}; }`,
-    '::-webkit-scrollbar-thumb { background: rgba(100,100,100,0.9); border-radius: 6px; border: 2px solid rgba(255,255,255,0.35); }',
-    '::-webkit-scrollbar-thumb:hover { background: rgba(60,60,60,0.95); border-radius: 6px; border: 2px solid rgba(255,255,255,0.35); }',
+    'html::-webkit-scrollbar { width: 12px; }',
+    `html::-webkit-scrollbar-track { background: ${gradient}; }`,
+    'html::-webkit-scrollbar-thumb { background: rgba(100,100,100,0.9); border-radius: 6px; border: 2px solid rgba(255,255,255,0.35); }',
+    'html::-webkit-scrollbar-thumb:hover { background: rgba(60,60,60,0.95); border-radius: 6px; border: 2px solid rgba(255,255,255,0.35); }',
   ].join('\n')
 }
 
@@ -263,6 +266,15 @@ const {
   retranslating,
   watchRetranslation,
 } = useTranslation(document, computeOverview, documentMode)
+
+/** Compare → "Restore draft N": leave compare without saving its editor, open draft N and make it the latest. */
+async function restoreComparedDraft(chunk: Chunk) {
+  const i = compareState.value[chunk.id]?.draftIndex
+  if (i == null) return
+  delete compareState.value[chunk.id]
+  await loadDraft(chunk, i)
+  restoreDraft(chunk)
+}
 
 const formatDate = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString() : '')
 
@@ -566,7 +578,8 @@ onUnmounted(() => {
         <h1 class="text-h4 ml-2" :title="documentTitle">{{ documentTitle }}</h1>
         <template v-if="documentMode === 'translation'">
           <span v-if="alignmentOn && alignerStatus === 'loading'" class="aligner-status mr-2">
-            Loading aligner {{ Math.round(alignerProgress * 100) }}%
+            <template v-if="alignerProgress < 0.99">Loading aligner {{ Math.round(alignerProgress * 100) }}%</template>
+            <template v-else>Starting aligner…</template>
           </span>
           <span v-else-if="alignmentOn && alignerStatus === 'error'" class="aligner-status text-error mr-2" :title="alignerError ?? ''">
             Aligner unavailable
@@ -706,7 +719,7 @@ onUnmounted(() => {
       >
         <v-card class="translation-text-card" />
         <div class="translation-grid">
-          <template v-for="chunk in document.chunks" :key="chunk.id">
+          <template v-for="(chunk, chunkIndex) in document.chunks" :key="chunk.id">
             <div
               class="document-content translation-chunk-text"
               :class="{
@@ -746,6 +759,14 @@ onUnmounted(() => {
                   </div>
                 </div>
                 <div class="diff-exit-row">
+                  <v-btn
+                    v-if="canEdit"
+                    size="small"
+                    variant="text"
+                    density="compact"
+                    prepend-icon="mdi-history"
+                    @click="restoreComparedDraft(chunk)"
+                  >Restore draft {{ compareState[chunk.id]!.draftIndex }}</v-btn>
                   <v-btn size="small" variant="text" density="compact" @click="exitCompare(chunk.id)">Done</v-btn>
                 </div>
               </template>
@@ -759,7 +780,7 @@ onUnmounted(() => {
                 title="Click to edit"
                 tabindex="0"
                 role="button"
-                aria-label="Translation draft, word-aligned to the source. Press Enter to edit."
+                :aria-label="`Translation of passage ${chunkIndex + 1}, word-aligned to the source. Press Enter to edit.`"
                 @click="startEdit(chunk.id, $event)"
                 @keydown.enter.self.prevent="startEdit(chunk.id)"
                 @keydown.space.self.prevent="startEdit(chunk.id)"
@@ -773,7 +794,9 @@ onUnmounted(() => {
                   hide-details
                   auto-grow
                   rows="3"
-                  placeholder="Translation…"
+                  :readonly="!canEdit"
+                  :aria-label="`Translation of passage ${chunkIndex + 1}`"
+                  :placeholder="canEdit ? 'Translation…' : 'No translation yet'"
                   @focus="focusedChunkId = chunk.id"
                   @blur="focusedChunkId = null; flushSave(chunk.id); stopEdit(chunk.id)"
                   @input="scheduleSave(chunk.id)"
@@ -789,9 +812,13 @@ onUnmounted(() => {
                 <span v-if="retranslating.has(chunk.id)" class="translation-save-status">
                   <v-progress-circular indeterminate size="12" width="2" class="mr-1" />Retranslating with your preferred term…
                 </span>
+                <span v-if="!canEdit && focusedChunkId === chunk.id" class="translation-save-status text-medium-emphasis">Sign in to edit translations</span>
                 <span v-if="saveStatus[chunk.id] === 'saving'" class="translation-save-status">Saving…</span>
                 <span v-else-if="saveStatus[chunk.id] === 'saved'" class="translation-save-status text-success">Saved</span>
-                <span v-else-if="saveStatus[chunk.id] === 'error'" class="translation-save-status text-error">Error</span>
+                <span v-else-if="saveStatus[chunk.id] === 'error'" class="translation-save-status text-error" role="alert">
+                  Not saved
+                  <v-btn size="x-small" variant="text" color="error" @click="scheduleSave(chunk.id); flushSave(chunk.id)">Retry</v-btn>
+                </span>
                 <v-menu v-if="alignmentOn && chunkAlignmentIssues(chunk.id).length" open-on-hover open-on-click location="top">
                   <template #activator="{ props }">
                     <v-chip v-bind="props" size="x-small" color="error" variant="tonal" prepend-icon="mdi-alert-outline" class="alignment-issue-chip" link>
@@ -1140,7 +1167,21 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
+}
+
+/* the tools keep their size; the title gives way (ellipsis, full title on hover) */
+.document-header > :not(h1) {
+  flex: none;
+}
+
+@media (max-width: 1100px) {
+  .document-header h1 {
+    font-size: 1.5rem !important;
+  }
+  .document-header .aligner-status {
+    max-width: 110px;
+  }
 }
 
 .document-content {

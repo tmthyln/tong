@@ -102,10 +102,7 @@ export function useTranslation(
         // the draft the edit started from: an older one is saved as a new draft, never over the latest
         body: JSON.stringify({ content, baseDraft: chunk ? shownDraftNumber(chunk) : null }),
       })
-      if (res.status === 401) {
-        delete saveStatus.value[chunkId]
-        return
-      }
+      // 401: signed out or the test session expired — the edit is not saved, and the user must know (not silently dropped)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json() as { draftNumber: number; translator: string; dateLastModified: string; created: boolean }
 
