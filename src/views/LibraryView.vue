@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import KnowledgeScopePicker from '@/components/KnowledgeScopePicker.vue'
+import { naturalCompare } from '../../shared/natural-order'
 
 interface Document {
   id: number
+  title: string | null
   original_doc_filename: string
   original_doc_mimetype: string
   date_uploaded: string
@@ -11,6 +13,44 @@ interface Document {
   extracted_doc_char_count: number | null
   extracted_doc_unique_char_count: number | null
   processing_status: 'pending' | 'processing' | 'ready'
+}
+
+/** The name the tree shows: the extracted title, else the uploaded filename. */
+function displayName(doc: Pick<Document, 'title' | 'original_doc_filename'>): string {
+  return doc.title || doc.original_doc_filename
+}
+
+// Every format the ingest pipeline reads (server/lib/extract-content.ts).
+const UPLOAD_ACCEPT = [
+  '.txt', '.md', '.markdown', '.pdf', '.docx', '.odt', '.html', '.htm', '.xml', '.csv',
+  '.xlsx', '.xlsm', '.xlsb', '.xls', '.ods', '.numbers',
+  '.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.svg',
+  'text/plain', 'text/markdown',
+].join(',')
+
+const TYPE_LABELS: Record<string, string> = {
+  'text/plain': 'text',
+  'text/markdown': 'markdown',
+  'text/html': 'web page',
+  'text/csv': 'CSV',
+  'text/xml': 'XML',
+  'application/xml': 'XML',
+  'application/pdf': 'PDF',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word',
+  'application/vnd.oasis.opendocument.text': 'ODT',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'Excel',
+  'application/vnd.ms-excel.sheet.macroenabled.12': 'Excel',
+  'application/vnd.ms-excel.sheet.binary.macroenabled.12': 'Excel',
+  'application/vnd.ms-excel': 'Excel',
+  'application/vnd.oasis.opendocument.spreadsheet': 'ODS',
+  'application/vnd.apple.numbers': 'Numbers',
+}
+
+function typeLabel(mimetype: string): string {
+  if (TYPE_LABELS[mimetype]) return TYPE_LABELS[mimetype]
+  if (mimetype.startsWith('image/')) return 'image'
+  // Unknown: the most specific part of the subtype (vnd.foo.bar+zip -> bar).
+  return mimetype.split('/').pop()?.split(/[.+]/).filter(Boolean).pop() ?? mimetype
 }
 
 interface TreeNode {
@@ -48,7 +88,57 @@ const fetchError = ref<string | null>(null)
 const directoryTree = ref<TreeNode[]>([])
 const treeLoading = ref(false)
 const treeError = ref<string | null>(null)
-const openFolders = ref<string[]>([])
+// Remember which folders are expanded, so coming back from a chapter doesn't
+// collapse the book being read.
+const OPEN_FOLDERS_KEY = 'tong:library:openFolders'
+function loadOpenFolders(): string[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem(OPEN_FOLDERS_KEY) ?? '[]')
+    return Array.isArray(saved) ? saved.filter((v): v is string => typeof v === 'string') : []
+  } catch {
+    return []
+  }
+}
+const openFolders = ref<string[]>(loadOpenFolders())
+watch(openFolders, (value) => {
+  try {
+    localStorage.setItem(OPEN_FOLDERS_KEY, JSON.stringify(value))
+  } catch {
+    // storage unavailable: expansion just isn't remembered
+  }
+})
+
+interface FolderRef {
+  id: number
+  name: string
+}
+
+/** Each document's containing folder, read off the tree. */
+const folderOfDocument = computed(() => {
+  const map = new Map<number, FolderRef>()
+  const walk = (nodes: TreeNode[], parent: FolderRef | null) => {
+    for (const node of nodes) {
+      if (node.type === 'document') {
+        if (parent && node.documentId !== undefined) map.set(node.documentId, parent)
+      } else {
+        walk(node.children ?? [], { id: folderIdOf(node), name: node.name })
+      }
+    }
+  }
+  walk(directoryTree.value, null)
+  return map
+})
+
+function folderIdOf(node: TreeNode): number {
+  return parseInt(node.id.replace('group-', ''), 10)
+}
+
+function countDocuments(node: TreeNode): number {
+  return (node.children ?? []).reduce(
+    (n, child) => n + (child.type === 'document' ? 1 : countDocuments(child)),
+    0,
+  )
+}
 
 // Create folder dialog
 const createFolderDialog = ref(false)
@@ -68,6 +158,15 @@ const moveToFolderDialog = ref(false)
 const folders = ref<Folder[]>([])
 const selectedDocument = ref<Document | null>(null)
 const selectedFolderId = ref<number | null>(null)
+const currentFolderId = ref<number | null>(null)
+const currentFolderName = computed(() =>
+  currentFolderId.value === null
+    ? null
+    : (folders.value.find((f) => f.id === currentFolderId.value)?.name ?? null),
+)
+const sortedFolders = computed(() =>
+  [...folders.value].sort((a, b) => naturalCompare(a.name, b.name)),
+)
 const movingDocument = ref(false)
 const moveError = ref<string | null>(null)
 
@@ -107,13 +206,37 @@ const folderFileInput = ref<HTMLInputElement | null>(null)
 const uploadTargetFolderId = ref<number | null>(null)
 
 const headers = [
-  { title: 'Filename', key: 'original_doc_filename', sortable: true },
+  {
+    title: 'Title',
+    key: 'title',
+    value: (doc: Document) => displayName(doc),
+    sortable: true,
+    sort: naturalCompare,
+  },
+  {
+    title: 'Folder',
+    key: 'folder',
+    value: (doc: Document) => folderOfDocument.value.get(doc.id)?.name ?? '',
+    sortable: true,
+    sort: naturalCompare,
+  },
   { title: 'Type', key: 'original_doc_mimetype', sortable: true },
   { title: 'Status', key: 'processing_status', sortable: true },
   { title: 'Uploaded', key: 'date_uploaded', sortable: true },
   { title: 'Last Accessed', key: 'date_last_accessed', sortable: true },
-  { title: 'Actions', key: 'actions', sortable: false },
+  { title: 'Actions', key: 'actions', sortable: false, nowrap: true },
 ]
+
+const documentSearch = ref('')
+// Match the title, filename or folder, ignoring case.
+function filterDocument(_value: unknown, query: string, item?: { raw: Document }): boolean {
+  if (!item) return false
+  const q = query.trim().toLowerCase()
+  if (!q) return true
+  const doc = item.raw
+  return [displayName(doc), doc.original_doc_filename, folderOfDocument.value.get(doc.id)?.name ?? '']
+    .some((s) => s.toLowerCase().includes(q))
+}
 
 const statusChipColor: Record<Document['processing_status'], string> = {
   pending: 'grey',
@@ -134,25 +257,69 @@ function downloadDocument(doc: Document) {
   link.click()
 }
 
-async function fetchDocuments() {
-  loading.value = true
-  fetchError.value = null
-  try {
-    const response = await fetch('/api/library/document')
+// The endpoint pages (at most 100 per request); the table sorts and filters
+// client-side, so it needs every document, not just the most recent page.
+async function fetchAllDocuments(): Promise<Document[]> {
+  const all: Document[] = []
+  let nextToken: string | null = null
+  do {
+    const params = new URLSearchParams({ limit: '100' })
+    if (nextToken) params.set('nextToken', nextToken)
+    const response = await fetch(`/api/library/document?${params}`)
     if (!response.ok) {
       throw new Error('Failed to fetch documents')
     }
-    const data = await response.json()
-    documents.value = data.documents
+    const data = (await response.json()) as { documents: Document[]; nextToken: string | null }
+    all.push(...data.documents)
+    nextToken = data.nextToken
+  } while (nextToken)
+  return all
+}
+
+async function fetchDocuments({ quiet = false } = {}) {
+  if (!quiet) {
+    loading.value = true
+    lastStatusChange = Date.now()
+  }
+  fetchError.value = null
+  try {
+    const previous = new Map(documents.value.map((d) => [d.id, d.processing_status]))
+    documents.value = await fetchAllDocuments()
+    // Character counts in the tree appear once extraction finishes.
+    if (quiet && documents.value.some((d) => previous.get(d.id) !== d.processing_status)) {
+      lastStatusChange = Date.now()
+      void fetchDirectoryTree({ quiet: true })
+    }
   } catch (err) {
     fetchError.value = err instanceof Error ? err.message : 'Failed to load documents'
   } finally {
     loading.value = false
+    scheduleStatusRefresh()
   }
 }
 
-async function fetchDirectoryTree() {
-  treeLoading.value = true
+// While any document is still being ingested, poll so its status chip moves on
+// without a reload. Stop once nothing has changed for a while (a failed step
+// leaves a document "Processing" for good).
+const STATUS_POLL_MS = 5000
+const STATUS_POLL_IDLE_LIMIT_MS = 10 * 60 * 1000
+let statusTimer: ReturnType<typeof setTimeout> | null = null
+let lastStatusChange = Date.now()
+
+function scheduleStatusRefresh() {
+  if (statusTimer) clearTimeout(statusTimer)
+  statusTimer = null
+  const inFlight = documents.value.some((d) => d.processing_status !== 'ready')
+  if (!inFlight || Date.now() - lastStatusChange > STATUS_POLL_IDLE_LIMIT_MS) return
+  statusTimer = setTimeout(() => void fetchDocuments({ quiet: true }), STATUS_POLL_MS)
+}
+
+onBeforeUnmount(() => {
+  if (statusTimer) clearTimeout(statusTimer)
+})
+
+async function fetchDirectoryTree({ quiet = false } = {}) {
+  if (!quiet) treeLoading.value = true
   treeError.value = null
   try {
     const response = await fetch('/api/library')
@@ -229,7 +396,9 @@ async function fetchFolders() {
 
 function openMoveDialog(doc: Document) {
   selectedDocument.value = doc
-  selectedFolderId.value = null
+  // Start from where the document is, so "Move" never silently means "to the root".
+  currentFolderId.value = folderOfDocument.value.get(doc.id)?.id ?? null
+  selectedFolderId.value = currentFolderId.value
   moveError.value = null
   fetchFolders()
   moveToFolderDialog.value = true
@@ -269,6 +438,16 @@ function openContextMenu(event: MouseEvent, item: TreeNode) {
   contextMenuTarget.value = item
   contextMenuX.value = event.clientX
   contextMenuY.value = event.clientY
+  contextMenu.value = true
+}
+
+// The row's ⋮ button: same menu, for touch and keyboard users (and anyone who
+// wouldn't think to right-click), anchored under the button.
+function openContextMenuFromButton(event: Event, item: TreeNode) {
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  contextMenuTarget.value = item
+  contextMenuX.value = rect.left
+  contextMenuY.value = rect.bottom
   contextMenu.value = true
 }
 
@@ -351,6 +530,7 @@ function moveTreeDocument() {
   // Create a minimal Document object for the move dialog
   const doc: Document = {
     id: contextMenuTarget.value.documentId!,
+    title: contextMenuTarget.value.name,
     original_doc_filename: contextMenuTarget.value.name,
     original_doc_mimetype: '',
     date_uploaded: '',
@@ -436,6 +616,7 @@ function assignTreeDocumentScope() {
   if (!contextMenuTarget.value || contextMenuTarget.value.type !== 'document') return
   const doc: Document = {
     id: contextMenuTarget.value.documentId!,
+    title: contextMenuTarget.value.name,
     original_doc_filename: contextMenuTarget.value.name,
     original_doc_mimetype: '',
     date_uploaded: '',
@@ -474,9 +655,9 @@ async function handleFileUpload(event: Event) {
 // documents too, so it needs refreshing even without a folder). Throws on error.
 async function postToLibrary(url: string, init: RequestInit, successMessage: string, failMessage: string) {
   const response = await fetch(url, { method: 'POST', ...init })
-  const result = await response.json()
+  const result = await response.json().catch(() => ({}))
   if (!response.ok) {
-    throw new Error(result.error || failMessage)
+    throw new Error(result.error || `${failMessage} (HTTP ${response.status})`)
   }
   if (result.alreadyExists) {
     uploadSuccess.value = `Document already exists (ID: ${result.documentId})`
@@ -651,8 +832,8 @@ async function submitGutenbergImport() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url, knowledgeScopeId: gutenbergScopeId.value }),
     })
-    const result = await response.json()
-    if (!response.ok) throw new Error(result.error || 'Import failed')
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(result.error || `Import failed (HTTP ${response.status})`)
 
     if (result.alreadyExists) {
       uploadSuccess.value = `“${result.title}” is already in the library.`
@@ -680,49 +861,40 @@ async function submitGutenbergImport() {
   <div class="w-100 pa-4">
     <h1 class="text-h4 mb-6">Library</h1>
 
-    <!-- Recent Documents Carousel -->
-    <section v-if="recentDocuments.length > 0" class="mb-8">
-      <h2 class="text-h5 mb-4">Recent Documents</h2>
-      <v-carousel
-        height="200"
-        show-arrows="hover"
-        hide-delimiter-background
-        cycle
-      >
-        <v-carousel-item
-          v-for="i in Math.ceil(recentDocuments.length / 3)"
-          :key="i"
-        >
-          <v-row class="h-100 ma-0" align="center">
-            <v-col
-              v-for="doc in recentDocuments.slice((i - 1) * 3, i * 3)"
-              :key="doc.id"
-              cols="4"
-            >
-              <v-card class="mx-2" height="160" :to="`/document/${doc.id}`">
-                <v-card-item>
-                  <v-card-title class="text-truncate">{{ doc.original_doc_filename }}</v-card-title>
-                  <v-card-subtitle>
-                    {{ new Date(doc.date_last_accessed!).toLocaleDateString() }}
-                  </v-card-subtitle>
-                </v-card-item>
-                <v-card-actions>
-                  <v-chip size="small" variant="text">
-                    {{ doc.extracted_doc_char_count !== null
-                      ? `${doc.extracted_doc_char_count.toLocaleString()} chars`
-                      : 'Processing…' }}
-                  </v-chip>
-                </v-card-actions>
-              </v-card>
-            </v-col>
-          </v-row>
-        </v-carousel-item>
-      </v-carousel>
+    <!-- Recent documents: a strip that scrolls sideways, not an auto-advancing carousel -->
+    <section v-if="recentDocuments.length > 0" class="mb-8" data-testid="recent-documents">
+      <h2 class="text-h5 mb-4">Continue Reading</h2>
+      <v-slide-group show-arrows class="recent-strip">
+        <v-slide-group-item v-for="doc in recentDocuments" :key="doc.id">
+          <v-card
+            class="recent-card ma-1"
+            :to="`/document/${doc.id}`"
+            data-testid="recent-document"
+          >
+            <v-card-item>
+              <div class="recent-card-title text-subtitle-1 font-weight-medium">
+                {{ displayName(doc) }}
+              </div>
+              <v-card-subtitle class="px-0">
+                <span v-if="folderOfDocument.get(doc.id)">
+                  {{ folderOfDocument.get(doc.id)!.name }} ·
+                </span>
+                {{ new Date(doc.date_last_accessed!).toLocaleDateString() }}
+              </v-card-subtitle>
+            </v-card-item>
+            <v-card-text class="pt-0 text-caption text-medium-emphasis">
+              {{ doc.extracted_doc_char_count !== null
+                ? `${doc.extracted_doc_char_count.toLocaleString()} chars`
+                : 'Processing…' }}
+            </v-card-text>
+          </v-card>
+        </v-slide-group-item>
+      </v-slide-group>
     </section>
 
     <!-- Directory View -->
     <section class="mb-8">
-      <div class="d-flex justify-space-between align-center mb-4">
+      <div class="d-flex flex-wrap ga-2 justify-space-between align-center mb-4">
         <h2 class="text-h5">Browse by Folder</h2>
         <v-btn
           variant="outlined"
@@ -748,8 +920,8 @@ async function submitGutenbergImport() {
           item-value="id"
           item-title="name"
           item-children="children"
-          activatable
           open-on-click
+          data-testid="library-tree"
         >
           <template #prepend="{ item }">
             <template v-if="item.type === 'folder'">
@@ -772,7 +944,7 @@ async function submitGutenbergImport() {
               <router-link
                 v-if="item.type === 'document'"
                 :to="`/document/${item.documentId}`"
-                class="text-decoration-none"
+                class="d-block text-decoration-none"
               >
                 {{ item.name }}
               </router-link>
@@ -783,6 +955,19 @@ async function submitGutenbergImport() {
             <v-chip v-if="item.type === 'document' && item.charCount" size="x-small" variant="text">
               {{ item.charCount.toLocaleString() }} chars
             </v-chip>
+            <v-chip v-else-if="item.type === 'folder'" size="x-small" variant="text">
+              {{ countDocuments(item) }} {{ countDocuments(item) === 1 ? 'document' : 'documents' }}
+            </v-chip>
+            <v-btn
+              icon="mdi-dots-vertical"
+              size="small"
+              variant="text"
+              density="comfortable"
+              :aria-label="`Actions for ${item.name}`"
+              title="Actions"
+              data-testid="tree-item-menu"
+              @click.stop="openContextMenuFromButton($event, item)"
+            />
           </template>
         </v-treeview>
       </v-card>
@@ -790,14 +975,14 @@ async function submitGutenbergImport() {
 
     <!-- All Documents Table -->
     <section>
-      <div class="d-flex justify-space-between align-center mb-4">
+      <div class="d-flex flex-wrap ga-2 justify-space-between align-center mb-4">
         <h2 class="text-h5">All Documents</h2>
-        <div>
+        <div class="d-flex flex-wrap ga-2">
           <input
             ref="fileInput"
             type="file"
             hidden
-            accept=".txt,.md,text/plain,text/markdown"
+            :accept="UPLOAD_ACCEPT"
             @change="handleFileUpload"
           />
           <v-btn
@@ -809,7 +994,6 @@ async function submitGutenbergImport() {
             Upload Document
           </v-btn>
           <v-btn
-            class="ml-2"
             variant="tonal"
             color="primary"
             prepend-icon="mdi-web"
@@ -819,7 +1003,6 @@ async function submitGutenbergImport() {
             Import from URL
           </v-btn>
           <v-btn
-            class="ml-2"
             variant="tonal"
             color="primary"
             prepend-icon="mdi-book-open-page-variant"
@@ -843,17 +1026,41 @@ async function submitGutenbergImport() {
         {{ fetchError }}
       </v-alert>
 
+      <v-text-field
+        v-model="documentSearch"
+        prepend-inner-icon="mdi-magnify"
+        label="Filter by title, filename or folder"
+        variant="outlined"
+        density="compact"
+        clearable
+        hide-details
+        class="mb-2"
+        data-testid="document-search"
+      />
+
       <v-data-table
         :headers="headers"
         :items="documents"
         :items-per-page="10"
         :loading="loading"
+        :search="documentSearch"
+        :custom-filter="filterDocument"
         class="elevation-1"
+        data-testid="documents-table"
       >
-        <template #item.original_doc_filename="{ item }">
+        <template #item.title="{ item }">
           <router-link :to="`/document/${item.id}`" class="text-decoration-none">
-            {{ item.original_doc_filename }}
+            {{ displayName(item) }}
           </router-link>
+          <div
+            v-if="item.title && item.title !== item.original_doc_filename"
+            class="text-caption text-medium-emphasis"
+          >
+            {{ item.original_doc_filename }}
+          </div>
+        </template>
+        <template #item.folder="{ item }">
+          {{ folderOfDocument.get(item.id)?.name ?? '—' }}
         </template>
         <template #item.extracted_doc_char_count="{ item }">
           {{ item.extracted_doc_char_count !== null ? item.extracted_doc_char_count.toLocaleString() : '—' }}
@@ -862,8 +1069,8 @@ async function submitGutenbergImport() {
           {{ item.extracted_doc_unique_char_count !== null ? item.extracted_doc_unique_char_count.toLocaleString() : '—' }}
         </template>
         <template #item.original_doc_mimetype="{ item }">
-          <v-chip size="small" variant="outlined">
-            {{ item.original_doc_mimetype.split('/').pop() }}
+          <v-chip size="small" variant="outlined" :title="item.original_doc_mimetype">
+            {{ typeLabel(item.original_doc_mimetype) }}
           </v-chip>
         </template>
         <template #item.processing_status="{ item }">
@@ -878,27 +1085,29 @@ async function submitGutenbergImport() {
           {{ item.date_last_accessed ? new Date(item.date_last_accessed).toLocaleDateString() : '—' }}
         </template>
         <template #item.actions="{ item }">
-          <v-btn
-            icon="mdi-folder-move"
-            size="small"
-            variant="text"
-            title="Move to folder"
-            @click="openMoveDialog(item)"
-          />
-          <v-btn
-            icon="mdi-layers-triple-outline"
-            size="small"
-            variant="text"
-            title="Assign to knowledge scope"
-            @click="openAssignScopeDialog(item)"
-          />
-          <v-btn
-            icon="mdi-download"
-            size="small"
-            variant="text"
-            title="Download"
-            @click="downloadDocument(item)"
-          />
+          <div class="d-flex flex-nowrap">
+            <v-btn
+              icon="mdi-folder-move"
+              size="small"
+              variant="text"
+              title="Move to folder"
+              @click="openMoveDialog(item)"
+            />
+            <v-btn
+              icon="mdi-layers-triple-outline"
+              size="small"
+              variant="text"
+              title="Assign to knowledge scope"
+              @click="openAssignScopeDialog(item)"
+            />
+            <v-btn
+              icon="mdi-download"
+              size="small"
+              variant="text"
+              title="Download"
+              @click="downloadDocument(item)"
+            />
+          </div>
         </template>
       </v-data-table>
     </section>
@@ -1131,18 +1340,25 @@ async function submitGutenbergImport() {
           <v-alert v-if="moveError" type="error" density="compact" class="mb-4">
             {{ moveError }}
           </v-alert>
-          <p v-if="selectedDocument" class="text-body-2 mb-4">
-            Moving: <strong>{{ selectedDocument.original_doc_filename }}</strong>
+          <p v-if="selectedDocument" class="text-body-2 mb-1">
+            Moving: <strong>{{ displayName(selectedDocument) }}</strong>
+          </p>
+          <p class="text-caption text-medium-emphasis mb-4" data-testid="move-current-folder">
+            Currently in: {{ currentFolderName ?? 'Library root (no folder)' }}
           </p>
           <v-autocomplete
             v-model="selectedFolderId"
-            :items="folders"
+            :items="sortedFolders"
             item-title="name"
             item-value="id"
-            label="Select Folder"
+            label="Destination folder"
             variant="outlined"
             clearable
-            placeholder="No folder (root)"
+            persistent-placeholder
+            placeholder="Library root (no folder)"
+            hint="Clear the field to move the document out of every folder."
+            persistent-hint
+            data-testid="move-folder-select"
           >
             <template #item="{ props, item }">
               <v-list-item v-bind="props">
@@ -1160,6 +1376,8 @@ async function submitGutenbergImport() {
             color="primary"
             variant="flat"
             :loading="movingDocument"
+            :disabled="selectedFolderId === currentFolderId"
+            data-testid="move-submit"
             @click="moveDocumentToFolder"
           >
             Move
@@ -1177,7 +1395,7 @@ async function submitGutenbergImport() {
             {{ assignScopeError }}
           </v-alert>
           <p v-if="selectedDocument" class="text-body-2 mb-2">
-            Document: <strong>{{ selectedDocument.original_doc_filename }}</strong>
+            Document: <strong>{{ displayName(selectedDocument) }}</strong>
           </p>
           <p class="text-caption text-medium-emphasis mb-4">
             The universe in which this document's entities and relationships are valid. Independent
@@ -1267,8 +1485,10 @@ async function submitGutenbergImport() {
     <!-- Context Menu -->
     <v-menu
       v-model="contextMenu"
-      :style="{ position: 'fixed', left: contextMenuX + 'px', top: contextMenuY + 'px' }"
+      :target="[contextMenuX, contextMenuY]"
+      location="bottom start"
       close-on-content-click
+      data-testid="tree-context-menu"
     >
       <v-list density="compact">
         <template v-if="contextMenuTarget?.type === 'folder'">
@@ -1301,7 +1521,7 @@ async function submitGutenbergImport() {
       ref="folderFileInput"
       type="file"
       hidden
-      accept=".txt,.md,text/plain,text/markdown"
+      :accept="UPLOAD_ACCEPT"
       @change="handleFolderFileUpload"
     />
   </div>
@@ -1310,6 +1530,22 @@ async function submitGutenbergImport() {
 <style scoped>
 .tree-item-title {
   flex: 1;
-  cursor: context-menu;
+  /* Wrap long chapter titles instead of cutting off the part that tells them apart. */
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.recent-card {
+  width: 260px;
+  min-height: 140px;
+}
+
+.recent-card-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.4;
 }
 </style>
