@@ -30,6 +30,7 @@ import { fetchVectorsByIds } from '../lib/chunk-vectors'
 import { extractTermsFromText } from '../lib/text-terms'
 import { runScopePromotion } from '../lib/scope-promotion-run'
 import { rerunDocumentCoreference } from '../lib/agent/entities'
+import { insertNextDraft } from '../lib/translation'
 import {
   computeProcessingStatus,
   processingFailures,
@@ -941,13 +942,7 @@ libraryRoutes.put('/chunk/:chunkId/translation', async (c) => {
 
   const fromOlderDraft = latest != null && typeof body.baseDraft === 'number' && body.baseDraft !== latest.draft_number
   if (!latest || fromOlderDraft || latest.translator !== userId) {
-    draftNumber = latest ? latest.draft_number + 1 : 1
-    await c.env.DB.prepare(
-      `INSERT INTO translation_chunk (text_chunk_id, draft_number, content, translator, date_created, date_last_modified)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-      .bind(chunkId, draftNumber, body.content, userId, now, now)
-      .run()
+    draftNumber = await insertNextDraft(c.env, chunkId, body.content, userId)
     created = true
   } else {
     draftNumber = latest.draft_number

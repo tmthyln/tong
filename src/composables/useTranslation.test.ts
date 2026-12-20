@@ -196,4 +196,55 @@ describe('draft history', () => {
     expect(chunk.translationTranslator).toBe('ai:gemma4')
     expect(t.translations.value[8]).toBe('I have a book') // being edited: the new draft waits in the history
   })
+
+  it('runs a chunk’s saves one after another, each building on the draft the previous one wrote', async () => {
+    const { t, chunk } = await withTwoDrafts()
+    chunk.translationDrafts![1]!.translator = 'mt:google' // latest is MT: the first save starts a new draft
+    let release!: () => void
+    const bodies: unknown[] = []
+    vi.mocked(fetch).mockImplementation(async (_url, init) => {
+      bodies.push(JSON.parse(String(init!.body)))
+      if (bodies.length === 1) await new Promise<void>((r) => { release = r })
+      return new Response(JSON.stringify({ draftNumber: 3, translator: 'user:tester', dateLastModified: 'x', created: bodies.length === 1 }))
+    })
+    t.translations.value[7] = 'one'
+    t.scheduleSave(7); t.flushSave(7)
+    await vi.advanceTimersByTimeAsync(0) // the first save is in flight
+    t.translations.value[7] = 'two'
+    t.scheduleSave(7); t.flushSave(7)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(bodies).toEqual([{ content: 'one', baseDraft: 2 }]) // the second waits
+    release()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(bodies[1]).toEqual({ content: 'two', baseDraft: 3 })
+  })
+
+  it('leaves the draft on screen alone when a save answers after the user opened another draft', async () => {
+    const { t, chunk } = await withTwoDrafts()
+    let release!: () => void
+    vi.mocked(fetch).mockImplementation(async (url) => {
+      if (String(url).includes('?draft=')) return new Response(JSON.stringify({ content: 'I have a book' }))
+      await new Promise<void>((r) => { release = r })
+      return new Response(JSON.stringify({ draftNumber: 2, translator: 'user:tester', dateLastModified: 'x', created: false }))
+    })
+    t.translations.value[7] = 'I own one book'
+    t.scheduleSave(7); t.flushSave(7)
+    await vi.advanceTimersByTimeAsync(0)
+    const loading = t.loadDraft(chunk, 1) // waits for the save in flight
+    release()
+    await loading
+    expect(t.currentDraftIndices.value[7]).toBe(1)
+    expect(t.translations.value[7]).toBe('I have a book')
+  })
+
+  it('does not take a draft the user saved for the retranslation it waits for', async () => {
+    const { t } = await withTwoDrafts()
+    vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({
+      latest: { draftNumber: 3, content: 'mine', translator: 'user:tester', dateLastModified: 'x' },
+    })))
+    t.watchRetranslation([7])
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(t.retranslating.value).toEqual(new Set([7]))
+  })
 })
+

@@ -91,16 +91,29 @@ export function useTranslation(
     chunk.translationDateLastModified = d.dateLastModified
   }
 
-  async function saveTranslation(chunkId: number) {
+  /**
+   * Saves of a chunk run one after another: each reads the content and the draft it edits when it starts, so a save
+   * queued behind another builds on the draft that one wrote instead of starting a second new draft from the same base.
+   */
+  const saveChains = new Map<number, Promise<void>>()
+  function saveTranslation(chunkId: number): Promise<void> {
+    const next = (saveChains.get(chunkId) ?? Promise.resolve()).then(() => saveNow(chunkId))
+    saveChains.set(chunkId, next)
+    void next.finally(() => { if (saveChains.get(chunkId) === next) saveChains.delete(chunkId) })
+    return next
+  }
+
+  async function saveNow(chunkId: number) {
     saveStatus.value[chunkId] = 'saving'
     const content = translations.value[chunkId] ?? ''
     const chunk = document.value?.chunks.find(c => c.id === chunkId)
+    // the draft the edit started from: an older one is saved as a new draft, never over the latest
+    const baseDraft = chunk ? shownDraftNumber(chunk) : null
     try {
       const res = await fetch(`/api/library/chunk/${chunkId}/translation`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        // the draft the edit started from: an older one is saved as a new draft, never over the latest
-        body: JSON.stringify({ content, baseDraft: chunk ? shownDraftNumber(chunk) : null }),
+        body: JSON.stringify({ content, baseDraft }),
       })
       // 401: signed out or the test session expired — the edit is not saved, and the user must know (not silently dropped)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -108,7 +121,11 @@ export function useTranslation(
 
       if (chunk) {
         addDraft(chunk, { ...data, content })
-        currentDraftIndices.value[chunkId] = chunk.availableTranslationDrafts.indexOf(data.draftNumber) + 1
+        // Only if the same draft is still open (typing on is fine): had the user opened another draft meanwhile, marking
+        // it as the saved one would make the next edit overwrite the saved draft.
+        if (shownDraftNumber(chunk) === baseDraft) {
+          currentDraftIndices.value[chunkId] = chunk.availableTranslationDrafts.indexOf(data.draftNumber) + 1
+        }
       }
       computeOverview()
 
@@ -144,17 +161,21 @@ export function useTranslation(
     saveTranslation(chunkId)
   }
 
+  /** Per chunk, the newest draft load asked for: an older request answering late must not overwrite it. */
+  const loadTokens = new Map<number, number>()
   async function loadDraft(chunk: Chunk, draftIndex: number) {
-    if (saveTimers.value[chunk.id]) {
-      clearTimeout(saveTimers.value[chunk.id])
-      delete saveTimers.value[chunk.id]
-    }
+    const token = (loadTokens.get(chunk.id) ?? 0) + 1
+    loadTokens.set(chunk.id, token)
+    // unsaved edits are saved (as a draft) before another draft replaces them on screen
+    if (saveTimers.value[chunk.id]) flushSave(chunk.id)
+    await saveChains.get(chunk.id)
     delete compareState.value[chunk.id]
     const draftNumber = chunk.availableTranslationDrafts[draftIndex - 1]
     if (draftNumber === undefined) return
     const res = await fetch(`/api/library/chunk/${chunk.id}/translation?draft=${draftNumber}`)
-    if (!res.ok) return
+    if (!res.ok || loadTokens.get(chunk.id) !== token) return
     const data = await res.json() as { content: string }
+    if (loadTokens.get(chunk.id) !== token) return
     translations.value[chunk.id] = data.content
     currentDraftIndices.value[chunk.id] = draftIndex
   }
@@ -250,16 +271,21 @@ export function useTranslation(
   /** chunk id → newest draft number known when the retranslation was queued, and when to give up waiting. */
   const awaitingDraft = new Map<number, { last: number; until: number }>()
   let retranslateTimer: ReturnType<typeof setTimeout> | null = null
+  let polling = false
+  let disposed = false
   function watchRetranslation(chunkIds: number[]) {
     for (const id of chunkIds) {
       const chunk = document.value?.chunks.find(c => c.id === id)
       if (chunk) awaitingDraft.set(id, { last: Math.max(0, ...chunk.availableTranslationDrafts), until: Date.now() + RETRANSLATE_TIMEOUT_MS })
     }
     retranslating.value = new Set(awaitingDraft.keys())
-    if (!retranslateTimer && awaitingDraft.size) retranslateTimer = setTimeout(pollRetranslation, RETRANSLATE_POLL_MS)
+    // one poll loop: a poll in progress schedules the next itself
+    if (!retranslateTimer && !polling && awaitingDraft.size) retranslateTimer = setTimeout(pollRetranslation, RETRANSLATE_POLL_MS)
   }
   async function pollRetranslation() {
     retranslateTimer = null
+    if (disposed) return
+    polling = true
     for (const [id, { last, until }] of awaitingDraft) {
       const chunk = document.value?.chunks.find(c => c.id === id)
       if (!chunk || Date.now() > until) { awaitingDraft.delete(id); continue }
@@ -267,7 +293,8 @@ export function useTranslation(
         const res = await fetch(`/api/library/chunk/${id}/drafts`)
         if (!res.ok) continue
         const { latest } = await res.json() as { latest: { draftNumber: number; content: string; translator: string; dateLastModified: string | null } | null }
-        if (!latest || latest.draftNumber <= last) continue
+        // the retranslation is an AI draft: a draft the user saved meanwhile is not it
+        if (!latest || latest.draftNumber <= last || !/^(ai|mt):/.test(latest.translator)) continue
         const wasLatest = !viewingOlderDraft(chunk)
         const previous = currentDraftIndices.value[id] ?? chunk.availableTranslationDrafts.length
         addDraft(chunk, latest)
@@ -279,12 +306,15 @@ export function useTranslation(
         awaitingDraft.delete(id)
       } catch { /* offline: try again next time */ }
     }
+    polling = false
+    if (disposed) return
     retranslating.value = new Set(awaitingDraft.keys())
     computeOverview()
     if (awaitingDraft.size) retranslateTimer = setTimeout(pollRetranslation, RETRANSLATE_POLL_MS)
   }
 
   onUnmounted(() => {
+    disposed = true
     if (retranslateTimer) clearTimeout(retranslateTimer)
     offDraftApplied()
     for (const timer of Object.values(saveTimers.value)) clearTimeout(timer)

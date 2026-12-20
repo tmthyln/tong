@@ -217,6 +217,22 @@ async function storeTranslation(
 }
 
 /**
+ * Insert `content` as the chunk's next draft, numbering it in the same statement (one statement is atomic), so writers
+ * racing each other — a user's save, a background retranslation, an accepted suggestion — never share a draft number.
+ */
+export async function insertNextDraft(env: Env, chunkId: number, content: string, translator: string): Promise<number> {
+  const now = new Date().toISOString()
+  const row = await env.DB.prepare(
+    `INSERT INTO translation_chunk (text_chunk_id, content, translator, draft_number, date_created, date_last_modified)
+     SELECT ?, ?, ?, COALESCE(MAX(draft_number), 0) + 1, ?, ? FROM translation_chunk WHERE text_chunk_id = ?
+     RETURNING draft_number`
+  )
+    .bind(chunkId, content, translator, now, now, chunkId)
+    .first<{ draft_number: number }>()
+  return row!.draft_number
+}
+
+/**
  * Write an agent-authored translation as a new draft (translator `ai:agent`).
  * Used when the user accepts a translation suggestion. Follows the draft-number
  * rule: AI-authored content always increments to a new draft.
@@ -226,13 +242,7 @@ export async function writeAgentTranslationDraft(
   chunkId: number,
   content: string
 ): Promise<{ draftNumber: number }> {
-  const row = await env.DB
-    .prepare('SELECT COALESCE(MAX(draft_number), 0) AS max_draft FROM translation_chunk WHERE text_chunk_id = ?')
-    .bind(chunkId)
-    .first<{ max_draft: number }>()
-  const draftNumber = (row?.max_draft ?? 0) + 1
-  await storeTranslation(chunkId, content, draftNumber, env, 'ai:agent')
-  return { draftNumber }
+  return { draftNumber: await insertNextDraft(env, chunkId, content, 'ai:agent') }
 }
 
 function buildLLMWithMTMessages(
@@ -437,18 +447,13 @@ export async function retranslateChunkWithTermPreferences(
   const excludeIds = [chunkId, ...preceding.map((c) => c.id), ...following.map((c) => c.id)]
   const similar = await fetchSimilarChunksWithTranslations(chunkId, content, excludeIds, env)
 
-  const [maxDraftRow, latestDraftRow] = await Promise.all([
-    env.DB.prepare(
-      'SELECT COALESCE(MAX(draft_number), 0) AS max_draft FROM translation_chunk WHERE text_chunk_id = ?'
-    ).bind(chunkId).first<{ max_draft: number }>(),
-    env.DB.prepare(
-      'SELECT content FROM translation_chunk WHERE text_chunk_id = ? ORDER BY draft_number DESC LIMIT 1'
-    ).bind(chunkId).first<{ content: string }>(),
-  ])
-  const nextDraft = (maxDraftRow?.max_draft ?? 0) + 1
+  const latestDraftRow = await env.DB.prepare(
+    'SELECT content FROM translation_chunk WHERE text_chunk_id = ? ORDER BY draft_number DESC LIMIT 1'
+  ).bind(chunkId).first<{ content: string }>()
   const existingTranslation = latestDraftRow?.content ?? ''
 
   const messages = buildTermPreferenceMessages(content, preceding, following, similar, preferredTerms, existingTranslation)
   const translation = await runTranslation(messages, env)
-  await storeTranslation(chunkId, translation, nextDraft, env, TRANSLATOR_LLM)
+  // numbered when written: the user may have saved a draft during the LLM call
+  await insertNextDraft(env, chunkId, translation, TRANSLATOR_LLM)
 }
