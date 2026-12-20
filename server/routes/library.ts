@@ -22,6 +22,7 @@ import {
   splitChapters,
 } from '../lib/gutenberg'
 import { importBook } from '../lib/book-import'
+import { naturalCompare } from '../../shared/natural-order'
 import { removeOverlaps } from '../lib/entity-extraction'
 import { getUserId, userType } from '../lib/auth'
 import { reembedDocument, type ReembedResult } from '../lib/reembed'
@@ -85,90 +86,98 @@ async function resolveFolderAffinity(
 }
 
 // Get directory tree structure
-libraryRoutes.get('/', async (c) => {
-  // Fetch all document groups
-  const groupsResult = await c.env.DB.prepare(
-    'SELECT id, name, parent_id, group_type FROM document_group ORDER BY name'
-  ).all<{
-    id: number
-    name: string
-    parent_id: number | null
-    group_type: string
-  }>()
+export interface LibraryTreeNode {
+  id: string
+  name: string
+  type: 'folder' | 'document'
+  groupType?: string
+  children?: LibraryTreeNode[]
+  documentId?: number
+  charCount?: number
+}
 
-  // Fetch all documents with minimal info for tree display
-  const docsResult = await c.env.DB.prepare(
-    `SELECT id, title, original_doc_filename, parent_id, extracted_doc_char_count
-     FROM document
-     ORDER BY sort_index IS NULL, sort_index, COALESCE(title, original_doc_filename)`
-  ).all<{
-    id: number
-    title: string | null
-    original_doc_filename: string
-    parent_id: number | null
-    extracted_doc_char_count: number
-  }>()
+export interface LibraryTreeGroupRow {
+  id: number
+  name: string
+  parent_id: number | null
+  group_type: string
+}
 
-  // Build tree structure
-  interface TreeNode {
-    id: string
-    name: string
-    type: 'folder' | 'document'
-    groupType?: string
-    children?: TreeNode[]
-    documentId?: number
-    charCount?: number
-  }
+export interface LibraryTreeDocumentRow {
+  id: number
+  title: string | null
+  original_doc_filename: string
+  parent_id: number | null
+  extracted_doc_char_count: number | null
+  sort_index: number | null
+}
 
-  const groupMap = new Map<number, TreeNode>()
-  const rootNodes: TreeNode[] = []
+/**
+ * Build the library's folder tree. Within each parent, folders come before
+ * documents; folders sort by name and documents by explicit sort_index, then
+ * by display name in natural order (第二章 before 第十章, ch2 before ch10),
+ * then by filename — the reading order a learner expects.
+ */
+export function buildLibraryTree(
+  groups: LibraryTreeGroupRow[],
+  docs: LibraryTreeDocumentRow[]
+): LibraryTreeNode[] {
+  const groupMap = new Map<number, LibraryTreeNode>()
+  const rootNodes: LibraryTreeNode[] = []
 
-  // Create folder nodes
-  for (const group of groupsResult.results) {
-    const node: TreeNode = {
+  const sortedGroups = [...groups].sort((a, b) => naturalCompare(a.name, b.name) || a.id - b.id)
+  for (const group of sortedGroups) {
+    groupMap.set(group.id, {
       id: `group-${group.id}`,
       name: group.name,
       type: 'folder',
       groupType: group.group_type,
       children: [],
-    }
-    groupMap.set(group.id, node)
+    })
   }
 
-  // Link folder hierarchy
-  for (const group of groupsResult.results) {
+  for (const group of sortedGroups) {
     const node = groupMap.get(group.id)!
-    if (group.parent_id === null) {
-      rootNodes.push(node)
-    } else {
-      const parent = groupMap.get(group.parent_id)
-      if (parent && parent.children) {
-        parent.children.push(node)
-      }
-    }
+    const parent = group.parent_id === null ? undefined : groupMap.get(group.parent_id)
+    if (group.parent_id === null) rootNodes.push(node)
+    else parent?.children?.push(node)
   }
 
-  // Add documents to their parent folders or root
-  for (const doc of docsResult.results) {
-    const node: TreeNode = {
+  const displayName = (d: LibraryTreeDocumentRow) => d.title || d.original_doc_filename
+  const sortedDocs = [...docs].sort(
+    (a, b) =>
+      (a.sort_index === null ? 1 : 0) - (b.sort_index === null ? 1 : 0) ||
+      (a.sort_index ?? 0) - (b.sort_index ?? 0) ||
+      naturalCompare(displayName(a), displayName(b)) ||
+      naturalCompare(a.original_doc_filename, b.original_doc_filename) ||
+      a.id - b.id
+  )
+  for (const doc of sortedDocs) {
+    const node: LibraryTreeNode = {
       id: `doc-${doc.id}`,
-      name: doc.title || doc.original_doc_filename,
+      name: displayName(doc),
       type: 'document',
       documentId: doc.id,
-      charCount: doc.extracted_doc_char_count,
+      charCount: doc.extracted_doc_char_count ?? undefined,
     }
-
-    if (doc.parent_id === null) {
-      rootNodes.push(node)
-    } else {
-      const parent = groupMap.get(doc.parent_id)
-      if (parent && parent.children) {
-        parent.children.push(node)
-      }
-    }
+    if (doc.parent_id === null) rootNodes.push(node)
+    else groupMap.get(doc.parent_id)?.children?.push(node)
   }
 
-  return c.json({ tree: rootNodes })
+  return rootNodes
+}
+
+libraryRoutes.get('/', async (c) => {
+  const groupsResult = await c.env.DB.prepare(
+    'SELECT id, name, parent_id, group_type FROM document_group'
+  ).all<LibraryTreeGroupRow>()
+
+  const docsResult = await c.env.DB.prepare(
+    `SELECT id, title, original_doc_filename, parent_id, extracted_doc_char_count, sort_index
+     FROM document`
+  ).all<LibraryTreeDocumentRow>()
+
+  return c.json({ tree: buildLibraryTree(groupsResult.results, docsResult.results) })
 })
 
 libraryRoutes.get('/document', async (c) => {
