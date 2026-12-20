@@ -9,7 +9,7 @@ import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view
 import type { DecorationSet, ViewUpdate } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
 import { ySyncAnnotation } from 'y-codemirror.next'
-import { parseSegments, protectChanges, segmentAt } from './segments'
+import { caretInPassage, parseSegments, protectChanges, sameBoundaries } from './segments'
 import type { Segment } from './segments'
 
 /** Changes made by the page itself (a draft that arrived, a restore): never trimmed, never merged with typing. */
@@ -22,20 +22,35 @@ export const segmentsField = StateField.define<Segment[]>({
   update: (v, tr) => (tr.docChanged ? parseSegments(tr.state.doc) : v),
 })
 
-/** Edits typed, pasted or deleted by the user never remove or split a passage marker. */
+/**
+ * Edits typed, pasted, replaced or deleted by the user never remove, split or add a passage marker, and the caret never
+ * rests on one (it is moved into the passage it was heading for).
+ */
 const protectMarkers = EditorState.transactionFilter.of((tr) => {
-  if (!tr.docChanged || tr.annotation(externalChange) || tr.annotation(Transaction.remote)) return tr
+  if (tr.annotation(externalChange) || tr.annotation(Transaction.remote)) return tr
   // changes from the shared document (other tabs, the agent) must apply as sent
   if (tr.annotation(ySyncAnnotation) !== undefined) return tr
-  const fixed = protectChanges(tr.startState.field(segmentsField), tr.startState.doc.length, tr.changes)
-  if (!fixed) return tr
-  const changes = tr.startState.changes(fixed)
+  const before = tr.startState.field(segmentsField)
+  if (!tr.docChanged) {
+    if (!tr.selection) return tr
+    const clamped = clampSelection(before, tr.startState.selection, tr.selection)
+    return clamped ? [tr, { selection: clamped, sequential: true }] : tr
+  }
+  const fixed = protectChanges(before, tr.startState.doc.length, tr.changes)
+  const changes = fixed ? tr.startState.changes(fixed) : tr.changes
   if (changes.empty) return [] // nothing left of the edit (e.g. Backspace at the start of a passage)
+  const after = parseSegments(changes.apply(tr.startState.doc))
+  // a line typed or joined into a marker look-alike would split a passage in two: refuse that keystroke
+  if (!sameBoundaries(before, after)) return []
+  if (!fixed) {
+    if (!tr.selection) return tr
+    const clamped = clampSelection(after, tr.startState.selection.map(changes), tr.selection)
+    return clamped ? [tr, { selection: clamped, sequential: true }] : tr
+  }
   // Typing and deleting leave a caret: put it after what was inserted (or where text went), inside a passage.
-  const segs = parseSegments(changes.apply(tr.startState.doc))
   const selection = EditorSelection.create(
     tr.startState.selection.ranges.map((r) => {
-      let caret = caretInPassage(segs, changes.mapPos(r.from, 1))
+      let caret = caretInPassage(after, changes.mapPos(r.from, 1))
       // text moved to the start of the passage (typed before the first marker): the caret follows it
       changes.iterChanges((_fa, _ta, fromB, toB, ins) => { if (fromB === caret && ins.length) caret = toB })
       return EditorSelection.cursor(caret)
@@ -48,14 +63,23 @@ const protectMarkers = EditorState.transactionFilter.of((tr) => {
     effects: tr.effects,
     scrollIntoView: tr.scrollIntoView,
     userEvent: tr.annotation(Transaction.userEvent),
+    annotations: tr.annotation(Transaction.addToHistory) === false ? Transaction.addToHistory.of(false) : [],
   }
 })
 
-/** `pos`, or the nearest passage text position when it falls on a marker (or before the first). */
-function caretInPassage(segs: readonly Segment[], pos: number): number {
-  if (segmentAt(segs, pos)) return pos
-  const next = segs.find((s) => s.from > pos)
-  return next ? next.from : segs.at(-1)?.to ?? pos
+/** `next` with every end moved off markers (toward where it was moving from `prev`), or null when none is on one. */
+function clampSelection(segs: readonly Segment[], prev: EditorSelection, next: EditorSelection): EditorSelection | null {
+  let changed = false
+  const ranges = next.ranges.map((r, i) => {
+    const old = prev.ranges[Math.min(i, prev.ranges.length - 1)]!
+    const dir = (r.head < old.head ? -1 : 1) as 1 | -1
+    const head = caretInPassage(segs, r.head, dir)
+    const anchor = r.empty ? head : caretInPassage(segs, r.anchor, dir)
+    if (head === r.head && anchor === r.anchor) return r
+    changed = true
+    return EditorSelection.range(anchor, head)
+  })
+  return changed ? EditorSelection.create(ranges, next.mainIndex) : null
 }
 
 /** Height (px) of the spacer drawn for each passage's marker, by chunk id: what aligns rows with the source column. */
@@ -163,8 +187,11 @@ const passagesField = StateField.define<{ spacers: DecorationSet; lines: Decorat
   ],
 })
 
+/** Copied or cut text never carries the hidden markers (a copy across passages gets a blank line between them). */
+const copyWithoutMarkers = EditorView.clipboardOutputFilter.of((text) => text.replace(/\n?<!--seg:\d+-->\n?/g, '\n\n').replace(/^\n+/, ''))
+
 export function passages(): Extension {
-  return [segmentsField, padsField, classesField, passagesField, protectMarkers]
+  return [segmentsField, padsField, classesField, passagesField, protectMarkers, copyWithoutMarkers]
 }
 
 // ── Live preview ─────────────────────────────────────────────────────────────

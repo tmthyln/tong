@@ -104,3 +104,41 @@ describe('the caret after a trimmed edit', () => {
     expect(texts(typed)[0]).toEqual([11, 'W'])
   })
 })
+
+describe('find / replace and multi-cursor edits around markers', () => {
+  it('a replacement matched inside a marker changes nothing', () => {
+    const s = state()
+    // "seg" inside the second marker, replaced by "x": the marker stays, no text lands in a passage
+    const m = DOC.indexOf('seg:12')
+    const next = s.update({ changes: { from: m, to: m + 3, insert: 'x' }, userEvent: 'input.replace' }).state
+    expect(next.doc.toString()).toBe(DOC)
+  })
+
+  it('replace-all touching markers and passages edits only the passages', () => {
+    const s = state()
+    const specs = [...DOC.matchAll(/-/g)].map((m) => ({ from: m.index!, to: m.index! + 1, insert: '—' }))
+    const next = s.update({ changes: specs, userEvent: 'input.replace.all' }).state
+    expect(next.doc.toString()).toBe(DOC)
+  })
+
+  it('refuses the keystroke that would turn a typed line into a marker', () => {
+    let s = state()
+    const a = s.field(segmentsField)[0]!
+    s = s.update({ changes: { from: a.to, insert: '\n<!--seg:12--' }, userEvent: 'input.type' }).state
+    const end = s.field(segmentsField)[0]!.to
+    const next = s.update({ changes: { from: end, insert: '>' }, userEvent: 'input.type' }).state
+    expect(next.field(segmentsField).map((g) => g.chunkId)).toEqual([11, 12, 13])
+    expect(next.doc.toString()).toBe(s.doc.toString())
+  })
+
+  it('moves a caret placed on a marker into the passage it was heading for', () => {
+    const s = state()
+    const [a, b] = s.field(segmentsField)
+    const start = s.update({ selection: EditorSelection.cursor(b!.from) }).state
+    const up = start.update({ selection: EditorSelection.cursor(b!.markerFrom) }).state
+    expect(up.selection.main.head).toBe(a!.to) // moving back: the previous passage's end
+    const down = s.update({ selection: EditorSelection.cursor(a!.to) }).state
+      .update({ selection: EditorSelection.cursor(b!.markerTo) }).state
+    expect(down.selection.main.head).toBe(b!.from) // moving forward: the passage's start
+  })
+})

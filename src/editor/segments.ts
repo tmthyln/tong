@@ -51,6 +51,24 @@ export function parseSegments(doc: Text): Segment[] {
   return out
 }
 
+/**
+ * `pos`, or the nearest passage text position when it falls on a marker (or before the first): the next passage's start
+ * going forward, the previous passage's end going backward.
+ */
+export function caretInPassage(segs: readonly Segment[], pos: number, dir: 1 | -1 = 1): number {
+  if (segmentAt(segs, pos)) return pos
+  if (dir < 0) {
+    for (let i = segs.length - 1; i >= 0; i--) if (segs[i]!.to < pos) return segs[i]!.to
+  }
+  const next = segs.find((s) => s.from > pos)
+  return next ? next.from : segs.at(-1)?.to ?? pos
+}
+
+/** Whether two passage lists carry the same chunk ids in the same order. */
+export function sameBoundaries(a: readonly Segment[], b: readonly Segment[]): boolean {
+  return a.length === b.length && a.every((s, i) => s.chunkId === b[i]!.chunkId)
+}
+
 /** The passage containing `pos` (its text range, ends included). */
 export function segmentAt(segments: readonly Segment[], pos: number): Segment | null {
   let lo = 0, hi = segments.length - 1
@@ -106,6 +124,12 @@ export function protectChanges(segments: readonly Segment[], docLength: number, 
     if (insert !== raw) modified = true
     const pieces = fromA === toA ? [] : subtract(fromA, toA, intervals)
     if (fromA !== toA && (pieces.length !== 1 || pieces[0]![0] !== fromA || pieces[0]![1] !== toA)) modified = true
+    // A replacement whose deleted text is all marker (find/replace matching inside one, a cursor placed in one by
+    // Mod-D): nothing to replace, so nothing is inserted either. Only a pure insertion moves to the passage.
+    if (fromA !== toA && pieces.length === 0) {
+      modified = true
+      return
+    }
     let at = fromA
     for (const [a, b] of intervals) {
       if ((a < at && at < b) || (a === 0 && at === 0)) {

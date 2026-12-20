@@ -10,9 +10,9 @@ import { onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
 import { Compartment, EditorSelection, EditorState, Transaction } from '@codemirror/state'
 import type { ChangeSpec } from '@codemirror/state'
 import { EditorView, drawSelection, keymap } from '@codemirror/view'
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
+import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
-import { search, searchKeymap } from '@codemirror/search'
+import { closeSearchPanel, search, searchKeymap } from '@codemirror/search'
 import { buildDocText, sanitize, segmentAt, segmentText } from '@/editor/segments'
 import type { Segment } from '@/editor/segments'
 import {
@@ -40,6 +40,8 @@ const emit = defineEmits<{
   selectionChange: []
   /** Height of each row (source and translation side by side), by chunk id. */
   rows: [heights: Record<number, number>]
+  /** Passage texts were patched in from `texts` (marks drawn against the old text may need redrawing). */
+  synced: []
 }>()
 
 /** Space between rows, below the taller side. */
@@ -51,6 +53,7 @@ const editableConf = new Compartment()
 let lastPads: Record<number, number> = {}
 let lastHeights = ''
 let lastFocus: number | null = null
+const emptyLayers = new Set<string>()
 
 function passageText(chunkId: number) {
   return sanitize(props.texts[chunkId] ?? '')
@@ -84,10 +87,14 @@ function syncFromProps() {
   if (!view) return
   const segs = segments()
   if (segs.map((s) => s.chunkId).join(',') !== props.chunkIds.join(',')) {
-    view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: docText() },
-      annotations: [externalChange.of(true), Transaction.addToHistory.of(false)],
-    })
+    // another document: a fresh state (undo history and marks belong to the old one)
+    view.setState(createState())
+    emptyLayers.clear()
+    lastPads = {}
+    lastHeights = ''
+    if (props.passageClasses) view.dispatch({ effects: setPassageClasses.of(props.passageClasses) })
+    measure()
+    emit('synced')
     return
   }
   const changes: ChangeSpec[] = []
@@ -98,6 +105,7 @@ function syncFromProps() {
   }
   if (changes.length) {
     view.dispatch({ changes, annotations: [externalChange.of(true), Transaction.addToHistory.of(false)] })
+    emit('synced')
   }
 }
 
@@ -111,13 +119,14 @@ function measure() {
       src: props.sourceHeight(s.chunkId) ?? 0,
     })),
     write: (rows, v) => {
+      // exact (fractional) heights: rounding here would drift a little further on every row
       const heights: Record<number, number> = {}
       const pads: Record<number, number> = {}
       let prev: { R: number; t: number } | null = null
       for (const r of rows) {
-        const R = Math.ceil(Math.max(r.t, r.src) + ROW_GAP)
-        heights[r.id] = R
-        if (prev) pads[r.id] = Math.max(0, Math.round(prev.R - prev.t))
+        const R = Math.max(r.t, r.src) + ROW_GAP
+        heights[r.id] = Math.round(R * 100) / 100
+        if (prev) pads[r.id] = Math.max(0, Math.round((prev.R - prev.t) * 100) / 100)
         prev = { R, t: r.t }
       }
       const key = JSON.stringify(heights)
@@ -126,7 +135,7 @@ function measure() {
         emit('rows', heights)
       }
       const same = Object.keys(pads).length === Object.keys(lastPads).length
-        && Object.entries(pads).every(([k, p]) => Math.abs((lastPads[Number(k)] ?? -99) - p) < 1)
+        && Object.entries(pads).every(([k, p]) => Math.abs((lastPads[Number(k)] ?? -99) - p) < 0.05)
       if (!same) {
         lastPads = pads
         queueMicrotask(() => v.dispatch({ effects: setRowPads.of(pads) }))
@@ -138,6 +147,14 @@ function measure() {
 function focusedPassage(v: EditorView): number | null {
   if (!v.hasFocus) return null
   return segmentAt(v.state.field(segmentsField), v.state.selection.main.head)?.chunkId ?? null
+}
+
+/** Screen readers hear which passage the caret entered (the spacers between passages are silent). */
+function announcePassage(v: EditorView, chunkId: number) {
+  const s = v.state.field(segmentsField).find((g) => g.chunkId === chunkId)
+  if (!s) return
+  const text = `Passage ${s.index + 1} of ${v.state.field(segmentsField).length}${s.from === s.to ? ', not translated yet' : ''}`
+  queueMicrotask(() => v.dispatch({ effects: EditorView.announce.of(text) }))
 }
 
 /** Alt+↑ / Alt+↓: the caret to the start of the previous / next passage. */
@@ -153,11 +170,8 @@ function jumpPassage(dir: -1 | 1) {
   }
 }
 
-onMounted(() => {
-  if (!host.value) return
-  view = new EditorView({
-    parent: host.value,
-    state: EditorState.create({
+function createState(): EditorState {
+  return EditorState.create({
       doc: docText(),
       extensions: [
         history(),
@@ -172,8 +186,9 @@ onMounted(() => {
         keymap.of([
           { key: 'Alt-ArrowUp', run: jumpPassage(-1) },
           { key: 'Alt-ArrowDown', run: jumpPassage(1) },
-          { key: 'Escape', run: (v) => { v.contentDOM.blur(); return true } },
-          ...searchKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab,
+          // Escape closes find/replace first, then leaves the editor
+          { key: 'Escape', run: (v) => closeSearchPanel(v) || (v.contentDOM.blur(), true) },
+          ...searchKeymap, ...defaultKeymap, ...historyKeymap,
         ]),
         EditorView.contentAttributes.of({ 'aria-label': props.label ?? 'Translation', 'aria-multiline': 'true' }),
         EditorView.updateListener.of((u) => {
@@ -191,13 +206,18 @@ onMounted(() => {
             if (f !== lastFocus) {
               lastFocus = f
               emit('focusPassage', f)
+              if (f != null) announcePassage(u.view, f)
             }
             emit('selectionChange')
           }
         }),
       ],
-    }),
   })
+}
+
+onMounted(() => {
+  if (!host.value) return
+  view = new EditorView({ parent: host.value, state: createState() })
   if (props.passageClasses) view.dispatch({ effects: setPassageClasses.of(props.passageClasses) })
   measure()
 })
@@ -220,6 +240,10 @@ function toDoc(span: PassageSpan): { from: number; to: number } | null {
 const surface: DraftSurface = {
   setMarks(name, spans, retain = []) {
     if (!view) return
+    // hover and selection layers are cleared on every pointer move: skip when there is nothing to clear
+    if (!spans.length && !retain.length && emptyLayers.has(name)) return
+    if (spans.length || retain.length) emptyLayers.delete(name)
+    else emptyLayers.add(name)
     const segs = segments()
     const byId = new Map(segs.map((s) => [s.chunkId, s]))
     const ranges = spans.flatMap((sp) => toDoc(sp) ?? [])

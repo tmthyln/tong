@@ -132,6 +132,7 @@ export function useTranslation(
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(stream == null ? { content, baseDraft } : { content, baseDraft, streamId: stream }),
+        keepalive: true, // a save flushed as the page closes still arrives
       })
       // 401: signed out or the test session expired — the edit is not saved, and the user must know (not silently dropped)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)

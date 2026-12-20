@@ -160,6 +160,16 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     surface?.setMarks(name, tgt, retain)
   }
 
+  /** The passage's translation as the editor shows it (the marks' offsets are into this text). */
+  const tgtText = (id: number) => surface?.text(id) ?? translations.value[id] ?? ''
+
+  /**
+   * Whether an alignment of `tgt` may be stored as the chunk's (one per chunk, what Check meaning judges): only the saved
+   * draft's — text typed but not saved is aligned for the view, never stored (storing it would drop judge verdicts).
+   */
+  const mayStore = (id: number, tgt: string) =>
+    isLatestDraft(id) && tgt === (document.value?.chunks.find((c) => c.id === id)?.translation ?? '')
+
   /** Chunk `id`'s translation-side word spans for word indexes `idx`. */
   function tgtSpans(id: number, e: ChunkAlignment, idx: readonly number[]): PassageSpan[] {
     return idx.flatMap((k) => {
@@ -283,12 +293,12 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         // Re-send when the stored copy is missing (stored before migration 0023 added texts) or out of date, so the
         // server's classification, the meaning check and agent follow-up see the same. No re-alignment needed.
         const stale = !row.classification || JSON.stringify(row.classification.issues) !== JSON.stringify(fresh.issues)
-        if (stale && signedIn.value && isLatestDraft(id)) save(id, src, tgt, sh, th, alignment)
+        if (stale && signedIn.value && mayStore(id, tgt)) save(id, src, tgt, sh, th, alignment)
       } else {
         const alignment = await aligner.align(src, tgt)
         // deterministic classification right away; the server's (authoritative, same library) replaces it once stored
         await setEntry(id, { src, tgt, alignment, classification: classifyLocally(id, src, tgt, alignment) })
-        if (isLatestDraft(id)) {
+        if (mayStore(id, tgt)) {
           stored.set(id, { chunkId: id, model: alignment.model, sourceHash: sh, targetHash: th,
             alignment: { srcWords: alignment.srcWords, tgtWords: alignment.tgtWords, links: alignment.links } })
           if (signedIn.value) save(id, src, tgt, sh, th, alignment)
@@ -434,7 +444,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       for (const [id, e] of byChunk.value) {
         const sEl = sourceEl(id)
         if (!sEl || sEl.textContent !== e.src) continue
-        if (translations.value[id] !== e.tgt) {
+        if (tgtText(id) !== e.tgt) {
           stale.push(id)
           continue
         }
@@ -491,7 +501,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     const hit = srcBox ? null : surface?.contains(target) ? surface.hit(e.clientX, e.clientY) : null
     const id = srcBox ? Number(srcBox.dataset.chunkId) : hit?.chunkId ?? NaN
     const entry = byChunk.value.get(id)
-    if (!entry || (srcBox ? srcBox.textContent !== entry.src : translations.value[id] !== entry.tgt)) return clearHover()
+    if (!entry || (srcBox ? srcBox.textContent !== entry.src : tgtText(id) !== entry.tgt)) return clearHover()
     const off = srcBox ? offsetAtPoint(srcBox, e.clientX, e.clientY) : hit?.offset ?? null
     const a = entry.alignment
     const word = off == null ? null : wordAtOffset(srcBox ? a.srcWords : a.tgtWords, off)
@@ -527,7 +537,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     if (inEditor) {
       const entry = byChunk.value.get(inEditor.chunkId)
       const sEl = sourceEl(inEditor.chunkId)
-      if (!entry || !sEl || translations.value[inEditor.chunkId] !== entry.tgt) return clear()
+      if (!entry || !sEl || tgtText(inEditor.chunkId) !== entry.tgt) return clear()
       const a = entry.alignment
       const runs = counterpartRuns(a.links, 'tgt', wordsInRange(a.tgtWords, inEditor.from, inEditor.to))
       return paint('align-selection', runs.flatMap(([f, l]) => rangeFor(sEl, a.srcWords[f]![0], a.srcWords[l]![1]) ?? []), [])
@@ -540,7 +550,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     const box = el?.closest<HTMLElement>('.translation-chunk-text[data-chunk-id]')
     const id = box ? Number(box.dataset.chunkId) : NaN
     const entry = byChunk.value.get(id)
-    if (!box || !entry || box.textContent !== entry.src || translations.value[id] !== entry.tgt) return clear()
+    if (!box || !entry || box.textContent !== entry.src || tgtText(id) !== entry.tgt) return clear()
     const a = entry.alignment
     const start = textOffset(box, r.startContainer, r.startOffset)
     const end = textOffset(box, r.endContainer, r.endOffset)
@@ -593,7 +603,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         const box = span.closest<HTMLElement>('.translation-chunk-text[data-chunk-id]')
         const id = box ? Number(box.dataset.chunkId) : NaN
         const entry = byChunk.value.get(id)
-        if (!box || !entry || box.textContent !== entry.src || translations.value[id] !== entry.tgt) continue
+        if (!box || !entry || box.textContent !== entry.src || tgtText(id) !== entry.tgt) continue
         const r = window.document.createRange()
         r.selectNodeContents(span)
         const a = entry.alignment
@@ -793,7 +803,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     const sEl = sourceEl(chunkId)
     if (!e || !sEl) return null
     const src = issue.src.flatMap((k) => { const w = e.alignment.srcWords[k]; return (w && rangeFor(sEl, w[0], w[1])) || [] })
-    const tgt = translations.value[chunkId] === e.tgt ? tgtSpans(chunkId, e, issue.tgt) : []
+    const tgt = tgtText(chunkId) === e.tgt ? tgtSpans(chunkId, e, issue.tgt) : []
     paint('align-flash', src, tgt)
     if (flashTimer) clearTimeout(flashTimer)
     flashTimer = setTimeout(() => paint('align-flash', [], []), 2400)
@@ -851,6 +861,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     onAlignmentMouseLeave: clearHover,
     setDraftSurface,
     paintAlignmentSelection: paintSelection,
+    /** Redraw the marks (the editor patched passage texts in). */
+    repaintAlignment: () => { paintClassification(); paintSelection(); paintEntityCounterparts() },
     registerAlignmentSource: registerSource,
     alignInBackground,
     highlightSourceCounterparts,

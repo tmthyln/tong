@@ -369,7 +369,7 @@ function sideHeight(chunkId: number): number | null {
   const src = window.document.querySelector<HTMLElement>(`[data-row-inner="${chunkId}"]`)
   const rail = window.document.querySelector<HTMLElement>(`[data-rail-inner="${chunkId}"]`)
   if (!src && !rail) return null
-  return Math.max(src?.offsetHeight ?? 0, rail?.offsetHeight ?? 0)
+  return Math.max(src?.getBoundingClientRect().height ?? 0, rail?.getBoundingClientRect().height ?? 0)
 }
 
 const rowObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => editorRef.value?.remeasure())
@@ -430,6 +430,7 @@ const {
   onAlignmentMouseLeave,
   setDraftSurface,
   paintAlignmentSelection,
+  repaintAlignment,
   registerAlignmentSource,
   alignmentHoverNote,
   chunkAlignmentIssues,
@@ -913,6 +914,7 @@ onUnmounted(() => {
               @edit="onEditorEdit"
               @focus-passage="onEditorFocus"
               @selection-change="paintAlignmentSelection"
+              @synced="repaintAlignment"
               @rows="rowHeights = $event"
             />
           </div>
