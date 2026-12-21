@@ -84,3 +84,26 @@ describe('useProposals', () => {
     expect(p.proposals.value).toEqual([])
   })
 })
+
+describe('merging another stream', () => {
+  it('offers its differing passages ahead of the agent’s, applies them as merges, and drops passages left equal', async () => {
+    agent.state.value = { suggestions: [suggestion('s', 7, 'one two three four FIVE')] }
+    const translations = ref<Record<number, string>>({ 7: 'one two three four five', 8: 'same' })
+    const applyMerge = vi.fn(async (chunkId: number, _e: string, text: string) => {
+      translations.value = { ...translations.value, [chunkId]: text }
+      return true
+    })
+    const merge = ref([
+      { chunkId: 7, text: 'one 2 three four five', draftId: 50, label: 'From Main' },
+      { chunkId: 8, text: 'same', draftId: 51, label: 'From Main' },
+    ])
+    const p = useProposals({ document: ref(DOC), enabled: ref(true), translations, applyAsAgent: async () => true, merge, applyMerge })
+    const m = p.proposals.value.find((x) => x.source === 'merge')!
+    expect(p.proposals.value.filter((x) => x.source === 'merge').map((x) => x.chunkId)).toEqual([7]) // passage 8 is equal
+    expect(m.inline).toBe(true) // the merge is drawn, the agent's suggestion for the passage waits
+    await p.acceptAllHunks(m.id)
+    expect(applyMerge).toHaveBeenCalledWith(7, 'one two three four five', 'one 2 three four five', 50)
+    expect(p.proposals.value.some((x) => x.source === 'merge')).toBe(false)
+    expect(agent.resolveSuggestion).not.toHaveBeenCalledWith(m.id, expect.anything(), expect.anything())
+  })
+})

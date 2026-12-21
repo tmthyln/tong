@@ -1010,7 +1010,7 @@ libraryRoutes.put('/chunk/:chunkId/translation', async (c) => {
 
   // baseDraft: the draft number the edit started from. Editing an older draft (or restoring one) must not overwrite
   // the latest draft, even the user's own: it becomes a new draft. streamId: the stream written to (absent = main).
-  const body = await c.req.json<{ content: string; baseDraft?: number | null; streamId?: number | null }>()
+  const body = await c.req.json<{ content: string; baseDraft?: number | null; streamId?: number | null; mergeParentId?: number | null }>()
   if (typeof body.content !== 'string') {
     return c.json({ error: 'content is required' }, 400)
   }
@@ -1026,7 +1026,7 @@ libraryRoutes.put('/chunk/:chunkId/translation', async (c) => {
   if (!mayWrite(stream, userId)) return c.json({ error: 'This practice stream belongs to someone else' }, 403)
 
   const { draftNumber, created, dateLastModified: now } = await saveDraft(c.env, chunkId, body.content, userId, {
-    stream, baseDraft: body.baseDraft,
+    stream, baseDraft: body.baseDraft, mergeParentId: typeof body.mergeParentId === 'number' ? body.mergeParentId : null,
   })
 
   if (created) {

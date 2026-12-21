@@ -1,8 +1,9 @@
 /**
- * The translation agent's pending suggestions for the document on screen, as tracked changes in the editor: each
- * suggestion's proposed passage is diffed against the passage's current text into hunks the user accepts or rejects one
- * by one (or all at once). Accepted text goes into the passage as the agent's (through the live room when connected);
- * once no hunk is left the suggestion is resolved with the agent (`applied`: nothing more to write).
+ * The translation agent's pending suggestions for the document on screen — and, while comparing with another stream,
+ * that stream's passages — as tracked changes in the editor: each proposed passage is diffed against the passage's
+ * current text into hunks the user accepts or rejects one by one (or all at once). Accepted agent text goes into the
+ * passage as the agent's (through the live room when connected) and, once no hunk is left, the suggestion is resolved
+ * with the agent (`applied`: nothing more to write); merged text becomes the user's draft recording the other stream's.
  */
 import { computed, reactive, ref, watch } from 'vue'
 import type { Ref } from 'vue'
@@ -14,7 +15,14 @@ import { useTranslationAgent } from './useTranslationAgent'
 export interface Proposal {
   id: string
   chunkId: number
-  suggestion: Suggestion
+  /** Where it comes from: the translation agent, or another stream being merged in. */
+  source: 'agent' | 'merge'
+  /** Who proposes it, as the card says (“Translation agent”, “From Main”). */
+  label: string
+  /** The agent's suggestion (null for a merge). */
+  suggestion: Suggestion | null
+  /** For a merge: the other stream's draft the text comes from. */
+  mergeParentId?: number
   /** Hunks still to decide, against the passage's current text. */
   hunks: Hunk[]
   proposed: string
@@ -36,6 +44,9 @@ export function replacesMost(current: string, proposed: string): boolean {
 
 interface Review { accepted: number; rejected: number; rejectedKeys: Set<string> }
 
+/** A passage of another stream to merge in, offered as a proposal. */
+export interface MergeInput { chunkId: number; text: string; draftId: number; label: string }
+
 export function useProposals(opts: {
   document: Ref<Document | null>
   /** False while a non-main stream is shown (suggestions are for main). */
@@ -43,6 +54,10 @@ export function useProposals(opts: {
   translations: Ref<Record<number, string>>
   /** Put text into a passage as the agent's; false when it could not (the passage changed meanwhile). */
   applyAsAgent: (chunkId: number, expect: string, text: string) => Promise<boolean>
+  /** Another stream's passages being compared (merge mode), drawn ahead of the agent's suggestions. */
+  merge?: Ref<MergeInput[] | null>
+  /** Take merged text into a passage (a new draft recording `mergeParentId`). */
+  applyMerge?: (chunkId: number, expect: string, text: string, mergeParentId: number) => Promise<boolean>
 }) {
   const { state, resolveSuggestion, discussSuggestion } = useTranslationAgent()
   const reviews = reactive(new Map<string, Review>())
@@ -62,9 +77,19 @@ export function useProposals(opts: {
 
   const proposals = computed<Proposal[]>(() => {
     const doc = opts.document.value
-    if (!doc || !opts.enabled.value) return []
+    if (!doc) return []
     const out: Proposal[] = []
-    for (const s of state.value?.suggestions ?? []) {
+    const merges: Proposal[] = []
+    for (const m of opts.merge?.value ?? []) {
+      const id = `merge:${m.chunkId}:${m.draftId}`
+      const current = opts.translations.value[m.chunkId] ?? ''
+      const rejected = reviews.get(id)?.rejectedKeys
+      const hunks = proposalHunks(current, m.text).filter((h) => !rejected?.has(h.key))
+      if (!hunks.length) continue // nothing (left) to take from that stream here
+      merges.push({ id, chunkId: m.chunkId, source: 'merge', label: m.label, suggestion: null, mergeParentId: m.draftId,
+        hunks, proposed: m.text, rationale: null, replacesMost: false, inline: false })
+    }
+    for (const s of opts.enabled.value ? state.value?.suggestions ?? [] : []) {
       if (s.status !== 'pending' || s.payload.kind !== 'translation' || s.payload.documentId !== doc.id) continue
       const chunkId = s.payload.chunkId
       if (!doc.chunks.some((c) => c.id === chunkId)) continue
@@ -72,12 +97,14 @@ export function useProposals(opts: {
       const rejected = reviews.get(s.id)?.rejectedKeys
       const hunks = proposalHunks(current, s.payload.translation).filter((h) => !rejected?.has(h.key))
       out.push({
-        id: s.id, chunkId, suggestion: s, hunks, proposed: s.payload.translation, rationale: s.payload.rationale ?? null,
-        replacesMost: replacesMost(current, s.payload.translation), inline: false,
+        id: s.id, chunkId, source: 'agent', label: 'Translation agent', suggestion: s, hunks, proposed: s.payload.translation,
+        rationale: s.payload.rationale ?? null, replacesMost: replacesMost(current, s.payload.translation), inline: false,
       })
     }
-    // newest first per passage; the open one (else the newest that is not a cut-down passage) is drawn inline
-    out.sort((a, b) => b.suggestion.createdAt.localeCompare(a.suggestion.createdAt))
+    // newest first per passage; the open one (else a merge being reviewed, else the newest whole-passage suggestion) is
+    // drawn inline
+    out.sort((a, b) => b.suggestion!.createdAt.localeCompare(a.suggestion!.createdAt))
+    out.unshift(...merges)
     const drawn = new Set<number>()
     const active = out.find((p) => p.id === activeId.value && !p.replacesMost)
     if (active) {
@@ -105,7 +132,7 @@ export function useProposals(opts: {
   /** A suggestion with nothing left to decide is resolved with the agent, once. */
   watch(proposals, (list) => {
     for (const p of list) {
-      if (p.hunks.length || busy.value.has(p.id) || resolving.has(p.id)) continue
+      if (p.source !== 'agent' || p.hunks.length || busy.value.has(p.id) || resolving.has(p.id)) continue
       const r = review(p.id)
       resolving.add(p.id)
       void resolveSuggestion(p.id, 'accept', { applied: { accepted: r.accepted, rejected: r.rejected } })
@@ -121,7 +148,10 @@ export function useProposals(opts: {
     const current = opts.translations.value[p.chunkId] ?? ''
     busy.value = new Set(busy.value).add(p.id)
     try {
-      const ok = await opts.applyAsAgent(p.chunkId, current, applyHunks(current, hunks))
+      const text = applyHunks(current, hunks)
+      const ok = p.source === 'merge'
+        ? await (opts.applyMerge?.(p.chunkId, current, text, p.mergeParentId!) ?? Promise.resolve(false))
+        : await opts.applyAsAgent(p.chunkId, current, text)
       if (ok) review(p.id).accepted += hunks.length
       return ok
     } finally {

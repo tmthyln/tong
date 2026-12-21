@@ -10,7 +10,7 @@ import { useSelectionToolbar } from '../composables/useSelectionToolbar'
 import { useTranslationAgent } from '../composables/useTranslationAgent'
 import { useAlignmentView } from '../composables/useAlignmentView'
 import { useTranslationRoom } from '../composables/useTranslationRoom'
-import { useProposals } from '../composables/useProposals'
+import { useProposals, type MergeInput } from '../composables/useProposals'
 import ProposalCard from '../components/translation/ProposalCard.vue'
 import CommentThreadCard from '../components/translation/CommentThreadCard.vue'
 import { useCommentThreads } from '../composables/useCommentThreads'
@@ -260,7 +260,7 @@ function updateScrollbarStyle(segments: Array<{ topPct: number; bottomPct: numbe
 
 /** The document stream's live room: when connected, the editor edits its shared text and the room saves drafts. */
 const {
-  room, roomStatus, roomReadOnly, connectRoom, disconnectRoom, syncRoom, restoreInRoom, flushRoom, onRoomDraft, applyInRoom,
+  room, roomStatus, roomReadOnly, connectRoom, disconnectRoom, syncRoom, restoreInRoom, flushRoom, onRoomDraft, applyInRoom, mergeInRoom,
 } = useTranslationRoom()
 /**
  * Whether the editor works in the room. Set once the room has synced — after a slow start that fell back to saving
@@ -309,6 +309,7 @@ function draftNote(chunk: Chunk, i: number): string {
   const d = list[i]
   if (!d) return ''
   const here = currentStream.value?.id ?? null
+  if (d.mergeParentId != null) return 'merged in'
   if ((d.streamId ?? null) !== here) {
     const s = d.streamId == null ? 'Main' : streams.value.find((x) => x.id === d.streamId)?.name ?? 'another stream'
     return `in ${s}`
@@ -447,9 +448,36 @@ const editorRoom = computed(() => (liveRoom.value ? room.value : null))
 
 // ── Agent suggestions as tracked changes ──────────────────────────────────────
 
+// ── Comparing with another stream (merge) ─────────────────────────────────────
+
+/** Another stream being compared with the one on screen: its passages are offered as tracked changes. */
+const merging = ref<{ streamId: number | null; name: string; passages: MergeInput[] } | null>(null)
+const mergeError = ref<string | null>(null)
+async function startCompare_(streamId: number | null) {
+  mergeError.value = null
+  const name = streamId == null ? 'Main' : streams.value.find((x) => x.id === streamId)?.name ?? 'stream'
+  try {
+    const res = await fetch(`/api/library/document/${route.params.id}${streamId != null ? `?stream=${streamId}` : ''}`)
+    if (!res.ok) throw new Error()
+    const other = await res.json() as Document
+    const passages: MergeInput[] = other.chunks.flatMap((c) => {
+      const head = c.translationDrafts?.find((d) => d.draftNumber === c.translationDraftNumber)
+      return c.translation != null && head?.id != null ? [{ chunkId: c.id, text: c.translation, draftId: head.id, label: `From ${name}` }] : []
+    })
+    merging.value = { streamId, name, passages }
+  } catch {
+    mergeError.value = `Could not load ${name}.`
+  }
+}
+function stopMerge() {
+  merging.value = null
+}
+// another stream on screen: the comparison was with the old one
+watch(() => document.value?.translationStream?.id ?? null, () => { merging.value = null })
+
 const {
-  proposalsByChunk, editorProposals, activeProposalId, proposalBusy, acceptHunk, rejectHunk, acceptAllHunks, rejectAllHunks,
-  replyToProposal, proposalReplying, proposalReplyError,
+  proposals, proposalsByChunk, editorProposals, activeProposalId, proposalBusy, acceptHunk, rejectHunk, acceptAllHunks,
+  rejectAllHunks, replyToProposal, proposalReplying, proposalReplyError,
 } = useProposals({
   document,
   enabled: computed(() => !currentStream.value),
@@ -462,7 +490,20 @@ const {
     scheduleSave(chunkId)
     return true
   },
+  merge: computed(() => merging.value?.passages ?? null),
+  // through the room: a new draft of the user's recording the other stream's draft; without it, an ordinary edit
+  applyMerge: async (chunkId, expect, text, mergeParentId) => {
+    if (liveRoom.value) return mergeInRoom(chunkId, expect, text, mergeParentId)
+    if ((translations.value[chunkId] ?? '') !== expect) return false
+    translations.value[chunkId] = text
+    scheduleSave(chunkId)
+    return true
+  },
 })
+const mergeRemaining = computed(() => proposals.value.filter((p) => p.source === 'merge'))
+async function acceptAllMerges() {
+  for (const p of mergeRemaining.value.slice()) await acceptAllHunks(p.id)
+}
 const { width: viewportW } = useDisplay()
 /** Below 1280px the rail keeps icons only; cards open in a popover. */
 const narrowRail = computed(() => viewportW.value < 1280)
@@ -877,6 +918,7 @@ onUnmounted(() => {
             :can-create="canEdit"
             @select="selectStream"
             @create="createStream"
+            @compare="startCompare_"
           />
           <span class="room-status mr-2" role="status" :title="roomStatusTitle">
             <v-icon size="16" :icon="roomStatusIcon" :color="roomStatus === 'failed' ? 'warning' : undefined" />
@@ -1014,6 +1056,27 @@ onUnmounted(() => {
         class="mb-4"
       >
         Practicing in “{{ currentStream!.name }}”: AI drafts and the agent's translation suggestions are hidden here. Main is unchanged.
+      </v-alert>
+
+      <v-alert
+        v-if="documentMode === 'translation' && (merging || mergeError)"
+        :type="mergeError ? 'error' : 'info'"
+        variant="tonal"
+        density="compact"
+        icon="mdi-source-merge"
+        class="mb-4 merge-banner"
+        role="status"
+      >
+        <template v-if="mergeError">{{ mergeError }}</template>
+        <template v-else-if="mergeRemaining.length">
+          Comparing with {{ merging!.name }}: {{ mergeRemaining.length }} passage{{ mergeRemaining.length === 1 ? '' : 's' }} differ.
+          Take its changes one by one in the text, or all at once.
+        </template>
+        <template v-else>Nothing left to take from {{ merging!.name }}.</template>
+        <template #append>
+          <v-btn v-if="merging && mergeRemaining.length && editorEditable" size="small" variant="text" @click="acceptAllMerges">Take all</v-btn>
+          <v-btn size="small" variant="text" @click="stopMerge(); mergeError = null">Done</v-btn>
+        </template>
       </v-alert>
 
       <div v-if="entitySummary.distinct" class="mb-4">

@@ -14,6 +14,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   select: [streamId: number | null]
+  /** Compare the stream on screen with another (null = Main) and take its changes passage by passage. */
+  compare: [streamId: number | null]
   create: [stream: { name: string; kind: 'human' | 'ai'; from: 'main' | null }, done: (error: string | null) => void]
 }>()
 
@@ -78,6 +80,18 @@ function submit() {
         <v-list-item-title>{{ s.name }}</v-list-item-title>
         <v-list-item-subtitle>{{ s.kind === 'human' ? 'Practice: no AI drafts or suggestions' : 'AI stream' }}</v-list-item-subtitle>
       </v-list-item>
+      <template v-if="canCreate && streams.length">
+        <v-divider class="my-1" />
+        <v-list-subheader>Compare and merge into {{ label }}</v-list-subheader>
+        <v-list-item v-if="current" prepend-icon="mdi-source-merge" title="From Main" @click="emit('compare', null)" />
+        <v-list-item
+          v-for="s in streams.filter((x) => x.id !== current?.id)"
+          :key="`cmp-${s.id}`"
+          prepend-icon="mdi-source-merge"
+          :title="`From ${s.name}`"
+          @click="emit('compare', s.id)"
+        />
+      </template>
       <template v-if="canCreate">
         <v-divider class="my-1" />
         <v-list-item prepend-icon="mdi-plus" title="New stream…" @click="openDialog" />

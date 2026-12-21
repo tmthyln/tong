@@ -166,3 +166,21 @@ describe('accepted suggestion text', () => {
     expect(r.passageText(c1)).toBe('Hello')
   })
 })
+
+describe('merging from another stream', () => {
+  it('takes text from main into a practice stream as the user’s draft, recording main’s draft', async () => {
+    const { env, db, docId, addDraft, c1, room } = setup()
+    addDraft(c1, 1, 'AI text', 'ai:gemma4')
+    const mainId = (db.prepare('SELECT id FROM translation_chunk WHERE text_chunk_id = ? AND draft_number = 1').get(c1) as { id: number }).id
+    const s = await createStream(env.DB, { documentId: docId, name: 'Mine', kind: 'human', owner: 'user:alice', forkedFrom: null, startsEmpty: true })
+    const r = room(s.id)
+    await r.load()
+    r.setPassage(c1, 'my try', 'user:alice')
+    const events = await r.merge(c1, 'my try', 'my try, with AI text', 'user:alice', mainId)
+    expect(events?.map((e) => [e.translator, e.content])).toEqual([['user:alice', 'my try'], ['user:alice', 'my try, with AI text']])
+    const last = db.prepare('SELECT content, stream_id, merge_parent_id FROM translation_chunk WHERE text_chunk_id = ? ORDER BY draft_number DESC LIMIT 1').get(c1)
+    expect(last).toMatchObject({ content: 'my try, with AI text', stream_id: s.id, merge_parent_id: mainId })
+    expect(r.passageText(c1)).toBe('my try, with AI text')
+    expect(await r.merge(c1, 'stale', 'x', 'user:bob', mainId)).toBeNull()
+  })
+})

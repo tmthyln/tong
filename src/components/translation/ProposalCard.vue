@@ -26,7 +26,9 @@ const emit = defineEmits<{
 
 const draft = ref('')
 const n = computed(() => props.proposal.hunks.length)
-const messages = computed(() => props.proposal.suggestion.messages ?? [])
+const messages = computed(() => props.proposal.suggestion?.messages ?? [])
+const isMerge = computed(() => props.proposal.source === 'merge')
+const icon = computed(() => (isMerge.value ? 'mdi-source-merge' : 'mdi-robot-outline'))
 
 function send() {
   const text = draft.value.trim()
@@ -40,19 +42,19 @@ function send() {
     class="proposal-card"
     :class="{ 'proposal-card--compact': compact }"
     role="group"
-    :aria-label="`Suggestion from the translation agent: ${n} change${n === 1 ? '' : 's'}`"
+    :aria-label="`${proposal.label}: ${n} change${n === 1 ? '' : 's'}`"
     @mouseenter="emit('hover', true)"
     @mouseleave="emit('hover', false)"
   >
     <button v-if="compact" type="button" class="proposal-card-head proposal-card-head--button" @click="emit('open')">
-      <v-icon size="14" icon="mdi-robot-outline" />
-      <span>Agent: {{ proposal.replacesMost ? 'replace passage' : `${n} change${n === 1 ? '' : 's'}` }}</span>
+      <v-icon size="14" :icon="icon" />
+      <span>{{ isMerge ? proposal.label : 'Agent' }}: {{ proposal.replacesMost ? 'replace passage' : `${n} change${n === 1 ? '' : 's'}` }}</span>
       <v-icon size="14" icon="mdi-chevron-down" class="ml-auto" />
     </button>
     <template v-else>
       <div class="proposal-card-head">
-        <v-icon size="14" icon="mdi-robot-outline" />
-        <span>Translation agent · {{ proposal.replacesMost ? 'new passage' : `${n} change${n === 1 ? '' : 's'}` }}</span>
+        <v-icon size="14" :icon="icon" />
+        <span>{{ proposal.label }} · {{ proposal.replacesMost ? 'new passage' : `${n} change${n === 1 ? '' : 's'}` }}</span>
       </div>
       <p v-if="proposal.rationale" class="proposal-card-rationale">{{ proposal.rationale }}</p>
       <div v-if="proposal.replacesMost" class="proposal-card-warning" role="note">
@@ -72,7 +74,7 @@ function send() {
           {{ m.text }}
         </div>
       </div>
-      <div v-if="canEdit" class="proposal-card-reply">
+      <div v-if="canEdit && !isMerge" class="proposal-card-reply">
         <textarea
           v-model="draft"
           rows="1"

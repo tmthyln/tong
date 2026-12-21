@@ -149,12 +149,21 @@ export function useTranslationRoom() {
    * (or the room did not answer).
    */
   function applyAsAgent(chunkId: number, expect: string, text: string): Promise<boolean> {
+    return request({ type: 'apply', chunkId, expect, text, author: 'ai:agent' })
+  }
+
+  /** Take another stream's text into a passage, as the user's new draft recording that stream's draft. */
+  function merge(chunkId: number, expect: string, text: string, mergeParentId: number): Promise<boolean> {
+    return request({ type: 'merge', chunkId, expect, text, mergeParentId })
+  }
+
+  function request(msg: Record<string, unknown>): Promise<boolean> {
     if (!provider || status.value !== 'live') return Promise.resolve(false)
     const ref = crypto.randomUUID()
     return new Promise((resolve) => {
       const t = setTimeout(() => { applyWaiters.delete(ref); resolve(false) }, 8000)
       applyWaiters.set(ref, (ok) => { clearTimeout(t); resolve(ok) })
-      send({ type: 'apply', chunkId, expect, text, author: 'ai:agent', ref })
+      send({ ...msg, ref })
     })
   }
 
@@ -176,6 +185,7 @@ export function useTranslationRoom() {
     restoreInRoom: (chunkId: number, draftNumber: number) => send({ type: 'restore', chunkId, draftNumber }),
     flushRoom: flush,
     applyInRoom: applyAsAgent,
+    mergeInRoom: merge,
     onRoomDraft: onDraft,
   }
 }

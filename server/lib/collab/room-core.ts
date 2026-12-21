@@ -242,6 +242,23 @@ export class RoomCore {
     return [...before, ...(await this.checkpoint())]
   }
 
+  /**
+   * Take text from another stream into a passage (merging), as a new draft by `author` that records the other stream's
+   * draft as its merge parent. Pending edits are saved first; not applied when the passage changed since `expect`.
+   */
+  async merge(chunkId: number, expect: string, text: string, author: string, mergeParentId: number): Promise<DraftEvent[] | null> {
+    if (!mayWrite(this.stream, author) || this.passageText(chunkId) !== expect) return null
+    const before = await this.checkpoint()
+    if (this.passageText(chunkId) !== expect) return before.length ? before : null
+    const prev = this.saved.get(chunkId)
+    const res = await saveDraft(this.env, chunkId, text, author, { stream: this.stream, baseDraft: prev?.draftNumber ?? null, mergeParentId })
+    this.setPassage(chunkId, text)
+    this.saved.set(chunkId, { text: sanitize(text), draftNumber: res.draftNumber })
+    this.touched.delete(chunkId)
+    return [...before, { type: 'draft', chunkId, draftNumber: res.draftNumber, translator: author,
+      dateLastModified: res.dateLastModified, created: res.created, content: text, source: 'checkpoint' }]
+  }
+
   /** Make an earlier draft the passage's text again, as a new draft by `author`. */
   async restore(chunkId: number, draftNumber: number, author: string): Promise<DraftEvent[]> {
     if (!mayWrite(this.stream, author)) return []

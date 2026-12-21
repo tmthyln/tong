@@ -165,15 +165,18 @@ export interface SavedDraft { draftNumber: number; created: boolean; dateLastMod
  * draft whose parent is the head. Callers check `mayWrite` first.
  */
 export async function saveDraft(env: { DB: D1Database }, chunkId: number, content: string, translator: string,
-  opts: { stream: TranslationStream | null; baseDraft?: number | null }): Promise<SavedDraft> {
+  opts: { stream: TranslationStream | null; baseDraft?: number | null; mergeParentId?: number | null }): Promise<SavedDraft> {
   const streamId = opts.stream?.id ?? null
   const lineage = opts.stream ? lineageOf(opts.stream.id, await listStreams(env.DB, opts.stream.documentId)) : [null]
   const head = await headDraft(env.DB, chunkId, lineage)
   const own = head && head.stream_id === streamId ? head : null
   const now = new Date().toISOString()
   const fromOlderDraft = head != null && typeof opts.baseDraft === 'number' && opts.baseDraft !== head.draft_number
-  if (!own || fromOlderDraft || own.translator !== translator) {
-    const draftNumber = await insertNextDraft(env, chunkId, content, translator, { streamId, parentId: head?.id ?? null })
+  // a merge is always a new draft: it records the other stream's draft it took text from
+  if (!own || fromOlderDraft || own.translator !== translator || opts.mergeParentId != null) {
+    const draftNumber = await insertNextDraft(env, chunkId, content, translator, {
+      streamId, parentId: head?.id ?? null, mergeParentId: opts.mergeParentId ?? null,
+    })
     return { draftNumber, created: true, dateLastModified: now }
   }
   await env.DB.prepare('UPDATE translation_chunk SET content = ?, translator = ?, date_last_modified = ? WHERE id = ?')
