@@ -259,3 +259,25 @@ Each phase is tested (vitest; e2e where the UI changes), verified in the browser
 - Room ↔ D1 divergence: D1 stays the system of record for drafts; the room's Yjs state is a
   cache that `syncFromD1` reconciles and can be dropped (rebuilt from heads) safely, at the
   cost of open thread anchors (threads are also mirrored as `quote` + chunk for re-anchoring).
+
+## As built (2026-12-20)
+
+Phases 1–5 shipped; where the build differs from the plan above:
+
+- **Main is implicit** (`stream_id NULL`) rather than a `translation_stream` row; `kind` is `human | ai` only. Every
+  reader of "the translation" filters `stream_id IS NULL`.
+- **History per passage** is the stream's own drafts plus its head's ancestry (what a forked stream came from), not
+  lanes; drafts from another stream, from an earlier draft, or merged in are tagged in the list.
+- **The room persists its Yjs state** in DO storage and reconciles with D1 on load and on each connect — rebuilding
+  from D1 alone would duplicate every passage for a tab that reconnects after a restart. External writers don't call
+  the room: the client that sees their draft (retranslation poll, accepted suggestion) sends `sync`.
+- **Agent suggestions stay in the agent's synced state** (not room threads): each is diffed client-side against the
+  passage's current text into hunks (`src/editor/proposals.ts`), so anchoring needs no relative positions; accepted
+  text goes in through the room's `apply` message as an `ai:agent` draft and the suggestion is resolved with
+  `{ applied }`. The conversation on a suggestion is `suggestion.messages` (`discussSuggestion`). Comment threads are
+  room `Y.Map "threads"` entries anchored with relative positions, as planned.
+- **One proposal per passage** is drawn inline; a proposal that would replace most of a passage, or one that shares
+  under 30% of a longer passage's text, is a single whole-passage replacement (card-only when it is cut down).
+- **Merging is two-way and hunk by hunk** (compare the stream on screen with another, take changes); there is no
+  automatic three-way merge or conflict view. Merged drafts record `merge_parent_id`.
+- Row alignment needed no fallback: off-screen estimates correct as passages scroll in (documents are ≤ ~40 passages).
