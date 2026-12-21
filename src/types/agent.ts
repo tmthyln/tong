@@ -24,6 +24,8 @@ export interface Suggestion {
   payload: SuggestionPayload
   originBranchId: string | null
   createdAt: string
+  /** The conversation about it in the editor's margin (user replies, the agent's answers). */
+  messages?: Array<{ author: string; text: string; at: string }>
 }
 
 export type NodeStatus = 'open' | 'investigating' | 'done' | 'failed'

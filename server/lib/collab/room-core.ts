@@ -229,6 +229,19 @@ export class RoomCore {
     return events
   }
 
+  /**
+   * Put accepted suggestion text into a passage as `author` (the agent), so the history records where it came from:
+   * pending edits are saved first (as their own author's), then the passage is changed and saved at once. `expect` is
+   * the text the client reviewed against; when the passage has changed since, nothing is applied (null).
+   */
+  async applyAs(chunkId: number, expect: string, text: string, author: string): Promise<DraftEvent[] | null> {
+    if (this.passageText(chunkId) !== expect) return null
+    const before = await this.checkpoint()
+    if (this.passageText(chunkId) !== expect) return before.length ? before : null
+    this.setPassage(chunkId, text, author)
+    return [...before, ...(await this.checkpoint())]
+  }
+
   /** Make an earlier draft the passage's text again, as a new draft by `author`. */
   async restore(chunkId: number, draftNumber: number, author: string): Promise<DraftEvent[]> {
     if (!mayWrite(this.stream, author)) return []

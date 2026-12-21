@@ -16,6 +16,8 @@ export type ActionEvent =
   | { type: 'alignment_issues_found'; documentId: number; chunkId: number; issues: string[]; source: 'checks' | 'clef'; at: string }
   /** Logged by the agent when the user answers (or dismisses) one of its questions. */
   | { type: 'question_answered'; question: string; answer: string | null; at: string }
+  /** Logged by the agent when the user reviews its proposed revision in the editor (hunk by hunk). */
+  | { type: 'suggestion_reviewed'; documentId: number; chunkId: number; accepted: number; rejected: number; at: string }
 
 export type ActionType = ActionEvent['type']
 
@@ -48,6 +50,7 @@ export function reduceFocus(current: AgentFocus, event: ActionEvent): AgentFocus
       }
     case 'term_failed':
     case 'question_answered':
+    case 'suggestion_reviewed':
     case 'alignment_issues_found': // server-side: says nothing about where the user is
       return { ...current, updatedAt: event.at }
   }
@@ -81,6 +84,12 @@ export function describeAction(event: ActionEvent): string {
       return `asked to disambiguate "${event.term}"`
     case 'alignment_issues_found':
       return `alignment ${event.source === 'clef' ? 'judge' : 'checks'} flagged ${event.issues.length} issue(s) in chunk ${event.chunkId}: ${event.issues.join('; ')}`
+    case 'suggestion_reviewed':
+      return event.accepted === 0
+        ? `rejected your proposed revision of chunk ${event.chunkId}`
+        : event.rejected === 0
+          ? `accepted your proposed revision of chunk ${event.chunkId}`
+          : `accepted ${event.accepted} and rejected ${event.rejected} of your proposed changes to chunk ${event.chunkId}`
     case 'question_answered':
       return event.answer == null ? `dismissed your question "${event.question}"` : `answered your question "${event.question}": ${event.answer}`
   }

@@ -142,3 +142,27 @@ describe('RoomCore', () => {
     expect(drafts(c1)[0]).toMatchObject({ content: 'AI text', stream_id: null })
   })
 })
+
+describe('accepted suggestion text', () => {
+  it('is saved as the agent’s draft, after the user’s pending edit is saved as theirs', async () => {
+    const { addDraft, drafts, c1, room } = setup()
+    addDraft(c1, 1, 'He scaled the cliff.', 'ai:gemma4')
+    const r = room()
+    await r.load()
+    r.setPassage(c1, 'He scaled the cliff!', 'user:alice')
+    const events = await r.applyAs(c1, 'He scaled the cliff!', 'He climbed the cliff!', 'ai:agent')
+    expect(events?.map((e) => [e.draftNumber, e.translator])).toEqual([[2, 'user:alice'], [3, 'ai:agent']])
+    expect(drafts(c1).map((d) => [d.content, d.translator])).toEqual([
+      ['He scaled the cliff.', 'ai:gemma4'], ['He scaled the cliff!', 'user:alice'], ['He climbed the cliff!', 'ai:agent'],
+    ])
+  })
+
+  it('is not applied when the passage changed since it was reviewed', async () => {
+    const { addDraft, c1, room } = setup()
+    addDraft(c1, 1, 'Hello', 'ai:gemma4')
+    const r = room()
+    await r.load()
+    expect(await r.applyAs(c1, 'Hello there', 'Hi there', 'ai:agent')).toBeNull()
+    expect(r.passageText(c1)).toBe('Hello')
+  })
+})

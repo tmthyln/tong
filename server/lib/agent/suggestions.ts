@@ -25,6 +25,8 @@ export interface Suggestion {
   /** Which investigation branch proposed this (null = the root agent). */
   originBranchId: string | null
   createdAt: string
+  /** The conversation about it in the editor's margin (user replies, the agent's answers). */
+  messages?: Array<{ author: string; text: string; at: string }>
 }
 
 /**

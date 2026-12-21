@@ -92,7 +92,7 @@ function recordAction(event: ActionEvent): void {
 async function resolveSuggestion(
   id: string,
   action: ResolveAction,
-  payload?: { translation?: string; answer?: string },
+  payload?: { translation?: string; answer?: string; applied?: { accepted: number; rejected: number } },
 ): Promise<ResolveSuggestionResult | null> {
   if (!client) return null
   try {
@@ -144,6 +144,28 @@ async function investigate(goal: string): Promise<void> {
   }
 }
 
+/** Reply on a translation suggestion's thread; the agent answers there (and may revise the proposal). */
+async function discussSuggestion(id: string, message: string): Promise<{ ok: boolean; reply?: string; revised?: boolean; error?: string }> {
+  if (!client) return { ok: false, error: 'The agent is not connected.' }
+  try {
+    return await client.call('discussSuggestion', [id, message])
+  } catch {
+    return { ok: false, error: 'The agent could not answer just now.' }
+  }
+}
+
+/** Ask the agent about a comment thread; returns its answer (and the id of a suggestion it made, if any). */
+async function discussComment(args: {
+  documentId: number; chunkId: number; quote: string; messages: Array<{ author: string; text: string; at: string }>
+}): Promise<{ ok: boolean; reply?: string; suggestionId?: string | null; error?: string }> {
+  if (!client) return { ok: false, error: 'The agent is not connected.' }
+  try {
+    return await client.call('discussComment', [args])
+  } catch {
+    return { ok: false, error: 'The agent could not answer just now.' }
+  }
+}
+
 async function chat(message: string): Promise<string | null> {
   if (!client) return null
   try {
@@ -168,6 +190,8 @@ export function useTranslationAgent() {
     disambiguate,
     investigate,
     chat,
+    discussSuggestion,
+    discussComment,
   }
 }
 

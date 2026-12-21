@@ -30,6 +30,9 @@ import {
 import { createEntityFromText, deleteEntityCascade, enrichAfterEntityChange } from '../lib/agent/entities'
 import { writeAgentTranslationDraft } from '../lib/translation'
 import {
+  appendMessage, commentDiscussionPrompt, parseDiscussionReply, suggestionDiscussionPrompt, type ThreadMessage,
+} from '../lib/agent/discussion'
+import {
   ROOT_NODE_ID,
   assembleBranchView,
   synthesizeSuggestions,
@@ -237,10 +240,20 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
   async resolveSuggestion(
     id: string,
     action: 'accept' | 'dismiss' | 'answer',
-    payload?: { translation?: string; answer?: string },
+    payload?: { translation?: string; answer?: string; applied?: { accepted: number; rejected: number } },
   ): Promise<ResolveSuggestionResult> {
     const suggestion = findSuggestion(this.state.suggestions, id)
     if (!suggestion) return { ok: false, error: 'Suggestion not found' }
+
+    // Reviewed in the editor, hunk by hunk: the accepted text is already in the passage (the live room saved it as an
+    // ai:agent draft), so nothing is written here; the outcome is logged for later turns.
+    const sp = suggestion.payload
+    if (payload?.applied && sp.kind === 'translation') {
+      const { accepted, rejected } = payload.applied
+      this.markSuggestion(id, accepted > 0 ? 'accepted' : 'dismissed')
+      this.appendActions([{ type: 'suggestion_reviewed', documentId: sp.documentId, chunkId: sp.chunkId, accepted, rejected, at: new Date().toISOString() }])
+      return { ok: true, status: accepted > 0 ? 'accepted' : 'dismissed' }
+    }
 
     const question = suggestion.payload.kind === 'question' ? suggestion.payload.question : null
     if (action === 'dismiss') {
@@ -312,6 +325,79 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
       case 'question':
         return { ok: false, error: 'Questions are resolved with action "answer", not "accept".' }
     }
+  }
+
+  // ── Margin conversations (editor threads) ──────────────────────────────────
+
+  /**
+   * The user replied on one of the agent's translation suggestions (the card beside the passage). The agent answers on
+   * the suggestion's thread and, when the reply calls for it, revises the proposal in place.
+   */
+  @callable()
+  async discussSuggestion(id: string, message: string): Promise<{ ok: boolean; reply?: string; revised?: boolean; error?: string }> {
+    const s = findSuggestion(this.state.suggestions, id)
+    if (!s || s.status !== 'pending' || s.payload.kind !== 'translation') return { ok: false, error: 'Suggestion not found' }
+    const text = message.trim()
+    if (!text) return { ok: false, error: 'Empty message' }
+    const p = s.payload
+    const userMsg: ThreadMessage = { author: this.name, text, at: new Date().toISOString() }
+    const messages = appendMessage(s.messages, userMsg)
+    this.updateSuggestion(id, (x) => ({ ...x, messages }))
+    const passage = await loadPassage(this.env.DB, p.documentId, p.chunkId)
+    const { system, prompt } = suggestionDiscussionPrompt({
+      source: passage?.source ?? '', draft: passage?.draft ?? null, proposal: p.translation, rationale: p.rationale, messages,
+    })
+    let parsed
+    try {
+      const workersai = createWorkersAI({ binding: this.env.AI })
+      parsed = parseDiscussionReply((await generateText({ model: workersai(AGENT_MODEL), system, prompt })).text)
+    } catch (err) {
+      console.error('[agent] discussSuggestion', err)
+      return { ok: false, error: 'The agent could not answer just now.' }
+    }
+    // a revision that would cut the passage down is refused, as for any proposal
+    const revision = parsed.translation && !translationSuggestionProblem(parsed.translation, passage) ? parsed.translation : null
+    const agentMsg: ThreadMessage = { author: 'ai:agent', text: parsed.reply, at: new Date().toISOString() }
+    this.updateSuggestion(id, (x) => ({
+      ...x,
+      messages: appendMessage(x.messages ?? messages, agentMsg),
+      payload: revision && x.payload.kind === 'translation' ? { ...x.payload, translation: revision } : x.payload,
+    }))
+    return { ok: true, reply: parsed.reply, revised: !!revision }
+  }
+
+  /**
+   * "Ask the agent" on a comment the user left on part of a draft. Returns the agent's answer (the client posts it on
+   * the comment thread) and, when it proposes a revised passage, queues it as a translation suggestion.
+   */
+  @callable()
+  async discussComment(args: { documentId: number; chunkId: number; quote: string; messages: ThreadMessage[] }):
+    Promise<{ ok: boolean; reply?: string; suggestionId?: string | null; error?: string }> {
+    const passage = await loadPassage(this.env.DB, args.documentId, args.chunkId)
+    if (!passage) return { ok: false, error: 'Passage not found' }
+    const { system, prompt } = commentDiscussionPrompt({
+      source: passage.source, draft: passage.draft, quote: args.quote, messages: args.messages ?? [],
+    })
+    let parsed
+    try {
+      const workersai = createWorkersAI({ binding: this.env.AI })
+      parsed = parseDiscussionReply((await generateText({ model: workersai(AGENT_MODEL), system, prompt })).text)
+    } catch (err) {
+      console.error('[agent] discussComment', err)
+      return { ok: false, error: 'The agent could not answer just now.' }
+    }
+    let suggestionId: string | null = null
+    if (parsed.translation && !translationSuggestionProblem(parsed.translation, passage) && parsed.translation !== passage.draft) {
+      suggestionId = this.queueSuggestion({
+        kind: 'translation', documentId: args.documentId, chunkId: args.chunkId, translation: parsed.translation,
+        rationale: `From your comment on “${args.quote.slice(0, 60)}”: ${parsed.reply}`,
+      })
+    }
+    return { ok: true, reply: parsed.reply, suggestionId }
+  }
+
+  private updateSuggestion(id: string, fn: (s: Suggestion) => Suggestion): void {
+    this.setState({ ...this.state, suggestions: this.state.suggestions.map((s) => (s.id === id ? fn(s) : s)) })
   }
 
   // ── Context tree + durable-fiber branches (investigative non-linearity) ──────

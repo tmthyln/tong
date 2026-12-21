@@ -7,6 +7,8 @@
  *   { type: 'sync', chunkIds? }          drafts were written elsewhere (a retranslation landed, a suggestion was accepted)
  *   { type: 'restore', chunkId, draftNumber }   make an earlier draft the passage's text again, as a new draft
  *   { type: 'flush' }                    checkpoint now (answers { type: 'flushed' })
+ *   { type: 'apply', chunkId, expect, text, author: 'ai:agent', ref }   accepted suggestion text, as the agent's
+ *                                        (answers { type: 'applied', ok, ref }; not applied if the passage changed)
  * To clients: DraftEvent ({ type: 'draft', … }) whenever a passage's draft changes, and { type: 'hello', readOnly }.
  */
 import { YServer } from 'y-partyserver'
@@ -91,7 +93,7 @@ export class TranslationRoom extends YServer<Env> {
 
   async onCustomMessage(connection: Connection, message: string): Promise<void> {
     if (!this.core) return
-    let msg: { type?: string; chunkIds?: unknown; chunkId?: unknown; draftNumber?: unknown }
+    let msg: { type?: string; chunkIds?: unknown; chunkId?: unknown; draftNumber?: unknown; expect?: unknown; text?: unknown; author?: unknown; ref?: unknown }
     try {
       msg = JSON.parse(message)
     } catch {
@@ -105,6 +107,13 @@ export class TranslationRoom extends YServer<Env> {
     } else if (msg.type === 'restore' && typeof msg.chunkId === 'number' && typeof msg.draftNumber === 'number') {
       if (this.readOnly.has(connection.id)) return
       this.announce(await this.core.restore(msg.chunkId, msg.draftNumber, user))
+      await this.persist()
+    } else if (msg.type === 'apply' && typeof msg.chunkId === 'number' && typeof msg.expect === 'string' && typeof msg.text === 'string') {
+      // accepted suggestion text, recorded as the agent's (the only author a client may name besides itself)
+      if (this.readOnly.has(connection.id) || msg.author !== 'ai:agent' || !mayWrite(this.core.stream, 'ai:agent')) return
+      const events = await this.core.applyAs(msg.chunkId, msg.expect, msg.text, 'ai:agent')
+      if (events) this.announce(events)
+      this.sendCustomMessage(connection, JSON.stringify({ type: 'applied', chunkId: msg.chunkId, ok: events != null, ref: msg.ref ?? null }))
       await this.persist()
     } else if (msg.type === 'flush') {
       await this.onSave()
