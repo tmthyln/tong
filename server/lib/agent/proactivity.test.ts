@@ -68,6 +68,9 @@ describe('passages', () => {
     const ins = db.prepare(`INSERT INTO translation_chunk (text_chunk_id, draft_number, content, translator, date_created) VALUES (?, ?, ?, ?, '2026-12-20')`)
     ins.run(a, 1, 'He is 29.', 'ai:gemma4')
     ins.run(a, 2, 'He was twenty-nine.', 'user:1')
+    // A draft in another stream (e.g. a human-only practice stream) is not the agent's.
+    const { id: stream } = db.prepare(`INSERT INTO translation_stream (document_id, name, owner, kind, date_created) VALUES (?, 'practice', 'user:1', 'human', '2026-12-20') RETURNING id`).get(documentId) as { id: number }
+    db.prepare(`INSERT INTO translation_chunk (text_chunk_id, draft_number, content, translator, date_created, stream_id) VALUES (?, 3, 'Practice draft.', 'user:1', '2026-12-20', ?)`).run(a, stream)
     const d1 = sqliteD1(db)
     expect(await loadPassage(d1, documentId, a!)).toEqual({ documentId, chunkId: a, source: '他今年二十九岁。', draft: 'He was twenty-nine.', translator: 'user:1' })
     expect(await loadPassage(d1, documentId, b!)).toMatchObject({ draft: null, translator: null })

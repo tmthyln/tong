@@ -81,7 +81,7 @@ function actionsOf(c: Case): ActionEvent[] {
 function basePassage(db: DatabaseSync, documentId: number, chunkId: number): PassageContext | null {
   const row = db.prepare(
     `SELECT c.content AS source,
-       (SELECT t.content FROM translation_chunk t WHERE t.text_chunk_id = c.id AND t.translator LIKE 'ai:%' ORDER BY t.draft_number DESC LIMIT 1) AS draft
+       (SELECT t.content FROM translation_chunk t WHERE t.text_chunk_id = c.id AND t.stream_id IS NULL AND t.translator LIKE 'ai:%' ORDER BY t.draft_number DESC LIMIT 1) AS draft
      FROM text_chunk c WHERE c.id = ? AND c.source_document_id = ?`,
   ).get(chunkId, documentId) as { source: string; draft: string | null } | undefined
   return row ? { documentId, chunkId, source: row.source, draft: row.draft, translator: row.draft ? 'ai:gemma4' : null } : null

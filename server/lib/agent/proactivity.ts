@@ -65,13 +65,13 @@ export interface PassageContext {
   translator: string | null
 }
 
-/** A chunk's source and latest draft, or null when the chunk is not in that document. */
+/** A chunk's source and latest main-stream draft (other streams, e.g. practice ones, are not the agent's), or null when the chunk is not in that document. */
 export async function loadPassage(db: D1Database, documentId: number, chunkId: number): Promise<PassageContext | null> {
   const row = await db.prepare(
     `SELECT c.content AS source, t.content AS draft, t.translator AS translator
      FROM text_chunk c
      LEFT JOIN translation_chunk t ON t.id = (
-       SELECT id FROM translation_chunk WHERE text_chunk_id = c.id ORDER BY draft_number DESC LIMIT 1)
+       SELECT id FROM translation_chunk WHERE text_chunk_id = c.id AND stream_id IS NULL ORDER BY draft_number DESC LIMIT 1)
      WHERE c.id = ? AND c.source_document_id = ?`,
   ).bind(chunkId, documentId).first<{ source: string; draft: string | null; translator: string | null }>()
   return row ? { documentId, chunkId, source: row.source, draft: row.draft, translator: row.translator } : null
