@@ -26,7 +26,7 @@ function setup() {
   const drafts = () =>
     db.prepare('SELECT draft_number, content, translator FROM translation_chunk WHERE text_chunk_id = ? ORDER BY draft_number').all(chunkId) as
       Array<{ draft_number: number; content: string; translator: string }>
-  return { req, addDraft, drafts, chunkId }
+  return { req, addDraft, drafts, chunkId, docId, db }
 }
 
 describe('GET /chunk/:id/drafts', () => {
@@ -165,5 +165,44 @@ describe('translation streams', () => {
     expect((await req(`/document/${docId}/streams`, 'POST', { name: 'Mine', kind: 'human' })).status).toBe(201)
     expect((await req(`/document/${docId}/streams`, 'POST', { name: 'mine', kind: 'ai' })).status).toBe(409)
     expect((await req(`/document/${docId}/streams`, 'POST', { name: 'Main', kind: 'human' })).status).toBe(400)
+  })
+})
+
+describe('GET /document/:id/changes', () => {
+  interface Changes { drafts: Record<string, string>; alignments: Record<string, string>; content: string; runs: Array<{ kind: string; status: string }> }
+
+  it('reports the current draft as the document does, and changes with every kind of background work', async () => {
+    const { req, addDraft, chunkId, db, docId } = setup()
+    const changes = async () => (await (await req(`/document/${docId}/changes`)).json()) as Changes
+    const empty = await changes()
+    expect(empty).toMatchObject({ drafts: {}, alignments: {}, runs: [] })
+
+    addDraft(-1, 'mt', 'mt:m2m100')
+    addDraft(1, 'one', 'ai:gemma4')
+    const doc = (await (await req(`/document/${docId}`)).json()) as { chunks: Array<{ translationDraftNumber: number; translationDateLastModified: string }> }
+    const c = doc.chunks[0]!
+    expect((await changes()).drafts).toEqual({ [chunkId]: `${c.translationDraftNumber}@${c.translationDateLastModified}` })
+
+    const put = (await (await req(`/chunk/${chunkId}/translation`, 'PUT', { content: 'mine', baseDraft: 1 })).json()) as { draftNumber: number; dateLastModified: string }
+    expect((await changes()).drafts).toEqual({ [chunkId]: `${put.draftNumber}@${put.dateLastModified}` }) // what the page was told
+
+    db.prepare("INSERT INTO chunk_alignment (text_chunk_id, model, source_hash, target_hash, alignment, date_created, classification) VALUES (?, 'm', 's', 't', '{}', 'x', '{}')").run(chunkId)
+    const aligned = (await changes()).alignments[chunkId]
+    db.prepare(`UPDATE chunk_alignment SET classification = '{"judged":{"at":"now"}}'`).run()
+    expect((await changes()).alignments[chunkId]).not.toBe(aligned)
+
+    db.prepare("INSERT INTO extracted_entity (source_chunk_id, entity_type, extracted_text, scope) VALUES (?, 'PERSON', '唐三', 'chunk')").run(chunkId)
+    expect((await changes()).content).not.toBe(empty.content)
+  })
+
+  it('gives the latest run of each kind, and does not call a dead one running', async () => {
+    const { req, db, docId } = setup()
+    const run = (kind: string, status: string, started: string) =>
+      db.prepare("INSERT INTO document_enrichment_run (document_id, kind, status, params_json, ontology_json, started_at) VALUES (?, ?, ?, '{}', '[]', ?)").run(docId, kind, status, started)
+    run('alignment', 'failed', '2026-01-01T00:00:00Z')
+    run('alignment', 'in_progress', new Date().toISOString())
+    run('chunk_embedding', 'in_progress', '2026-01-01T00:00:00Z')
+    const { runs } = (await (await req(`/document/${docId}/changes`)).json()) as Changes
+    expect(runs).toEqual([{ kind: 'alignment', status: 'in_progress' }, { kind: 'chunk_embedding', status: 'stale' }])
   })
 })

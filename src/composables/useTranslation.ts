@@ -337,6 +337,41 @@ export function useTranslation(
     // one poll loop: a poll in progress schedules the next itself
     if (!retranslateTimer && !polling && awaitingDraft.size) retranslateTimer = setTimeout(pollRetranslation, RETRANSLATE_POLL_MS)
   }
+  type LatestDraft = { draftNumber: number; content: string; translator: string; dateLastModified: string | null }
+  async function fetchLatest(chunkId: number): Promise<LatestDraft | null> {
+    const res = await fetch(`/api/library/chunk/${chunkId}/drafts`)
+    return res.ok ? ((await res.json()) as { latest: LatestDraft | null }).latest : null
+  }
+
+  /** Record a draft written elsewhere, and show it unless the user is working on that passage. */
+  function showLatest(chunk: Chunk, latest: LatestDraft): boolean {
+    addDraft(chunk, latest)
+    if (!(chunk.id in translations.value) || saveTimers.value[chunk.id] || focusedChunkId.value === chunk.id) return false
+    translations.value[chunk.id] = latest.content
+    currentDraftIndices.value[chunk.id] = chunk.availableTranslationDrafts.indexOf(latest.draftNumber) + 1
+    return true
+  }
+
+  /** Main's drafts of these passages were written without this page (an import, another session): bring them in. */
+  async function refreshDrafts(chunkIds: number[]) {
+    if (streamId() != null) return
+    if (live.value) {
+      await live.value.sync(chunkIds) // the room brings them in for every open editor
+      return
+    }
+    for (const id of chunkIds) {
+      try {
+        const latest = await fetchLatest(id)
+        const chunk = document.value?.chunks.find((c) => c.id === id)
+        if (!latest || !chunk || streamId() != null) continue
+        const same = chunk.translationDraftNumber === latest.draftNumber && chunk.translation === latest.content
+        showLatest(chunk, latest)
+        if (!same) for (const fn of draftChangeListeners) fn(id, latest.content)
+      } catch { /* offline: the next look catches up */ }
+    }
+    computeOverview()
+  }
+
   async function pollRetranslation() {
     retranslateTimer = null
     if (disposed) return
@@ -345,9 +380,7 @@ export function useTranslation(
       const chunk = document.value?.chunks.find(c => c.id === id)
       if (!chunk || Date.now() > until) { awaitingDraft.delete(id); continue }
       try {
-        const res = await fetch(`/api/library/chunk/${id}/drafts`)
-        if (!res.ok) continue
-        const { latest } = await res.json() as { latest: { draftNumber: number; content: string; translator: string; dateLastModified: string | null } | null }
+        const latest = await fetchLatest(id)
         // the retranslation is an AI draft: a draft the user saved meanwhile is not it
         if (!latest || latest.draftNumber <= last || !/^(ai|mt):/.test(latest.translator)) continue
         const previous = currentDraftIndices.value[id] ?? chunk.availableTranslationDrafts.length
@@ -357,12 +390,7 @@ export function useTranslation(
           awaitingDraft.delete(id)
           continue
         }
-        addDraft(chunk, latest)
-        if (id in translations.value && !saveTimers.value[id] && focusedChunkId.value !== id) {
-          translations.value[id] = latest.content
-          currentDraftIndices.value[id] = chunk.availableTranslationDrafts.length
-          if (previous > 0) retranslated.value[id] = previous
-        }
+        if (showLatest(chunk, latest) && previous > 0) retranslated.value[id] = previous
         awaitingDraft.delete(id)
         for (const fn of draftChangeListeners) fn(id, latest.content)
       } catch { /* offline: try again next time */ }
@@ -418,6 +446,7 @@ export function useTranslation(
     settleSaves,
     resetTranslations,
     applyRoomDraft,
+    refreshDrafts,
     restoreError,
     startCompare,
     closeCompare,

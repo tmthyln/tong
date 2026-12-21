@@ -133,10 +133,10 @@ export async function headDraft(db: D1Database, chunkId: number, lineage: Readon
  * Draft numbers are per chunk across all streams. `parentId` defaults to the stream's current head (main's for main).
  */
 export async function insertNextDraft(env: { DB: D1Database }, chunkId: number, content: string, translator: string,
-  opts: { streamId?: number | null; parentId?: number | null; mergeParentId?: number | null } = {}): Promise<number> {
+  opts: { streamId?: number | null; parentId?: number | null; mergeParentId?: number | null; now?: string } = {}): Promise<number> {
   const streamId = opts.streamId ?? null
   const parentId = opts.parentId !== undefined ? opts.parentId : (await headDraft(env.DB, chunkId, [streamId]))?.id ?? null
-  const now = new Date().toISOString()
+  const now = opts.now ?? new Date().toISOString()
   const row = await env.DB.prepare(
     `INSERT INTO translation_chunk (text_chunk_id, content, translator, draft_number, date_created, date_last_modified,
        stream_id, parent_id, merge_parent_id)
@@ -176,7 +176,7 @@ export async function saveDraft(env: { DB: D1Database }, chunkId: number, conten
   // that was not written from the head (it must not replace what the head says)
   if (!own || fromOlderDraft || own.translator !== translator || opts.mergeParentId != null || opts.newDraft) {
     const draftNumber = await insertNextDraft(env, chunkId, content, translator, {
-      streamId, parentId: head?.id ?? null, mergeParentId: opts.mergeParentId ?? null,
+      streamId, parentId: head?.id ?? null, mergeParentId: opts.mergeParentId ?? null, now, // the date the caller is told
     })
     return { draftNumber, created: true, dateLastModified: now }
   }

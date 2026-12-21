@@ -79,6 +79,8 @@ interface StoredRow {
   targetHash: string
   alignment: Pick<TextAlignment, 'srcWords' | 'tgtWords' | 'links'>
   classification?: AlignmentClassification | null
+  /** Confirmed issues no translation agent has been given yet (found with no page open). */
+  unhandled?: number
 }
 
 /**
@@ -86,7 +88,9 @@ interface StoredRow {
  * per chunk, is what the judge sees). The translation side's marks are drawn by the editor (`setDraftSurface`).
  */
 export function useAlignmentView(document: Ref<Document | null>, translations: Ref<Record<number, string>>, active: Ref<boolean>,
-  isLatestDraft: (chunkId: number) => boolean = () => true) {
+  isLatestDraft: (chunkId: number) => boolean = () => true,
+  /** The server is writing or aligning this document's drafts: only what is on screen is aligned here meanwhile. */
+  leaveToServer: () => boolean = () => false) {
   const aligner = useAligner()
   const enabled = ref(readStored())
   const { userType } = useUser()
@@ -279,11 +283,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
           if (document.value?.id !== doc.id || !want || row.targetHash !== want.targetHash) continue
           if (!row.classification || pendingCount(row.classification) > 0) continue
           awaited.delete(row.chunkId)
-          stored.set(row.chunkId, row)
-          const e = byChunk.value.get(row.chunkId)
-          if (e && row.model === e.alignment.model && (await sha256Hex(e.src)) === row.sourceHash && (await sha256Hex(e.tgt)) === row.targetHash) {
-            await setEntry(row.chunkId, { ...e, classification: row.classification })
-          }
+          await applyRow(row)
         }
       } catch { /* offline: ask again */ }
     }
@@ -292,6 +292,34 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     scheduleIssueIndex()
     verdictTimer = awaited.size && !disposed ? setTimeout(pollVerdicts, VERDICT_POLL_MS) : null
     if (!awaited.size && on.value) void loadJudge()
+  }
+
+  /** A stored row as the server has it now: kept, and its classification shown when it is of the texts on screen. */
+  async function applyRow(row: StoredRow) {
+    stored.set(row.chunkId, row)
+    const e = byChunk.value.get(row.chunkId)
+    if (e && row.classification && row.model === e.alignment.model && (await sha256Hex(e.src)) === row.sourceHash && (await sha256Hex(e.tgt)) === row.targetHash) {
+      await setEntry(row.chunkId, { ...e, classification: row.classification })
+    }
+  }
+
+  /** Alignments of these chunks were stored or judged without this page: bring them in. */
+  async function refreshStored(chunkIds: number[]) {
+    const doc = document.value
+    if (!doc || !chunkIds.length) return
+    await loadStored(doc.id)
+    const res = await fetch(`/api/aligner/document/${doc.id}?chunks=${chunkIds.join(',')}`)
+    if (!res.ok || document.value?.id !== doc.id) return
+    let unhandled = false
+    for (const row of (await res.json()) as StoredRow[]) {
+      if (row.model !== MODEL_ID) continue
+      await applyRow(row)
+      if (on.value && visible.has(row.chunkId) && !isAligned(row.chunkId)) void ensure(row.chunkId)
+      if (row.classification && pendingCount(row.classification)) waitForVerdicts(row.chunkId, row.targetHash)
+      else if (row.unhandled) unhandled = true
+    }
+    scheduleIssueIndex()
+    if (unhandled) void judgeStored() // somebody is here now: their agent gets the confirmed issues
   }
 
   function forgetVerdicts() {
@@ -303,16 +331,17 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
 
   /**
    * Alignments are judged as they are stored; those of the document's current drafts that are not (stored before that was
-   * automatic, a failed run, the daily limit) are judged now.
+   * automatic, a failed run, the daily limit) are judged now. The same run gives this user's translation agent the
+   * confirmed issues nobody was there for (imports).
    */
   async function judgeStored() {
     const doc = document.value
-    if (!doc || !signedIn.value) return
+    if (!doc || !signedIn.value || leaveToServer()) return // the server judges what it aligns; asked again when it is done
     await loadStored(doc.id)
     const waiting: Array<[number, string]> = []
     for (const c of doc.chunks) {
       const row = stored.get(c.id)
-      if (!row?.classification || row.model !== MODEL_ID || awaited.has(c.id) || !pendingCount(row.classification)) continue
+      if (!row?.classification || row.model !== MODEL_ID || awaited.has(c.id) || !(pendingCount(row.classification) || row.unhandled)) continue
       if (row.targetHash === (await sha256Hex(c.translation ?? ''))) waiting.push([c.id, row.targetHash])
     }
     if (!waiting.length || document.value?.id !== doc.id) return
@@ -320,7 +349,13 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     try {
       const res = await fetch(`/api/aligner/document/${doc.id}/judge`, { method: 'POST' })
       // 409: a run over the document is under way; its verdicts are these chunks' too
-      if (res.ok || res.status === 409) for (const [id, th] of waiting) waitForVerdicts(id, th)
+      if (res.ok || res.status === 409) {
+        for (const [id, th] of waiting) {
+          const row = stored.get(id)
+          if (row) row.unhandled = 0
+          waitForVerdicts(id, th)
+        }
+      }
       else judgeError.value = ((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`
     } catch (e) {
       judgeError.value = e instanceof Error ? e.message : String(e)
@@ -390,7 +425,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
    */
   async function alignAndStore(id: number, tgt: string) {
     const doc = document.value
-    if (!doc || !signedIn.value || aligner.status.value === 'error' || !isLatestDraft(id)) return
+    if (!doc || !signedIn.value || aligner.status.value === 'error' || !isLatestDraft(id) || leaveToServer()) return
     const src = sourceEl(id)?.textContent ?? '' // the rendered source (the grid renders in every mode), as the view hashes it
     if (!src.trim() || !tgt.trim()) return
     latestDraft.set(id, tgt)
@@ -439,7 +474,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     void judgeStored()
     for (const c of doc.chunks) {
       for (;;) {
-        if (gen !== passGen || document.value?.id !== doc.id || aligner.status.value === 'error') return
+        // left to the server: the page asks again when it has finished
+        if (gen !== passGen || document.value?.id !== doc.id || aligner.status.value === 'error' || leaveToServer()) return
         try {
           // the stored draft (unsaved edits are aligned once they are saved: onDraftChanged)
           const draft = c.translation
@@ -832,6 +868,9 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     repaintAlignment: () => { paintClassification(); paintSelection(); paintEntityCounterparts() },
     registerAlignmentSource: registerSource,
     alignInBackground,
+    /** Align what is still missing (the server has finished with this document). */
+    alignDocument,
+    refreshStoredAlignments: refreshStored,
     highlightSourceCounterparts,
   }
 }

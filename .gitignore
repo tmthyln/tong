@@ -71,3 +71,5 @@ eval/agent-proactive/data/
 eval/agent-proactive/results/
 eval/alignment-gate/data/
 eval/alignment-gate/results/
+# Aligner container: bundled service + model files (container-aligner/build.sh)
+container-aligner/build/

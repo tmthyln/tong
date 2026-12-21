@@ -9,6 +9,7 @@ interface __BaseEnv_Env {
 	AI: Ai;
 	LEXICON: DurableObjectNamespace<import("./server/index").Lexicon>;
 	UMAP_CONTAINER: DurableObjectNamespace<import("./server/index").UmapContainer>;
+	ALIGNER_CONTAINER: DurableObjectNamespace<import("./server/index").AlignerContainer>;
 	TRANSLATION_AGENT: DurableObjectNamespace<import("./server/index").TranslationAgent>;
 	TRANSLATION_ROOM: DurableObjectNamespace<import("./server/index").TranslationRoom>;
 	INGEST_DOCUMENT_WORKFLOW: Workflow<Parameters<import("./server/index").IngestDocumentWorkflow['run']>[0]['payload']>;
@@ -16,13 +17,14 @@ interface __BaseEnv_Env {
 	REFRESH_CHAR_IDS_WORKFLOW: Workflow<Parameters<import("./server/index").RefreshCharIdsWorkflow['run']>[0]['payload']>;
 	REFRESH_CHAR_DATA_WORKFLOW: Workflow<Parameters<import("./server/index").RefreshCharDataWorkflow['run']>[0]['payload']>;
 	REFRESH_DICTIONARY_VECTORS_WORKFLOW: Workflow<Parameters<import("./server/index").RefreshDictionaryVectorsWorkflow['run']>[0]['payload']>;
+	ALIGN_DOCUMENT_WORKFLOW: Workflow<Parameters<import("./server/index").AlignDocumentWorkflow['run']>[0]['payload']>;
 	JUDGE_ALIGNMENT_WORKFLOW: Workflow<Parameters<import("./server/index").JudgeAlignmentWorkflow['run']>[0]['payload']>;
 	GENERATE_WIKI_WORKFLOW: Workflow<Parameters<import("./server/index").GenerateWikiWorkflow['run']>[0]['payload']>;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {
 		mainModule: typeof import("./server/index");
-		durableNamespaces: "Lexicon" | "UmapContainer" | "TranslationAgent" | "TranslationRoom";
+		durableNamespaces: "Lexicon" | "UmapContainer" | "AlignerContainer" | "TranslationAgent" | "TranslationRoom";
 	}
 	interface Env extends __BaseEnv_Env {}
 }

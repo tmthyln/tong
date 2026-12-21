@@ -2,7 +2,7 @@
 import { ref, onMounted, onBeforeUnmount, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useLocalStorage } from '@vueuse/core'
-import { marked } from 'marked'
+import { renderChunkHtml } from '../../shared/translation/render-chunk'
 import DefinePopup from '../components/dictionary/DefinePopup.vue'
 import { useUser } from '../composables/useUser'
 import { useTranslation, translatorLabel, type LiveRoom } from '../composables/useTranslation'
@@ -10,6 +10,7 @@ import { useSelectionToolbar } from '../composables/useSelectionToolbar'
 import { useTranslationAgent } from '../composables/useTranslationAgent'
 import { useAlignmentView } from '../composables/useAlignmentView'
 import { useTranslationRoom } from '../composables/useTranslationRoom'
+import { isRunning, useBackgroundWork } from '../composables/useBackgroundWork'
 import { useProposals, type MergeInput } from '../composables/useProposals'
 import ProposalCard from '../components/translation/ProposalCard.vue'
 import CommentThreadCard from '../components/translation/CommentThreadCard.vue'
@@ -198,23 +199,9 @@ function renderChunk(chunk: Chunk): string {
     )
     .sort((a, b) => a.startIndex - b.startIndex)
 
-  if (entities.length === 0) {
-    return marked(chunk.content) as string
-  }
-
-  // Build content with entity underline spans inserted
-  // Process from end to start to preserve indices
-  let content = chunk.content
-  for (let i = entities.length - 1; i >= 0; i--) {
-    const e = entities[i]!
-    const tooltip = e.label ? `${e.entityType}: ${e.label}` : e.entityType
-    const before = content.slice(0, e.startIndex)
-    const text = content.slice(e.startIndex, e.endIndex)
-    const after = content.slice(e.endIndex)
-    content = `${before}<span class="entity-underline" data-entity-id="${e.id}" title="${tooltip.replace(/"/g, '&quot;')}">${text}</span>${after}`
-  }
-
-  return marked(content) as string
+  return renderChunkHtml(chunk.content, entities.map((e) => ({
+    start: e.startIndex, end: e.endIndex, id: e.id, title: e.label ? `${e.entityType}: ${e.label}` : e.entityType,
+  })))
 }
 
 // ── Scrollbar overview ────────────────────────────────────────────────────────
@@ -294,6 +281,7 @@ const {
   startCompare,
   closeCompare,
   onDraftChanged,
+  refreshDrafts,
   shownDraftMeta,
   restoreDraft,
   retranslating,
@@ -663,13 +651,15 @@ const {
   judgeStored,
   loadJudge,
   alignInBackground,
+  alignDocument,
+  refreshStoredAlignments,
   alignmentMarks,
   setAlignmentMark,
   documentIssues,
   goToIssue,
   flashIssue,
   highlightSourceCounterparts,
-} = useAlignmentView(document, translations, translationMode, () => currentStream.value == null)
+} = useAlignmentView(document, translations, translationMode, () => currentStream.value == null, () => serverAtWork())
 watch(editorRef, (ed) => setDraftSurface(ed?.surface ?? null))
 // A clicked entity's mentions are highlighted in the source: highlight their counterparts in the drafts too.
 watch([activeEntityId, activeParentId], async () => {
@@ -718,18 +708,46 @@ const translationNotReady = computed(
   () => enrichments.value !== null && isTranslationNotReady(enrichments.value)
 )
 
-async function fetchEnrichments() {
-  const id = route.params.id
-  if (!id) return
-  try {
-    const response = await fetch(`/api/library/document/${id}/enrichments`)
-    if (response.ok) {
-      const data = await response.json()
-      enrichments.value = data.enrichments
-    }
-  } catch {
-    // non-critical — fail silently
+// ── Work done in the background ───────────────────────────────────────────────
+
+/**
+ * An import, a retranslation or the server's aligner may change the document while this page is open or in the
+ * background: what changed is brought in, without reloading and without touching the passage being edited.
+ */
+const { runs: backgroundRuns } = useBackgroundWork(computed(() => document.value?.id ?? null), {
+  shownDrafts: () => (currentStream.value ? null
+    : Object.fromEntries((document.value?.chunks ?? []).map((c) => [c.id, `${c.translationDraftNumber ?? ''}@${c.translationDateLastModified ?? ''}`]))),
+  onRuns: (runs) => { enrichments.value = runs },
+  onContent: refreshContent,
+  onDrafts: refreshDrafts,
+  onAlignments: refreshStoredAlignments,
+})
+/** Drafts are being written or aligned on the server. */
+function serverAtWork() {
+  return ['alignment', 'initial_translation', 'initial_translation_refinement'].some((kind) => isRunning(backgroundRuns.value, kind))
+}
+watch(serverAtWork, (busy, was) => { if (was && !busy) void alignDocument() })
+
+/** Entities and relationships as they are now; the whole document when its passages changed (opened during its import). */
+async function refreshContent() {
+  const cur = document.value
+  if (!cur) return
+  const stream = requestedStreamId()
+  const response = await fetch(`/api/library/document/${cur.id}${stream != null ? `?stream=${stream}` : ''}`)
+  if (!response.ok) return
+  const next = await response.json() as Document
+  if (document.value !== cur) return
+  const byId = new Map(next.chunks.map((c) => [c.id, c]))
+  if (next.chunks.length !== cur.chunks.length || cur.chunks.some((c) => !byId.has(c.id))) {
+    document.value = next
+    return
   }
+  cur.entities = next.entities
+  cur.relationships = next.relationships
+  cur.chunkRelationships = next.chunkRelationships
+  for (const c of cur.chunks) c.entities = byId.get(c.id)!.entities
+  await nextTick()
+  repaintAlignment() // the source passages were rendered again
 }
 
 // ── Document fetch ────────────────────────────────────────────────────────────
@@ -890,7 +908,6 @@ onMounted(() => {
   fetchDocument()
   void loadStreams()
   fetchSimilarDocs()
-  fetchEnrichments()
 })
 
 // pending edits are saved before useTranslation's own unmount clears their timers

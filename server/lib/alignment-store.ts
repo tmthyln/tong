@@ -71,6 +71,34 @@ export async function classifyRow(db: D1Database, row: AlignmentRow, prev: Align
   return oldInp ? reclassify(inp, old, oldInp) : reclassify(inp, null)
 }
 
+/**
+ * Store (replace) a chunk's alignment for a model, classified, keeping the verdicts on sentences that did not change.
+ * Null when there is no such chunk.
+ */
+export async function storeAlignment(db: D1Database, chunkId: number, a: {
+  model: string; sourceText: string; targetText: string; alignment: { srcWords: unknown[]; tgtWords: unknown[]; links: unknown[] }
+}): Promise<{ row: AlignmentRow; classification: AlignmentClassification | null } | null> {
+  const [sh, th] = await Promise.all([sha256Hex(a.sourceText), sha256Hex(a.targetText)])
+  const prev = await db.prepare('SELECT * FROM chunk_alignment WHERE text_chunk_id = ? AND model = ?')
+    .bind(chunkId, a.model).first<AlignmentRow>()
+  const row: AlignmentRow = {
+    text_chunk_id: chunkId, model: a.model, source_hash: sh, target_hash: th,
+    alignment: JSON.stringify({ srcWords: a.alignment.srcWords, tgtWords: a.alignment.tgtWords, links: a.alignment.links }),
+    source_text: a.sourceText, target_text: a.targetText, classification: null, followed_up: prev?.followed_up ?? null,
+  }
+  const classification = await classifyRow(db, row, prev)
+  row.classification = classification ? JSON.stringify(classification) : null
+  const { meta } = await db.prepare(
+    `INSERT INTO chunk_alignment (text_chunk_id, model, source_hash, target_hash, alignment, date_created, source_text, target_text, classification, followed_up)
+     SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM text_chunk WHERE id = ?
+     ON CONFLICT (text_chunk_id, model) DO UPDATE SET
+       source_hash = excluded.source_hash, target_hash = excluded.target_hash, alignment = excluded.alignment,
+       date_created = excluded.date_created, source_text = excluded.source_text, target_text = excluded.target_text,
+       classification = excluded.classification`,
+  ).bind(a.model, sh, th, row.alignment, new Date().toISOString(), a.sourceText, a.targetText, row.classification, row.followed_up, chunkId).run()
+  return meta.changes ? { row, classification } : null
+}
+
 /** Whether the alignment is of the chunk's current shared translation: the only one worth judging. */
 export async function isCurrentDraft(db: D1Database, row: AlignmentRow): Promise<boolean> {
   return (await headDraft(db, row.text_chunk_id, [null]))?.content === row.target_text
@@ -97,14 +125,15 @@ export const parseKeys = (s: string | null | undefined) => JSON.parse(s ?? '[]')
 /**
  * An alignment was just stored: start judging it (JudgeAlignmentWorkflow), unless nothing is pending or the document's
  * daily cap is reached. The instance id is derived from what is pending, so two open tabs storing the same alignment
- * start one run; the hour lets a failed run be tried again later.
+ * start one run; the hour lets a failed run be tried again later. With no user (aligned on the server, no page open) the
+ * confirmed issues wait for whoever opens the document next.
  */
-export async function startChunkJudgement(env: Env, row: AlignmentRow, c: AlignmentClassification | null, userId: string, at = new Date()): Promise<boolean> {
+export async function startChunkJudgement(env: Env, row: AlignmentRow, c: AlignmentClassification | null, userId: string | null, at = new Date()): Promise<boolean> {
   const followed = parseKeys(row.followed_up)
-  if (!needsJudging(c, followed)) return false
+  if (!c || !needsJudging(c, followed) || (userId == null && !pendingCount(c))) return false
   const doc = await env.DB.prepare('SELECT source_document_id AS id FROM text_chunk WHERE id = ?').bind(row.text_chunk_id).first<{ id: number }>()
   if (!doc || (await spentToday(env.DB, doc.id, at)) >= JUDGE_CAP_USD) return false
-  const work = JSON.stringify([row.source_hash, row.target_hash, pendingJudgements(c!), newIssues(c, followed).map(issueKey)])
+  const work = JSON.stringify([row.source_hash, row.target_hash, pendingJudgements(c), newIssues(c, followed).map(issueKey)])
   const id = `chunk-${row.text_chunk_id}-${at.toISOString().slice(0, 13)}-${(await sha256Hex(work)).slice(0, 24)}`
   try {
     await env.JUDGE_ALIGNMENT_WORKFLOW.create({

@@ -16,7 +16,9 @@ export interface OrtBackendOptions {
   vocabMap: Int32Array           // original id -> pruned id
   config: AlignerConfig
   tokenize: TokenizeFn
-  executionProviders: string[]   // e.g. ['webgpu'] or ['wasm']
+  executionProviders: string[]   // e.g. ['webgpu'] or ['wasm']; ['cpu'] on onnxruntime-node
+  headExecutionProviders?: string[]
+  threads?: number               // onnxruntime-node only (the web builds take theirs from ort.env)
 }
 
 export interface OrtBackend extends AlignerBackend {
@@ -24,12 +26,12 @@ export interface OrtBackend extends AlignerBackend {
 }
 
 export async function createOrtBackend(ort: Ort, o: OrtBackendOptions): Promise<OrtBackend> {
-  const opts = { executionProviders: o.executionProviders, graphOptimizationLevel: 'all' as const }
+  const opts = { executionProviders: o.executionProviders, graphOptimizationLevel: 'all' as const, ...(o.threads ? { intraOpNumThreads: o.threads } : {}) }
   const create = (m: Uint8Array | string) =>
     typeof m === 'string' ? ort.InferenceSession.create(m, opts) : ort.InferenceSession.create(m, opts)
   const encoder = await create(o.encoder)
   // The head is small, top-k/scatter heavy: CPU (WASM) everywhere avoids GPU round trips per op.
-  const head = await ort.InferenceSession.create(o.head as Uint8Array, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' })
+  const head = await ort.InferenceSession.create(o.head as Uint8Array, { ...opts, executionProviders: o.headExecutionProviders ?? ['wasm'] })
   const { pad_id: padId, unk_id: unkId } = o.config
   const remap = (id: number) => (id >= 0 && id < o.vocabMap.length ? o.vocabMap[id]! : unkId)
 

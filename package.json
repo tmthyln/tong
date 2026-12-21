@@ -4,7 +4,10 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
+		"build:aligner-service": "esbuild container-aligner/server.ts --bundle --platform=node --format=esm --external:onnxruntime-node --log-level=warning --outfile=container-aligner/build/server.mjs",
+		"predev": "npm run build:aligner-service",
 		"dev": "vite",
+		"prebuild": "npm run build:aligner-service",
 		"build": "run-p type-check \"build-only {@}\" --",
 		"preview": "npm run build && wrangler dev",
 		"build-only": "vite build",

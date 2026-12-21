@@ -4,10 +4,9 @@
  */
 import { MODEL_PATH, ORT_PATH, type AlignerConfig } from './config'
 import { createOrtBackend, type OrtBackend } from './ort-backend'
-import { alignWords } from './pipeline'
+import { alignText } from './pipeline'
 import { loadTokenizer } from './tokenizer'
 import type { AlignRequest, WorkerMessage, WorkerReply } from './protocol'
-import { segmentWords } from './words'
 
 const ctx = self as unknown as { postMessage(m: WorkerReply): void; onmessage: ((e: MessageEvent<WorkerMessage>) => void) | null }
 const FILES = `/api/aligner/files/${MODEL_PATH}`
@@ -91,20 +90,8 @@ function init(requestedThreads?: number) {
 async function align(req: AlignRequest) {
   const { cfg, backend, device, batch } = await init()
   const t0 = performance.now()
-  const src = segmentWords(req.src, req.srcLang)
-  const tgt = segmentWords(req.tgt, req.tgtLang)
-  const r = await alignWords(cfg, backend, src.map((w) => w.text), tgt.map((w) => w.text), batch)
-  const nT = tgt.length
-  ctx.postMessage({
-    type: 'result', id: req.id,
-    result: {
-      model: `${cfg.model}-${cfg.variant}`,
-      srcWords: src.map((w) => [w.start, w.end]),
-      tgtWords: tgt.map((w) => [w.start, w.end]),
-      links: r.links.map(([i, j]) => [i, j, Math.round(Math.max(r.F[i * nT + j]!, r.B[i * nT + j]!) * 1000) / 1000]),
-      device, prompts: r.prompts, ms: Math.round(performance.now() - t0),
-    },
-  })
+  const result = await alignText(cfg, backend, req, batch)
+  ctx.postMessage({ type: 'result', id: req.id, result: { ...result, device, ms: Math.round(performance.now() - t0) } })
 }
 
 ctx.onmessage = (e) => {

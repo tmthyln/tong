@@ -30,6 +30,7 @@ enabled = true
 bindings = [
   { name = "LEXICON", class_name = "Lexicon" },
   { name = "UMAP_CONTAINER", class_name = "UmapContainer" },
+  { name = "ALIGNER_CONTAINER", class_name = "AlignerContainer" },
   { name = "TRANSLATION_AGENT", class_name = "TranslationAgent" },
   { name = "TRANSLATION_ROOM", class_name = "TranslationRoom" }
 ]
@@ -50,11 +51,23 @@ new_sqlite_classes = ["TranslationAgent"]
 tag = "v4"
 new_sqlite_classes = ["TranslationRoom"]
 
+[[migrations]]
+tag = "v5"
+new_sqlite_classes = ["AlignerContainer"]
+
 [[containers]]
 class_name = "UmapContainer"
 image = "./container/Dockerfile"
 max_instances = 3
 instance_type = "basic"
+
+# Word aligner for drafts that land with no page open (container-aligner/README.md: sizes and benchmarks). max_instances =
+# ALIGNER_SLOTS in server/lib/server-aligner.ts.
+[[containers]]
+class_name = "AlignerContainer"
+image = "./container-aligner/Dockerfile"
+max_instances = 4
+instance_type = { vcpu = 2, memory_mib = 6144, disk_mb = 4000 }
 
 [[d1_databases]]
 binding = "DB"
@@ -95,7 +108,13 @@ name = "refresh-dictionary-vectors"
 binding = "REFRESH_DICTIONARY_VECTORS_WORKFLOW"
 class_name = "RefreshDictionaryVectorsWorkflow"
 
-# On-demand clef mistranslation judge over a document's stored word alignments (server/workflows/judge-alignment.ts)
+# Word alignment on the server after an import or a background retranslation (server/workflows/align-document.ts)
+[[workflows]]
+name = "align-document"
+binding = "ALIGN_DOCUMENT_WORKFLOW"
+class_name = "AlignDocumentWorkflow"
+
+# Decision model over stored word alignments, started as they are stored (server/workflows/judge-alignment.ts)
 [[workflows]]
 name = "judge-alignment"
 binding = "JUDGE_ALIGNMENT_WORKFLOW"

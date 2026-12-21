@@ -20,7 +20,8 @@ import { validatedIssues } from '../../shared/alignment/judgement'
 
 export interface JudgeAlignmentParams {
   documentId: number
-  userId: string
+  /** Whose translation agent gets the confirmed issues; null = nobody yet (they are handed over when the document is opened). */
+  userId: string | null
   /** The chunks to judge; absent = every stored alignment of the document. */
   chunkIds?: number[]
   /** The enrichment run to record the outcome in (document runs only). */
@@ -63,7 +64,7 @@ export class JudgeAlignmentWorkflow extends WorkflowEntrypoint<Env, JudgeAlignme
         try {
           const r = await step.do(`judge-chunk-${ch.id}`, RETRIES, () => this.judgeChunk(documentId, ch.id, ch.model, capUsd, judge))
           results.push(r)
-          if (r.issues) await step.do(`follow-up-${ch.id}`, RETRIES, () => this.followUp(documentId, ch.id, ch.model, userId))
+          if (r.issues && userId) await step.do(`follow-up-${ch.id}`, RETRIES, () => this.followUp(documentId, ch.id, ch.model, userId))
           if (r.truncated) break
         } catch (err) {
           // one chunk's failure must not leave the rest of the document unjudged; it stays pending and is tried again

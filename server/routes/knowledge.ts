@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { getUserId, userType } from '../lib/auth'
 import { retranslateChunkWithTermPreferences } from '../lib/translation'
+import { startAlignment } from '../lib/server-aligner'
 import {
   createEntityFromText,
   deleteEntityCascade,
@@ -268,7 +269,7 @@ knowledgeRoutes.patch('/entity/:id/preferred-translation', async (c) => {
   if (queued.length > 0) {
     const preferredTerms = [{ text: termText, translation: preferredTranslation }]
     c.executionCtx.waitUntil(
-      Promise.all(
+      Promise.allSettled(
         chunkIds.map(async (chunkId) => {
           const row = await c.env.DB
             .prepare('SELECT content FROM text_chunk WHERE id = ?')
@@ -277,7 +278,10 @@ knowledgeRoutes.patch('/entity/:id/preferred-translation', async (c) => {
           if (!row) return
           await retranslateChunkWithTermPreferences(chunkId, documentId!, row.content, preferredTerms, c.env)
         })
-      )
+      ).then((results) => {
+        for (const r of results) if (r.status === 'rejected') console.error('[retranslate]', r.reason)
+        return startAlignment(c.env, { documentId: documentId!, chunkIds, userId, reason: 'retranslation' })
+      })
     )
   }
 

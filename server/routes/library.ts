@@ -1165,6 +1165,50 @@ libraryRoutes.post('/reembed', async (c) => {
   })
 })
 
+/** A run this old that never finished is not running any more (its workflow died, e.g. with the dev server). */
+const RUN_STALE_MS = 60 * 60_000
+
+// GET /api/library/document/:id/changes — what the document has now, as versions to compare: per chunk its current shared
+// draft and its stored alignment, its content (chunks, entities, relationships), and the latest run of each kind of
+// background work. How an open page notices work done without it (src/composables/useBackgroundWork.ts).
+libraryRoutes.get('/document/:id/changes', async (c) => {
+  const id = parseInt(c.req.param('id'), 10)
+  if (isNaN(id)) return c.json({ error: 'Invalid document ID' }, 400)
+  const db = c.env.DB
+  const [drafts, alignments, content, runs] = await Promise.all([
+    db.prepare(
+      `SELECT d.text_chunk_id AS chunk, MAX(d.draft_number) AS n, d.date_last_modified AS at
+       FROM translation_chunk d JOIN text_chunk t ON t.id = d.text_chunk_id
+       WHERE t.source_document_id = ? AND d.stream_id IS NULL GROUP BY d.text_chunk_id`, // with MAX, `at` is that draft's
+    ).bind(id).all<{ chunk: number; n: number; at: string | null }>(),
+    db.prepare(
+      `SELECT a.text_chunk_id AS chunk, substr(a.target_hash, 1, 16) AS target, length(a.classification) AS size,
+              json_extract(a.classification, '$.judged.at') AS judged
+       FROM chunk_alignment a JOIN text_chunk t ON t.id = a.text_chunk_id WHERE t.source_document_id = ?`,
+    ).bind(id).all<{ chunk: number; target: string; size: number | null; judged: string | null }>(),
+    db.prepare(
+      `SELECT (SELECT COUNT(*) || '.' || COALESCE(MAX(id), 0) FROM text_chunk WHERE source_document_id = ?1) || ' ' ||
+              (SELECT COUNT(*) || '.' || COALESCE(MAX(id), 0) || '.' || COALESCE(MAX(preferred_translation_date), '') FROM extracted_entity
+               WHERE source_document_id = ?1 OR source_chunk_id IN (SELECT id FROM text_chunk WHERE source_document_id = ?1)) || ' ' ||
+              (SELECT COUNT(*) || '.' || COALESCE(MAX(id), 0) FROM extracted_relationship WHERE source_document_id = ?1) AS v`,
+    ).bind(id).first<{ v: string }>(),
+    db.prepare('SELECT kind, status, started_at FROM document_enrichment_run WHERE document_id = ? ORDER BY started_at DESC, id DESC')
+      .bind(id).all<{ kind: string; status: string; started_at: string }>(),
+  ])
+  const latest = new Map<string, { kind: string; status: string }>()
+  for (const r of runs.results) {
+    if (latest.has(r.kind)) continue
+    const stale = r.status === 'in_progress' && Date.now() - Date.parse(r.started_at) > RUN_STALE_MS
+    latest.set(r.kind, { kind: r.kind, status: stale ? 'stale' : r.status })
+  }
+  return c.json({
+    drafts: Object.fromEntries(drafts.results.map((r) => [r.chunk, `${r.n}@${r.at ?? ''}`])),
+    alignments: Object.fromEntries(alignments.results.map((r) => [r.chunk, `${r.target}:${r.size ?? 0}:${r.judged ?? ''}`])),
+    content: content?.v ?? '',
+    runs: [...latest.values()],
+  })
+})
+
 libraryRoutes.get('/document/:id/enrichments', async (c) => {
   const id = parseInt(c.req.param('id'), 10)
   if (isNaN(id)) return c.json({ error: 'Invalid document ID' }, 400)

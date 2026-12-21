@@ -261,6 +261,21 @@ describe('drafts written in the background are reported too, so they get aligned
     expect(changes).toEqual([[7, 'retranslated']])
   })
 
+  it('drafts another session wrote, shown unless the user is working on that passage', async () => {
+    const { t, document, changes } = open()
+    await nextTick()
+    t.focusedChunkId.value = 8
+    vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({
+      latest: { draftNumber: 2, content: 'imported', translator: 'ai:gemma4', dateLastModified: 'x' },
+    })))
+    await t.refreshDrafts([7, 8])
+    expect(t.translations.value).toMatchObject({ 7: 'imported', 8: 'I have a book' })
+    expect(document.value!.chunks.map((c) => c.translationDraftNumber)).toEqual([2, 2])
+    expect(changes).toEqual([[7, 'imported'], [8, 'imported']])
+    await t.refreshDrafts([7]) // nothing new: not reported again
+    expect(changes).toHaveLength(2)
+  })
+
   it('a draft the live room brought in, as well as one it saved', async () => {
     const { t, changes } = open()
     await nextTick()

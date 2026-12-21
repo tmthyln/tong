@@ -395,6 +395,35 @@ describe('verdicts', () => {
   })
 })
 
+describe('work done on the server', () => {
+  const issue: AlignmentIssue = { kind: 'number', src: [0], tgt: [0], message: '“三” rendered as “two”', verdict: { real: true, p: 0.98, by: 'glide' } }
+  const confirmed: AlignmentClassification = { version: 1, groups: [], issues: [issue] }
+
+  it('leaves unaligned drafts to the server while it is at work, and catches up when asked afterwards', async () => {
+    let busy = true
+    const document = ref<Document | null>(makeDoc([{ id: 1, src: '一', translation: 'one' }]))
+    const { result: view, unmount } = mountComposable(() => useAlignmentView(document, ref({}), ref(false), undefined, () => busy))
+    mounted.push(unmount)
+    runIdle()
+    await settle()
+    expect(fake.calls).toHaveLength(0)
+    busy = false
+    await view.alignDocument()
+    expect(fake.calls).toHaveLength(1)
+  })
+
+  it('brings in alignments stored without the page, and has unhandled issues given to this user\'s agent', async () => {
+    storage.set('tong.alignmentView', '1')
+    const { view } = open(makeDoc([{ id: 1, src: '三本书', translation: 'two books' }]), { translations: { 1: 'two books' }, active: true })
+    await settle()
+    expect(view.documentIssues.value).toEqual([])
+    storedRows = [{ ...(await storedRow(1, '三本书', 'two books')), classification: confirmed, unhandled: 1 } as StoredRow]
+    await view.refreshStoredAlignments([1])
+    await vi.waitFor(() => expect(view.documentIssues.value.map((d) => d.issue.message)).toEqual([issue.message]), { timeout: 3000 })
+    await vi.waitFor(() => expect(judgeRequests).toHaveLength(1))
+  })
+})
+
 describe('alignment marks', () => {
   it('show issues and gaps by default, and remember what the user turns off', () => {
     const { view } = open(makeDoc([]))

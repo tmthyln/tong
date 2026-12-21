@@ -25,6 +25,7 @@ import {
 } from '../lib/relationship-extraction'
 import { anchorRelations } from '../lib/relationship-anchoring'
 import type { EdgeTypeInput, ExtractedRelationship } from '../lib/relationship-extraction'
+import { startAlignment } from '../lib/server-aligner'
 import { resolveDocumentCoreference, COREFERENCE_MODEL } from '../lib/coreference'
 import {
   startEnrichmentRun,
@@ -795,6 +796,12 @@ export class IngestDocumentWorkflow extends WorkflowEntrypoint<Env, IngestDocume
           chunks_revised: revisionResults.length,
         })
       }
+    })
+
+    // Align the drafts (and have them judged) without waiting for somebody to open the document. Its own workflow: a
+    // failure there is not the import's.
+    await step.do('start-alignment', async () => {
+      await startAlignment(this.env, { documentId, reason: 'import' })
     })
 
     return { documentId, chunkCount: chunkIds.length }

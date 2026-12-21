@@ -20,7 +20,7 @@ export interface TextAlignment {
   srcWords: Array<[number, number]>
   tgtWords: Array<[number, number]>
   links: Array<[number, number, number]>
-  device?: 'webgpu' | 'wasm'
+  device?: 'webgpu' | 'wasm' | 'cpu'
   prompts?: number
   ms?: number
 }
