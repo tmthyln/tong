@@ -40,7 +40,25 @@ export interface DraftEvent {
   source: 'checkpoint' | 'd1'
 }
 
-export interface RoomSnapshot { saved: Array<[number, SavedPassage]> }
+/** Text a person left in a passage before someone else changed it, not saved yet. */
+interface Layer { author: string; text: string }
+
+/**
+ * What the room must remember with its Yjs state (stored together): what D1 has, and who wrote what is not saved yet —
+ * without that, edits pending when the Durable Object restarts would have no author and never be saved.
+ */
+export interface RoomSnapshot {
+  saved: Array<[number, SavedPassage]>
+  touched?: Array<[number, string]>
+  layers?: Array<[number, Layer[]]>
+  diverged?: number[]
+}
+
+/** The result of putting text into a passage: whether it was applied, and every draft written on the way. */
+export interface ApplyResult { ok: boolean; events: DraftEvent[] }
+
+/** Changes of hand kept per passage between checkpoints (beyond that, the last writer's draft takes the rest). */
+const MAX_LAYERS = 4
 
 /** An origin that is not a person's connection: the room itself or an automated writer. */
 export const ROOM_ORIGIN = 'room'
@@ -58,9 +76,16 @@ export class RoomCore {
   stream: TranslationStream | null = null
   private chunkIds: number[] = []
   readonly saved = new Map<number, SavedPassage>()
-  /** Passages changed since their last checkpoint → who changed them (the last writer wins). */
+  /** Passages changed since their last checkpoint → who changed them last. */
   readonly touched = new Map<number, string>()
-  private checkpointing: Promise<void> = Promise.resolve()
+  /** Earlier authors' versions of those passages, oldest first: saved before the last writer's, as their own drafts. */
+  private readonly layers = new Map<number, Layer[]>()
+  /** Passages edited while D1 got a newer draft: their next draft is a new one, never an overwrite of that draft. */
+  private readonly diverged = new Set<number>()
+  /** Every passage's text after the last change (what it was before the next one). */
+  private current = new Map<number, string>()
+  /** Everything that reads or writes D1 runs one at a time, in order. */
+  private queue: Promise<unknown> = Promise.resolve()
 
   constructor(private env: Env, documentId: number, private streamId: number | null, doc = new Y.Doc(),
     private authorOf: (origin: unknown) => string | null = () => null) {
@@ -84,13 +109,19 @@ export class RoomCore {
     if (stored) {
       Y.applyUpdate(this.doc, stored.update, ROOM_ORIGIN)
       for (const [id, p] of stored.snapshot.saved) this.saved.set(id, p)
+      for (const [id, a] of stored.snapshot.touched ?? []) this.touched.set(id, a)
+      for (const [id, l] of stored.snapshot.layers ?? []) this.layers.set(id, l)
+      for (const id of stored.snapshot.diverged ?? []) this.diverged.add(id)
       if (this.boundariesOk()) {
-        await this.syncFromD1()
+        await this.syncNow()
         return
       }
       console.warn(`[room] ${roomName(this.documentId, this.streamId)}: stored state does not match the document; rebuilding`)
       this.doc.transact(() => this.text.delete(0, this.text.length), ROOM_ORIGIN)
       this.saved.clear()
+      this.touched.clear()
+      this.layers.clear()
+      this.diverged.clear()
     }
     const heads = await this.heads()
     this.doc.transact(() => {
@@ -103,7 +134,7 @@ export class RoomCore {
   }
 
   snapshot(): RoomSnapshot {
-    return { saved: [...this.saved] }
+    return { saved: [...this.saved], touched: [...this.touched], layers: [...this.layers], diverged: [...this.diverged] }
   }
 
   /** The passages carry exactly the document's chunk ids, in order. */
@@ -127,23 +158,28 @@ export class RoomCore {
   }
 
   /** Note which passages a change touched, and who made it (changes by the room itself are not authored). */
-  private onChange(event: Y.YTextEvent, tr: Y.Transaction) {
+  private onChange(_event: Y.YTextEvent, tr: Y.Transaction) {
+    const before = this.current
+    this.current = new Map(passagesOf(this.text.toString()).map((p) => [p.chunkId, p.text]))
     const author = tr.origin === ROOM_ORIGIN ? null : typeof tr.origin === 'string' ? tr.origin : this.authorOf(tr.origin)
     if (!author) return
-    const passages = passagesOf(this.text.toString())
-    const hit = (pos: number) => {
-      for (const p of passages) if (pos >= p.from && pos <= p.to) this.touched.set(p.chunkId, author)
+    for (const [id, text] of this.current) {
+      const was = before.get(id)
+      if (was === undefined || was === text) continue
+      const prev = this.touched.get(id)
+      if (prev && prev !== author && was !== this.saved.get(id)?.text) {
+        const layers = this.layers.get(id) ?? []
+        if (layers.length < MAX_LAYERS) this.layers.set(id, [...layers, { author: prev, text: was }])
+      }
+      this.touched.set(id, author)
     }
-    let pos = 0
-    for (const op of event.delta) {
-      if (op.retain) pos += op.retain
-      else if (op.insert != null) {
-        const len = typeof op.insert === 'string' ? op.insert.length : 1
-        hit(pos)
-        hit(pos + len)
-        pos += len
-      } else if (op.delete) hit(pos)
-    }
+  }
+
+  /** Run `fn` after everything queued before it (reads and writes of D1 must not interleave). */
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn)
+    this.queue = run.then(() => undefined, () => undefined)
+    return run
   }
 
   /** Replace one passage's text (smallest edit, so carets elsewhere stay put), as `origin`. */
@@ -165,63 +201,90 @@ export class RoomCore {
     return true
   }
 
-  /**
-   * Write every passage changed since its last checkpoint as a draft, by whoever changed it. Runs one at a time; a
-   * passage edited again while it is being saved stays touched for the next checkpoint.
-   */
-  checkpoint(): Promise<DraftEvent[]> {
-    const run = this.checkpointing.then(() => this.checkpointNow())
-    this.checkpointing = run.then(() => undefined, () => undefined)
-    return run
+  /** Forget a passage's pending edits (they are saved, or undone). */
+  private settle(chunkId: number) {
+    this.touched.delete(chunkId)
+    this.layers.delete(chunkId)
+    this.diverged.delete(chunkId)
   }
 
-  private async checkpointNow(): Promise<DraftEvent[]> {
+  private async write(chunkId: number, text: string, author: string,
+    opts: { baseDraft?: number | null; mergeParentId?: number; newDraft?: boolean } = {}): Promise<DraftEvent> {
+    const res = await saveDraft(this.env, chunkId, text, author, {
+      stream: this.stream, baseDraft: this.saved.get(chunkId)?.draftNumber ?? null, ...opts,
+    })
+    this.saved.set(chunkId, { text, draftNumber: res.draftNumber })
+    return { type: 'draft', chunkId, draftNumber: res.draftNumber, translator: author,
+      dateLastModified: res.dateLastModified, created: res.created, content: text, source: 'checkpoint' }
+  }
+
+  /**
+   * Write every passage changed since its last checkpoint as a draft, by whoever changed it (each author's version, when
+   * it changed hands). A passage edited again while it is being saved stays touched for the next checkpoint.
+   */
+  checkpoint(): Promise<DraftEvent[]> {
+    return this.enqueue(() => this.checkpointNow())
+  }
+
+  private async checkpointNow(only?: number): Promise<DraftEvent[]> {
     if (!this.boundariesOk()) {
       console.error(`[room] ${roomName(this.documentId, this.streamId)}: passage markers damaged; not saving`)
       return []
     }
     const events: DraftEvent[] = []
-    for (const p of passagesOf(this.text.toString())) {
-      const author = this.touched.get(p.chunkId)
-      const prev = this.saved.get(p.chunkId)
-      if (!author) continue
-      if (prev && prev.text === p.text) {
-        this.touched.delete(p.chunkId) // typed and undone
-        continue
+    for (const id of [...this.touched.keys()]) {
+      if (only !== undefined && id !== only) continue
+      const text = this.passageText(id)
+      const author = this.touched.get(id)
+      if (text == null || !author) continue
+      const versions = [...(this.layers.get(id) ?? []), { author, text }]
+      const newDraft = this.diverged.has(id)
+      // taken now: what arrives while these are being written belongs to the next checkpoint
+      this.settle(id)
+      try {
+        let first = true
+        for (const v of versions) {
+          if (v.text === this.saved.get(id)?.text || !mayWrite(this.stream, v.author)) continue
+          events.push(await this.write(id, v.text, v.author, { newDraft: newDraft && first }))
+          first = false
+        }
+      } catch (e) {
+        // not saved: keep it pending (under whoever edits it next, else the same author)
+        if (!this.touched.has(id)) this.touched.set(id, author)
+        if (newDraft) this.diverged.add(id)
+        throw e
       }
-      if (!mayWrite(this.stream, author)) {
-        this.touched.delete(p.chunkId)
-        continue
-      }
-      const res = await saveDraft(this.env, p.chunkId, p.text, author, { stream: this.stream, baseDraft: prev?.draftNumber ?? null })
-      this.saved.set(p.chunkId, { text: p.text, draftNumber: res.draftNumber })
-      if (this.passageText(p.chunkId) === p.text) this.touched.delete(p.chunkId)
-      events.push({ type: 'draft', chunkId: p.chunkId, draftNumber: res.draftNumber, translator: author,
-        dateLastModified: res.dateLastModified, created: res.created, content: p.text, source: 'checkpoint' })
     }
     return events
   }
 
   /**
    * Bring in drafts written outside the room (retranslation, an accepted suggestion, a save through the API): a passage
-   * whose head moved on is replaced, unless it has edits not saved yet (those are saved on top of the new head).
+   * whose head moved on is replaced, unless it has edits not saved yet — those stay, and are saved as a new draft on top
+   * (never over the draft that arrived).
    */
-  async syncFromD1(chunkIds?: readonly number[]): Promise<DraftEvent[]> {
+  syncFromD1(chunkIds?: readonly number[]): Promise<DraftEvent[]> {
+    return this.enqueue(() => this.syncNow(chunkIds))
+  }
+
+  private async syncNow(chunkIds?: readonly number[]): Promise<DraftEvent[]> {
     const heads = await this.heads()
     const events: DraftEvent[] = []
     for (const id of chunkIds ?? this.chunkIds) {
       const h = heads.get(id)
       if (!h) continue
+      const text = sanitize(h.content)
       const prev = this.saved.get(id)
-      if (prev && prev.draftNumber === h.draft_number && prev.text === sanitize(h.content)) continue
+      if (prev && prev.draftNumber === h.draft_number && prev.text === text) continue
       const current = this.passageText(id)
-      const unsaved = current != null && prev != null && current !== prev.text
-      this.saved.set(id, { text: sanitize(h.content), draftNumber: h.draft_number })
+      const unsaved = current != null && prev != null && current !== prev.text && current !== text
+      this.saved.set(id, { text, draftNumber: h.draft_number })
       if (!unsaved) {
-        this.setPassage(id, h.content)
-        this.touched.delete(id)
-      } else if (!this.touched.has(id)) {
-        this.touched.set(id, h.translator)
+        this.setPassage(id, text)
+        this.settle(id)
+      } else {
+        this.diverged.add(id)
+        if (!this.touched.has(id)) console.warn(`[room] unsaved text without an author in passage ${id}; kept until someone edits it`)
       }
       events.push({ type: 'draft', chunkId: id, draftNumber: h.draft_number, translator: h.translator,
         dateLastModified: h.date_last_modified, created: false, content: h.content, source: 'd1' })
@@ -230,47 +293,48 @@ export class RoomCore {
   }
 
   /**
-   * Put accepted suggestion text into a passage as `author` (the agent), so the history records where it came from:
-   * pending edits are saved first (as their own author's), then the passage is changed and saved at once. `expect` is
-   * the text the client reviewed against; when the passage has changed since, nothing is applied (null).
+   * Put `text` into a passage and save it as `author`'s draft. Pending edits are saved first, as their own authors'.
+   * The text changes before anything is awaited, so typing that arrives while it is saved is kept (and saved next).
    */
-  async applyAs(chunkId: number, expect: string, text: string, author: string): Promise<DraftEvent[] | null> {
-    if (this.passageText(chunkId) !== expect) return null
-    const before = await this.checkpoint()
-    if (this.passageText(chunkId) !== expect) return before.length ? before : null
-    this.setPassage(chunkId, text, author)
-    return [...before, ...(await this.checkpoint())]
+  private async replace(chunkId: number, text: string, author: string, expect: string | null,
+    opts: { baseDraft?: number; mergeParentId?: number } = {}): Promise<ApplyResult> {
+    if (!this.chunkIds.includes(chunkId) || (expect != null && this.passageText(chunkId) !== expect)) return { ok: false, events: [] }
+    const events = await this.checkpointNow(chunkId)
+    if (expect != null && this.passageText(chunkId) !== expect) return { ok: false, events }
+    const want = sanitize(text)
+    this.setPassage(chunkId, want)
+    this.settle(chunkId)
+    try {
+      events.push(await this.write(chunkId, want, author, opts))
+    } catch (e) {
+      if (!this.touched.has(chunkId)) this.touched.set(chunkId, author) // saved by the next checkpoint
+      throw e
+    }
+    return { ok: true, events }
   }
 
   /**
-   * Take text from another stream into a passage (merging), as a new draft by `author` that records the other stream's
-   * draft as its merge parent. Pending edits are saved first; not applied when the passage changed since `expect`.
+   * Put accepted suggestion text into a passage as `author` (the agent), so the history records where it came from.
+   * `expect` is the text the client reviewed against; when the passage has changed since, nothing is applied.
    */
-  async merge(chunkId: number, expect: string, text: string, author: string, mergeParentId: number): Promise<DraftEvent[] | null> {
-    if (!mayWrite(this.stream, author) || this.passageText(chunkId) !== expect) return null
-    const before = await this.checkpoint()
-    if (this.passageText(chunkId) !== expect) return before.length ? before : null
-    const prev = this.saved.get(chunkId)
-    const res = await saveDraft(this.env, chunkId, text, author, { stream: this.stream, baseDraft: prev?.draftNumber ?? null, mergeParentId })
-    this.setPassage(chunkId, text)
-    this.saved.set(chunkId, { text: sanitize(text), draftNumber: res.draftNumber })
-    this.touched.delete(chunkId)
-    return [...before, { type: 'draft', chunkId, draftNumber: res.draftNumber, translator: author,
-      dateLastModified: res.dateLastModified, created: res.created, content: text, source: 'checkpoint' }]
+  applyAs(chunkId: number, expect: string, text: string, author: string): Promise<ApplyResult> {
+    return this.enqueue(() => this.replace(chunkId, text, author, expect))
+  }
+
+  /** Take text from another stream into a passage, as `author`'s new draft recording that stream's draft. */
+  merge(chunkId: number, expect: string, text: string, author: string, mergeParentId: number): Promise<ApplyResult> {
+    if (!mayWrite(this.stream, author)) return Promise.resolve({ ok: false, events: [] })
+    return this.enqueue(() => this.replace(chunkId, text, author, expect, { mergeParentId }))
   }
 
   /** Make an earlier draft the passage's text again, as a new draft by `author`. */
-  async restore(chunkId: number, draftNumber: number, author: string): Promise<DraftEvent[]> {
-    if (!mayWrite(this.stream, author)) return []
-    const events = await this.checkpoint()
-    const row = await this.env.DB.prepare('SELECT content FROM translation_chunk WHERE text_chunk_id = ? AND draft_number = ?')
-      .bind(chunkId, draftNumber).first<{ content: string }>()
-    if (!row) return events
-    const res = await saveDraft(this.env, chunkId, row.content, author, { stream: this.stream, baseDraft: draftNumber })
-    this.setPassage(chunkId, row.content)
-    this.saved.set(chunkId, { text: sanitize(row.content), draftNumber: res.draftNumber })
-    this.touched.delete(chunkId)
-    return [...events, { type: 'draft', chunkId, draftNumber: res.draftNumber, translator: author,
-      dateLastModified: res.dateLastModified, created: res.created, content: row.content, source: 'checkpoint' }]
+  restore(chunkId: number, draftNumber: number, author: string): Promise<ApplyResult> {
+    return this.enqueue(async () => {
+      if (!mayWrite(this.stream, author) || !this.chunkIds.includes(chunkId)) return { ok: false, events: [] }
+      const row = await this.env.DB.prepare('SELECT content FROM translation_chunk WHERE text_chunk_id = ? AND draft_number = ?')
+        .bind(chunkId, draftNumber).first<{ content: string }>()
+      if (!row) return { ok: false, events: [] }
+      return this.replace(chunkId, row.content, author, null, { baseDraft: draftNumber })
+    })
   }
 }

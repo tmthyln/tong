@@ -103,7 +103,7 @@ describe('RoomCore', () => {
     addDraft(c1, 2, 'Second', 'user:alice')
     const r = room()
     await r.load()
-    const events = await r.restore(c1, 1, 'user:alice')
+    const { events } = await r.restore(c1, 1, 'user:alice')
     expect(events.at(-1)).toMatchObject({ draftNumber: 3, created: true, content: 'First' })
     expect(r.passageText(c1)).toBe('First')
     expect(drafts(c1).map((d) => d.content)).toEqual(['First', 'Second', 'First'])
@@ -135,7 +135,7 @@ describe('RoomCore', () => {
     expect(r.passageText(c1)).toBe('') // starts empty
     typeInto(r, c1, 'my try')
     typeInto(r, c1, ' (bob)', 'user:bob')
-    expect(await r.checkpoint()).toEqual([]) // bob changed it last: not saved
+    expect((await r.checkpoint()).map((e) => [e.content, e.translator])).toEqual([['my try', 'user:alice']]) // bob's part is not
     typeInto(r, c1, '.', 'user:alice')
     await r.checkpoint()
     expect(drafts(c1).at(-1)).toMatchObject({ content: 'my try (bob).', translator: 'user:alice', stream_id: s.id })
@@ -150,8 +150,9 @@ describe('accepted suggestion text', () => {
     const r = room()
     await r.load()
     r.setPassage(c1, 'He scaled the cliff!', 'user:alice')
-    const events = await r.applyAs(c1, 'He scaled the cliff!', 'He climbed the cliff!', 'ai:agent')
-    expect(events?.map((e) => [e.draftNumber, e.translator])).toEqual([[2, 'user:alice'], [3, 'ai:agent']])
+    const { ok, events } = await r.applyAs(c1, 'He scaled the cliff!', 'He climbed the cliff!', 'ai:agent')
+    expect(ok).toBe(true)
+    expect(events.map((e) => [e.draftNumber, e.translator])).toEqual([[2, 'user:alice'], [3, 'ai:agent']])
     expect(drafts(c1).map((d) => [d.content, d.translator])).toEqual([
       ['He scaled the cliff.', 'ai:gemma4'], ['He scaled the cliff!', 'user:alice'], ['He climbed the cliff!', 'ai:agent'],
     ])
@@ -162,7 +163,7 @@ describe('accepted suggestion text', () => {
     addDraft(c1, 1, 'Hello', 'ai:gemma4')
     const r = room()
     await r.load()
-    expect(await r.applyAs(c1, 'Hello there', 'Hi there', 'ai:agent')).toBeNull()
+    expect(await r.applyAs(c1, 'Hello there', 'Hi there', 'ai:agent')).toEqual({ ok: false, events: [] })
     expect(r.passageText(c1)).toBe('Hello')
   })
 })
@@ -176,11 +177,136 @@ describe('merging from another stream', () => {
     const r = room(s.id)
     await r.load()
     r.setPassage(c1, 'my try', 'user:alice')
-    const events = await r.merge(c1, 'my try', 'my try, with AI text', 'user:alice', mainId)
-    expect(events?.map((e) => [e.translator, e.content])).toEqual([['user:alice', 'my try'], ['user:alice', 'my try, with AI text']])
+    const { events } = await r.merge(c1, 'my try', 'my try, with AI text', 'user:alice', mainId)
+    expect(events.map((e) => [e.translator, e.content])).toEqual([['user:alice', 'my try'], ['user:alice', 'my try, with AI text']])
     const last = db.prepare('SELECT content, stream_id, merge_parent_id FROM translation_chunk WHERE text_chunk_id = ? ORDER BY draft_number DESC LIMIT 1').get(c1)
     expect(last).toMatchObject({ content: 'my try, with AI text', stream_id: s.id, merge_parent_id: mainId })
     expect(r.passageText(c1)).toBe('my try, with AI text')
-    expect(await r.merge(c1, 'stale', 'x', 'user:bob', mainId)).toBeNull()
+    expect(await r.merge(c1, 'stale', 'x', 'user:bob', mainId)).toEqual({ ok: false, events: [] })
+  })
+})
+
+describe('nothing typed is lost or credited to someone else', () => {
+  /** A room whose next D1 write waits for `release`. */
+  function slowWrites(env: { DB: D1Database }) {
+    let gate: Promise<void> | null = null
+    let release = () => {}
+    const prepare = env.DB.prepare.bind(env.DB)
+    env.DB.prepare = ((sql: string) => {
+      const st = prepare(sql)
+      if (!gate || !/^\s*(INSERT|UPDATE)/.test(sql)) return st
+      const wait = gate
+      const bind = st.bind.bind(st)
+      st.bind = (...a: unknown[]) => {
+        const b = bind(...a)
+        const first = b.first.bind(b), run = b.run.bind(b)
+        b.first = (async (...x: []) => { await wait; return first(...x) }) as typeof b.first
+        b.run = (async () => { await wait; return run() }) as typeof b.run
+        return b
+      }
+      return st
+    }) as typeof env.DB.prepare
+    return { hold: () => { gate = new Promise((r) => { release = () => { gate = null; r() } }) }, release: () => release() }
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 5))
+
+  it('keeps pending edits and their author through a restart', async () => {
+    const { addDraft, drafts, c1, room } = setup()
+    addDraft(c1, 1, 'Hello', 'ai:gemma4')
+    const a = room()
+    await a.load()
+    typeInto(a, c1, ' from Alice')
+    const b = room()
+    await b.load({ update: Y.encodeStateAsUpdate(a.doc), snapshot: a.snapshot() })
+    await b.checkpoint()
+    expect(drafts(c1).map((d) => [d.content, d.translator])).toEqual([['Hello', 'ai:gemma4'], ['Hello from Alice', 'user:alice']])
+  })
+
+  it('saves each author’s version when a passage changes hands between checkpoints', async () => {
+    const { drafts, c1, room } = setup()
+    const r = room()
+    await r.load()
+    typeInto(r, c1, 'Alice wrote this')
+    typeInto(r, c1, '.', 'user:bob')
+    await r.checkpoint()
+    expect(drafts(c1).map((d) => [d.content, d.translator])).toEqual([['Alice wrote this', 'user:alice'], ['Alice wrote this.', 'user:bob']])
+  })
+
+  it('never overwrites a draft that arrived under unsaved edits, even the same person’s', async () => {
+    const { db, addDraft, drafts, c1, room } = setup()
+    addDraft(c1, 1, 'Old', 'user:alice')
+    const r = room()
+    await r.load()
+    typeInto(r, c1, ' text')
+    db.prepare('UPDATE translation_chunk SET content = ? WHERE text_chunk_id = ?').run('A paragraph saved through the API', c1)
+    await r.syncFromD1()
+    await r.checkpoint()
+    expect(drafts(c1).map((d) => d.content)).toEqual(['A paragraph saved through the API', 'Old text'])
+  })
+
+  it('keeps typing that arrives while a merge, a restore or an accepted suggestion is being saved', async () => {
+    for (const how of ['merge', 'restore', 'apply'] as const) {
+      const { env, db, addDraft, drafts, c1, room } = setup()
+      addDraft(c1, 1, 'First', 'ai:gemma4')
+      addDraft(c1, 2, 'Second', 'user:alice')
+      const id = (db.prepare('SELECT id FROM translation_chunk WHERE draft_number = 1').get() as { id: number }).id
+      const slow = slowWrites(env)
+      const r = room()
+      await r.load()
+      slow.hold()
+      const done = how === 'merge' ? r.merge(c1, 'Second', 'First', 'user:alice', id)
+        : how === 'restore' ? r.restore(c1, 1, 'user:alice') : r.applyAs(c1, 'Second', 'First', 'ai:agent')
+      await tick()
+      typeInto(r, c1, ' and Bob', 'user:bob')
+      slow.release()
+      expect((await done).ok).toBe(true)
+      await r.checkpoint()
+      expect(r.passageText(c1)).toBe('First and Bob')
+      expect(drafts(c1).at(-1)).toMatchObject({ content: 'First and Bob', translator: 'user:bob' })
+    }
+  })
+
+  it('says so when a suggestion could not be applied because the passage changed meanwhile', async () => {
+    const { env, c1, drafts, room } = setup()
+    const slow = slowWrites(env)
+    const r = room()
+    await r.load()
+    typeInto(r, c1, 'Hello')
+    slow.hold()
+    const done = r.applyAs(c1, 'Hello', 'Hi', 'ai:agent')
+    await tick()
+    typeInto(r, c1, '!')
+    slow.release()
+    const res = await done
+    expect(res.ok).toBe(false)
+    expect(res.events.map((e) => e.content)).toEqual(['Hello']) // the pending edit was saved all the same
+    expect(r.passageText(c1)).toBe('Hello!')
+    expect(drafts(c1).some((d) => d.translator === 'ai:agent')).toBe(false)
+  })
+
+  it('a sync during a save does not bring the older draft back', async () => {
+    const { env, addDraft, c1, room } = setup()
+    addDraft(c1, 1, 'Hello', 'ai:gemma4')
+    const slow = slowWrites(env)
+    const r = room()
+    await r.load()
+    typeInto(r, c1, ' edited')
+    slow.hold()
+    const saving = r.checkpoint()
+    const syncing = r.syncFromD1()
+    await tick()
+    slow.release()
+    await Promise.all([saving, syncing])
+    expect(r.passageText(c1)).toBe('Hello edited')
+  })
+
+  it('refuses passages of another document', async () => {
+    const { db, addDraft, room } = setup()
+    const other = fixtures.chunk(db, fixtures.document(db), 0, '别的')
+    addDraft(other, 1, 'Other', 'ai:gemma4')
+    const r = room()
+    await r.load()
+    expect(await r.restore(other, 1, 'user:alice')).toEqual({ ok: false, events: [] })
+    expect(db.prepare('SELECT COUNT(*) AS n FROM translation_chunk WHERE text_chunk_id = ?').get(other)).toEqual({ n: 1 })
   })
 })

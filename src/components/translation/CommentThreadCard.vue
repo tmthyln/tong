@@ -14,6 +14,8 @@ const props = defineProps<{
   isNew?: boolean
   compact: boolean
   canEdit: boolean
+  /** The agent can be asked (it works on the main stream only). */
+  canAsk?: boolean
   me: string | null
   asking?: boolean
   error?: string | null
@@ -89,7 +91,7 @@ function send() {
         </template>
         <template v-else-if="canEdit">
           <v-btn v-if="draft.trim()" size="x-small" variant="tonal" @click="send">Reply</v-btn>
-          <v-btn size="x-small" variant="text" prepend-icon="mdi-robot-outline" :loading="asking" title="Ask the translation agent about this" @click="emit('ask')">Ask agent</v-btn>
+          <v-btn v-if="canAsk" size="x-small" variant="text" prepend-icon="mdi-robot-outline" :loading="asking" title="Ask the translation agent about this" @click="emit('ask')">Ask agent</v-btn>
           <v-btn size="x-small" variant="text" prepend-icon="mdi-check" title="Resolve: hide this thread" @click="emit('resolve')">Resolve</v-btn>
         </template>
       </div>

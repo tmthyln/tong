@@ -34,8 +34,9 @@ export interface DraftComparison {
 /** The live room, when connected: it saves passages itself (useTranslationRoom). */
 export interface LiveRoom {
   /** Drafts were written elsewhere: bring them in. */
-  sync(chunkIds: number[]): void
-  restore(chunkId: number, draftNumber: number): void
+  sync(chunkIds: number[]): Promise<boolean>
+  /** False when it was not restored (offline, refused). */
+  restore(chunkId: number, draftNumber: number): Promise<boolean>
   flush(): Promise<void>
 }
 
@@ -67,6 +68,8 @@ export function useTranslation(
   const saveTimers = ref<Record<number, ReturnType<typeof setTimeout>>>({})
   const saveStatus = ref<Record<number, 'saving' | 'saved' | 'error'>>({})
   const comparison = ref<DraftComparison | null>(null)
+  /** Why the last Restore did not happen (shown in the compare dialog). */
+  const restoreError = ref<string | null>(null)
   const draftMenuOpen = ref<Record<number, boolean>>({})
 
   const { recordAction, onDraftApplied } = useTranslationAgent()
@@ -82,6 +85,9 @@ export function useTranslation(
 
   /** Forget the texts on screen (another stream is about to be shown); call `settleSaves` first. */
   function resetTranslations() {
+    // timers left from the old stream (“Saving…” quieting down) must not save anything into the new one
+    for (const t of Object.values(saveTimers.value)) clearTimeout(t)
+    saveTimers.value = {}
     translations.value = {}
     currentDraftIndices.value = {}
     saveStatus.value = {}
@@ -252,6 +258,7 @@ export function useTranslation(
   }
 
   function closeCompare() {
+    restoreError.value = null
     comparison.value = null
   }
 
@@ -265,9 +272,13 @@ export function useTranslation(
     if (text == null) return
     if (live.value) {
       // the room saves pending edits, writes the restore as a new draft and shows it to every open editor
+      restoreError.value = null
+      if (!(await live.value.restore(chunk.id, draftNumber))) {
+        restoreError.value = 'Not restored: the live document is not connected. Try again in a moment.'
+        return
+      }
       if (comparison.value?.chunkId === chunk.id) comparison.value = null
       delete retranslated.value[chunk.id]
-      live.value.restore(chunk.id, draftNumber)
       return
     }
     if (saveTimers.value[chunk.id]) clearTimeout(saveTimers.value[chunk.id])
@@ -292,7 +303,7 @@ export function useTranslation(
     const chunk = document.value?.id === d.documentId ? document.value.chunks.find(c => c.id === d.chunkId) : undefined
     if (!chunk || streamId() != null) return // accepted drafts go to main, not the stream on screen
     if (live.value) {
-      live.value.sync([d.chunkId]) // the room brings it in for every open editor
+      void live.value.sync([d.chunkId]) // the room brings it in for every open editor
       return
     }
     addDraft(chunk, d)
@@ -341,7 +352,7 @@ export function useTranslation(
         if (!latest || latest.draftNumber <= last || !/^(ai|mt):/.test(latest.translator)) continue
         const previous = currentDraftIndices.value[id] ?? chunk.availableTranslationDrafts.length
         if (live.value) {
-          live.value.sync([id])
+          void live.value.sync([id])
           if (previous > 0) retranslated.value[id] = previous
           awaitingDraft.delete(id)
           continue
@@ -402,6 +413,7 @@ export function useTranslation(
     settleSaves,
     resetTranslations,
     applyRoomDraft,
+    restoreError,
     startCompare,
     closeCompare,
     onDraftChanged,

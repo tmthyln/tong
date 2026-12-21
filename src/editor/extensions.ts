@@ -437,7 +437,7 @@ class InsertWidget extends WidgetType {
         e.preventDefault()
         e.stopPropagation()
         const a = view.state.facet(proposalActions)
-        if (a) run(a)
+        if (a && !view.state.readOnly) run(a)
       })
       return b
     }

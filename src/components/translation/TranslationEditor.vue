@@ -86,6 +86,7 @@ const commentConf = new Compartment()
 function editableExt(editable: boolean) {
   return [
     EditorState.readOnly.of(!editable),
+    EditorView.editorAttributes.of(editable ? {} : { class: 'cm-tx-readonly' }),
     passagePlaceholder.of(editable ? 'Translate passage {n}…' : 'No translation yet'),
   ]
 }

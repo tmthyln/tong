@@ -77,7 +77,9 @@ export default {
           console.error('[room] name bootstrap failed', err)
         }
       }
-      const roomResponse = await routePartykitRequest(request, env, { prefix: 'rooms' })
+      // a fresh connection id per socket: clients reuse theirs when they reconnect, and partyserver keys on it
+      url.searchParams.set('_pk', crypto.randomUUID())
+      const roomResponse = await routePartykitRequest(new Request(url, request), env, { prefix: 'rooms' })
       if (roomResponse) return roomResponse
     }
     return app.fetch(request, env, ctx)

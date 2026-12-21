@@ -283,6 +283,7 @@ const {
   focusedChunkId,
   saveStatus,
   comparison,
+  restoreError,
   draftMenuOpen,
   scheduleSave,
   flushSave,
@@ -409,36 +410,68 @@ function onEditorEdit(chunkId: number, text: string, local: boolean) {
   translations.value[chunkId] = text
   if (!local) return
   if (!liveRoom.value) editedBeforeRoom = true
+  else if (roomStatus.value === 'reconnecting') editedOffline = true
   scheduleSave(chunkId)
 }
 
 onRoomDraft((e) => applyRoomDraft(e))
 
-watch(roomStatus, async (s) => {
-  if (s === 'off' || s === 'connecting') roomBound.value = false
-  else if (s === 'live' && !roomBound.value) {
-    // the room's passages must be this document's: never bind the editor to anything else
-    const ids = parseSegments(Text.of((room.value?.text.toString() ?? '').split('\n'))).map((g) => g.chunkId)
-    if (ids.join(',') !== chunkIds.value.join(',')) {
-      console.warn('[room] passages do not match the document; saving directly')
-      return
+/**
+ * Move the editor into the room once it has synced. What was typed before is saved through the API first and the room
+ * must confirm it has read it: joining earlier would show, and then save over it, the room's older text. Tried again
+ * while that fails; until then edits keep being saved through the API.
+ */
+const JOIN_RETRY_MS = 5000
+let joining: unknown = null
+async function joinRoom() {
+  const h = room.value
+  if (!h || roomBound.value || joining === h || roomStatus.value !== 'live') return
+  // the room's passages must be this document's: never bind the editor to anything else
+  const ids = parseSegments(Text.of(h.text.toString().split('\n'))).map((g) => g.chunkId)
+  if (ids.join(',') !== chunkIds.value.join(',')) {
+    console.warn('[room] passages do not match the document; saving directly')
+    return
+  }
+  joining = h
+  roomBinding.value = true
+  let ready = true
+  try {
+    if (editedBeforeRoom) {
+      await settleSaves()
+      ready = !Object.values(saveStatus.value).includes('error') && await syncRoom()
     }
-    roomBinding.value = true
-    try {
-      if (editedBeforeRoom) {
-        await settleSaves()
-        syncRoom()
-        editedBeforeRoom = false
-      }
+    if (room.value !== h) return // left meanwhile
+    if (ready) {
+      editedBeforeRoom = false
       roomBound.value = true
-    } finally {
+    }
+  } finally {
+    if (joining === h) {
+      joining = null
       roomBinding.value = false
     }
   }
+  if (!ready) setTimeout(() => void joinRoom(), JOIN_RETRY_MS)
+}
+watch(roomStatus, (s) => {
+  if (s === 'off' || s === 'connecting') roomBound.value = false
+  else if (s === 'live') void joinRoom()
 })
 
-/** The room the editor joins: the document stream on screen, in translation mode. */
-watch([() => document.value?.id, () => document.value?.translationStream?.id ?? null, translationMode], ([id, stream, on]) => {
+/** Edits made while the connection is lost are only in this page until it is back: say so before it is closed. */
+let editedOffline = false
+watch(roomStatus, () => { editedOffline = false })
+function onBeforeUnload(e: BeforeUnloadEvent) {
+  if (editedOffline && roomStatus.value === 'reconnecting') e.preventDefault()
+}
+onMounted(() => window.addEventListener('beforeunload', onBeforeUnload))
+onUnmounted(() => window.removeEventListener('beforeunload', onBeforeUnload))
+
+/** The room the editor joins: the document stream on screen, in translation mode, as the user signed in. */
+watch([() => document.value?.id, () => document.value?.translationStream?.id ?? null, translationMode, userId], ([id, stream, on]) => {
+  roomBound.value = false
+  joining = null
+  roomBinding.value = false
   if (id == null || !on) return disconnectRoom()
   connectRoom(id, stream, { id: userId.value ?? 'public', name: translatorLabel(userId.value, null) || 'Guest' })
 }, { immediate: true })
@@ -511,10 +544,8 @@ const proposalMenuOpen = ref<Record<string, boolean>>({})
 // ── Comment threads (in the live room) ────────────────────────────────────────
 
 const {
-  commentThreads, commentThreadsByChunk, createCommentThread, replyToComment, resolveComment, askAgentAboutComment,
+  commentThreads, commentThreadsByChunk, commentDraft, startCommentDraft, cancelCommentDraft, submitCommentDraft, replyToComment, resolveComment, askAgentAboutComment,
 } = useCommentThreads(editorRoom, document, userId)
-/** A comment being written: the stretch it is on (document positions), shown as a new card beside its passage. */
-const newComment = ref<{ chunkId: number; from: number; to: number; quote: string } | null>(null)
 const activeCommentId = ref<string | null>(null)
 const commentMenuOpen = ref<Record<string, boolean>>({})
 const askingAgent = ref(new Set<string>())
@@ -522,18 +553,15 @@ const commentError = ref<Record<string, string | null>>({})
 const canComment = computed(() => !!editorRoom.value && editorEditable.value && !practicing.value)
 const editorComments = computed(() => [
   ...commentThreads.value.flatMap((t) => (t.range ? [{ id: t.id, ...t.range, active: activeCommentId.value === t.id }] : [])),
-  ...(newComment.value ? [{ id: 'new', from: newComment.value.from, to: newComment.value.to, active: true }] : []),
+  ...(commentDraft.value?.range ? [{ id: 'new', ...commentDraft.value.range, active: true }] : []),
 ])
 
 function startComment(chunkId: number, from: number, to: number) {
-  newComment.value = { chunkId, from, to, quote: editorRoom.value?.text.toString().slice(from, to) ?? '' }
+  startCommentDraft(chunkId, from, to)
   if (narrowRail.value) commentMenuOpen.value = { ...commentMenuOpen.value, new: true }
 }
 function submitComment(text: string) {
-  const c = newComment.value
-  if (!c) return
-  const id = createCommentThread(c.chunkId, c.from, c.to, text)
-  newComment.value = null
+  const id = submitCommentDraft(text)
   commentMenuOpen.value = { ...commentMenuOpen.value, new: false }
   if (id) activeCommentId.value = id
 }
@@ -1268,16 +1296,16 @@ onUnmounted(() => {
                   />
                 </template>
                 <!-- a comment being written on this passage -->
-                <template v-if="newComment?.chunkId === chunk.id">
-                  <v-menu v-if="narrowRail" v-model="commentMenuOpen.new" location="left" :close-on-content-click="false" @update:model-value="(v) => { if (!v) newComment = null }">
+                <template v-if="commentDraft?.chunkId === chunk.id">
+                  <v-menu v-if="narrowRail" v-model="commentMenuOpen.new" location="left" :close-on-content-click="false" @update:model-value="(v) => { if (!v) cancelCommentDraft() }">
                     <template #activator="{ props: menu }">
                       <v-btn v-bind="menu" size="x-small" variant="tonal" color="warning" class="tx-rail-proposal-btn" title="New comment" aria-label="New comment"><v-icon size="14" icon="mdi-comment-plus-outline" /></v-btn>
                     </template>
                     <div class="tx-proposal-popover">
-                      <CommentThreadCard is-new :quote="newComment.quote" :compact="false" :can-edit="true" :me="userId" @submit="submitComment" @cancel="newComment = null" />
+                      <CommentThreadCard is-new :quote="commentDraft.quote" :compact="false" :can-edit="true" :me="userId" @submit="submitComment" @cancel="cancelCommentDraft" />
                     </div>
                   </v-menu>
-                  <CommentThreadCard v-else is-new :quote="newComment.quote" :compact="false" :can-edit="true" :me="userId" @submit="submitComment" @cancel="newComment = null" />
+                  <CommentThreadCard v-else is-new :quote="commentDraft.quote" :compact="false" :can-edit="true" :me="userId" @submit="submitComment" @cancel="cancelCommentDraft" />
                 </template>
                 <template v-for="t in commentThreadsByChunk.get(chunk.id) ?? []" :key="t.id">
                   <v-menu v-if="narrowRail" v-model="commentMenuOpen[t.id]" location="left" :close-on-content-click="false">
@@ -1295,7 +1323,7 @@ onUnmounted(() => {
                     <div class="tx-proposal-popover">
                       <CommentThreadCard
                         :thread="t" :compact="false" :can-edit="canComment" :me="userId"
-                        :asking="askingAgent.has(t.id)" :error="commentError[t.id] ?? null"
+                        :can-ask="!currentStream" :asking="askingAgent.has(t.id)" :error="commentError[t.id] ?? null"
                         @reply="(text) => replyToComment(t.id, text)" @ask="askAgent(t.id)" @resolve="resolveComment(t.id)"
                         @hover="(on) => { activeCommentId = on ? t.id : (activeCommentId === t.id ? null : activeCommentId) }"
                       />
@@ -1307,6 +1335,7 @@ onUnmounted(() => {
                     :compact="focusedChunkId !== chunk.id && activeCommentId !== t.id"
                     :can-edit="canComment"
                     :me="userId"
+                    :can-ask="!currentStream"
                     :asking="askingAgent.has(t.id)"
                     :error="commentError[t.id] ?? null"
                     @reply="(text) => replyToComment(t.id, text)"
@@ -1407,6 +1436,7 @@ onUnmounted(() => {
         </div>
         <div class="compare-diff" role="document"><template v-for="(part, k) in comparison.parts" :key="k"><del v-if="part.removed" class="diff-removed">{{ part.value }}</del><ins v-else-if="part.added" class="diff-added">{{ part.value }}</ins><span v-else>{{ part.value }}</span></template></div>
         <div v-if="!comparison.parts.some((p) => p.added || p.removed)" class="text-medium-emphasis mt-2">Same as the current text.</div>
+        <div v-if="restoreError" class="text-error mt-2" role="alert">{{ restoreError }}</div>
       </v-card-text>
       <v-card-actions>
         <v-btn

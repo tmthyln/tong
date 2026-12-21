@@ -12,40 +12,67 @@ import { useTranslationAgent } from './useTranslationAgent'
 
 export interface ThreadMessage { author: string; text: string; at: string }
 
-interface StoredThread {
+/** A thread's anchor: Yjs relative positions (JSON), which follow the text through everyone's edits. */
+interface Anchor { from: unknown; to: unknown }
+
+export interface CommentThread {
   id: string
   chunkId: number
-  from: unknown
-  to: unknown
   quote: string
   status: 'open' | 'resolved'
   messages: ThreadMessage[]
   createdAt: string
-}
-
-export interface CommentThread extends StoredThread {
   /** Current positions in the shared text (= the editor's document); null when the anchored text is gone. */
   range: { from: number; to: number } | null
 }
 
+/** A comment being written: anchored from the start, so it stays on its text while others edit. */
+export interface CommentDraft { chunkId: number; quote: string; range: { from: number; to: number } | null }
+
 const THREADS_KEY = 'threads'
+/** A stored thread: a Y.Map whose messages are a Y.Array, so replies made at the same time are all kept. */
+type StoredThread = Y.Map<unknown>
 
 export function useCommentThreads(room: Ref<RoomHandle | null>, document: Ref<Document | null>, me: Ref<string | null>) {
   const { discussComment } = useTranslationAgent()
   const threads = shallowRef<CommentThread[]>([])
+  const draft = shallowRef<CommentDraft | null>(null)
+  let draftAnchor: Anchor | null = null
   let off: (() => void) | null = null
 
+  const threadsOf = (h: RoomHandle) => h.doc.getMap<StoredThread>(THREADS_KEY)
+
+  function anchorAt(h: RoomHandle, from: number, to: number): Anchor {
+    return {
+      from: Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(h.text, from)),
+      // anchored to the character before the end, so text typed right after the stretch does not join it
+      to: Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(h.text, to, -1)),
+    }
+  }
+
+  function rangeOf(h: RoomHandle, anchor: Anchor): CommentThread['range'] {
+    try {
+      const a = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(anchor.from), h.doc)
+      const b = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(anchor.to), h.doc)
+      if (a && b && b.index > a.index) return { from: a.index, to: b.index }
+    } catch { /* malformed anchor */ }
+    return null
+  }
+
   function read(h: RoomHandle): CommentThread[] {
-    const map = h.doc.getMap<StoredThread>(THREADS_KEY)
     const out: CommentThread[] = []
-    map.forEach((t) => {
-      let range: CommentThread['range'] = null
-      try {
-        const a = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(t.from), h.doc)
-        const b = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(t.to), h.doc)
-        if (a && b && b.index > a.index) range = { from: a.index, to: b.index }
-      } catch { /* malformed anchor */ }
-      out.push({ ...t, range })
+    threadsOf(h).forEach((t, id) => {
+      const messages = t instanceof Y.Map ? t.get('messages') : null
+      if (!(messages instanceof Y.Array)) return
+      out.push({
+        id,
+        chunkId: t.get('chunkId') as number,
+        quote: t.get('quote') as string,
+        status: t.get('status') as CommentThread['status'],
+        createdAt: t.get('createdAt') as string,
+        messages: messages.toArray() as ThreadMessage[],
+        range: rangeOf(h, { from: t.get('from'), to: t.get('to') }),
+      })
     })
     return out.sort((x, y) => x.createdAt.localeCompare(y.createdAt))
   }
@@ -54,14 +81,17 @@ export function useCommentThreads(room: Ref<RoomHandle | null>, document: Ref<Do
     off?.()
     off = null
     threads.value = []
+    cancelDraft()
     if (!h) return
-    const map = h.doc.getMap<StoredThread>(THREADS_KEY)
-    const refresh = () => { threads.value = read(h) }
+    const map = threadsOf(h)
     // anchors move with the text: re-read on every change of either
-    const onText = () => refresh()
-    map.observe(refresh)
-    h.text.observe(onText)
-    off = () => { map.unobserve(refresh); h.text.unobserve(onText) }
+    const refresh = () => {
+      threads.value = read(h)
+      if (draft.value && draftAnchor) draft.value = { ...draft.value, range: rangeOf(h, draftAnchor) }
+    }
+    map.observeDeep(refresh)
+    h.text.observe(refresh)
+    off = () => { map.unobserveDeep(refresh); h.text.unobserve(refresh) }
     refresh()
   }, { immediate: true })
 
@@ -72,40 +102,45 @@ export function useCommentThreads(room: Ref<RoomHandle | null>, document: Ref<Do
     return m
   })
 
-  function update(id: string, fn: (t: StoredThread) => StoredThread) {
+  const stored = (id: string): StoredThread | undefined => (room.value ? threadsOf(room.value).get(id) : undefined)
+
+  /** Begin a comment on [from, to) of the shared text (inside passage `chunkId`). */
+  function startDraft(chunkId: number, from: number, to: number) {
     const h = room.value
-    if (!h) return
-    const map = h.doc.getMap<StoredThread>(THREADS_KEY)
-    const t = map.get(id)
-    if (t) map.set(id, fn(t))
+    if (!h || to <= from) return
+    draftAnchor = anchorAt(h, from, to)
+    draft.value = { chunkId, quote: h.text.toString().slice(from, to), range: { from, to } }
   }
 
-  /** Start a thread on [from, to) of the shared text (inside passage `chunkId`) with a first message. */
-  function create(chunkId: number, from: number, to: number, text: string): string | null {
-    const h = room.value
-    if (!h || to <= from || !text.trim()) return null
+  function cancelDraft() {
+    draftAnchor = null
+    draft.value = null
+  }
+
+  /** Post the comment being written as a new thread; its id, or null when there is nothing to post. */
+  function submitDraft(text: string): string | null {
+    const h = room.value, d = draft.value, anchor = draftAnchor
+    if (!h || !d || !anchor || !text.trim()) return null
     const id = crypto.randomUUID()
-    const t: StoredThread = {
-      id, chunkId,
-      from: Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(h.text, from)),
-      // anchored to the character before the end, so text typed right after the stretch does not join it
-      to: Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(h.text, to, -1)),
-      quote: h.text.toString().slice(from, to),
-      status: 'open',
-      messages: [{ author: me.value ?? 'public', text: text.trim(), at: new Date().toISOString() }],
-      createdAt: new Date().toISOString(),
-    }
-    h.doc.getMap<StoredThread>(THREADS_KEY).set(id, t)
+    const at = new Date().toISOString()
+    const t: StoredThread = new Y.Map()
+    const messages = new Y.Array<ThreadMessage>()
+    messages.push([{ author: me.value ?? 'public', text: text.trim(), at }])
+    h.doc.transact(() => {
+      for (const [k, v] of Object.entries({ chunkId: d.chunkId, ...anchor, quote: d.quote, status: 'open', createdAt: at, messages })) t.set(k, v)
+      threadsOf(h).set(id, t)
+    })
+    cancelDraft()
     return id
   }
 
   function reply(id: string, text: string, author = me.value ?? 'public') {
-    if (!text.trim()) return
-    update(id, (t) => ({ ...t, messages: [...t.messages, { author, text: text.trim(), at: new Date().toISOString() }] }))
+    const messages = stored(id)?.get('messages')
+    if (text.trim() && messages instanceof Y.Array) messages.push([{ author, text: text.trim(), at: new Date().toISOString() }])
   }
 
   function setStatus(id: string, status: 'open' | 'resolved') {
-    update(id, (t) => ({ ...t, status }))
+    stored(id)?.set('status', status)
   }
 
   /** Ask the translation agent about the thread; its answer is posted on it. */
@@ -122,7 +157,10 @@ export function useCommentThreads(room: Ref<RoomHandle | null>, document: Ref<Do
   return {
     commentThreads: open,
     commentThreadsByChunk: byChunk,
-    createCommentThread: create,
+    commentDraft: draft,
+    startCommentDraft: startDraft,
+    cancelCommentDraft: cancelDraft,
+    submitCommentDraft: submitDraft,
     replyToComment: reply,
     resolveComment: (id: string) => setStatus(id, 'resolved'),
     askAgentAboutComment: askAgent,

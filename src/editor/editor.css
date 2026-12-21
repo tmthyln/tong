@@ -226,3 +226,8 @@
 .translation-editor .cm-comment-tooltip-btn:hover {
   background: rgba(var(--v-theme-warning), 0.25);
 }
+
+/* read-only: tracked changes are shown, not decided */
+.translation-editor .cm-tx-readonly .cm-sugg-actions {
+  display: none;
+}

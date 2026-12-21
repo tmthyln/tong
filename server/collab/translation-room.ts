@@ -4,7 +4,7 @@
  * and brings in drafts written elsewhere. Logic lives in server/lib/collab/room-core.ts.
  *
  * Messages from clients (JSON, y-partyserver custom messages):
- *   { type: 'sync', chunkIds? }          drafts were written elsewhere (a retranslation landed, a suggestion was accepted)
+ *   { type: 'sync', chunkIds?, ref? }          drafts were written elsewhere (a retranslation landed, a suggestion was accepted)
  *   { type: 'restore', chunkId, draftNumber }   make an earlier draft the passage's text again, as a new draft
  *   { type: 'flush' }                    checkpoint now (answers { type: 'flushed' })
  *   { type: 'apply', chunkId, expect, text, author: 'ai:agent', ref }   accepted suggestion text, as the agent's
@@ -19,7 +19,7 @@ import * as Y from 'yjs'
 import { userType } from '../lib/auth'
 import { mayWrite } from '../lib/drafts'
 import { RoomCore, parseRoomName } from '../lib/collab/room-core'
-import type { DraftEvent, RoomSnapshot } from '../lib/collab/room-core'
+import type { ApplyResult, DraftEvent, RoomSnapshot } from '../lib/collab/room-core'
 
 const STATE_KEY = 'ydoc'
 const SNAPSHOT_KEY = 'saved'
@@ -36,20 +36,24 @@ export class TranslationRoom extends YServer<Env> {
   static callbackOptions = { debounceWait: 1500, debounceMaxWait: 8000, timeout: 10000 }
 
   private core: RoomCore | null = null
-  /** connection id → user id, and the connections that may not write. */
-  private users = new Map<string, string>()
-  private readOnly = new Set<string>()
+  /**
+   * Who each connection is and whether it may write, by the connection itself: ids come from the client and are reused
+   * when it reconnects, so one closing must not affect another with its id. A connection not known here may not write.
+   */
+  private people = new WeakMap<object, { user: string; readOnly: boolean }>()
 
   async onLoad(): Promise<Y.Doc | void> {
     const parsed = parseRoomName(this.name)
     if (!parsed) throw new Error(`bad room name ${this.name}`)
     // the core fills this.document itself (from stored state or D1), so onStart gets nothing to apply
     const core = new RoomCore(this.env, parsed.documentId, parsed.streamId, this.document,
-      (origin) => (origin && typeof origin === 'object' && 'id' in origin ? this.users.get(String((origin as Connection).id)) ?? null : null))
+      (origin) => (origin && typeof origin === 'object' ? this.people.get(origin)?.user ?? null : null))
     const update = await this.ctx.storage.get<Uint8Array>(STATE_KEY)
     const snapshot = await this.ctx.storage.get<RoomSnapshot>(SNAPSHOT_KEY)
     await core.load(update && snapshot ? { update, snapshot } : null)
     this.core = core
+    // edits that were pending when the object stopped: nobody will send them again
+    if (core.touched.size) await core.checkpoint().catch((e) => console.error('[room] pending edits not saved yet', e))
     await this.persist()
   }
 
@@ -62,8 +66,8 @@ export class TranslationRoom extends YServer<Env> {
 
   private async persist() {
     if (!this.core) return
-    await this.ctx.storage.put(STATE_KEY, Y.encodeStateAsUpdate(this.document))
-    await this.ctx.storage.put(SNAPSHOT_KEY, this.core.snapshot())
+    // one write: the text and who its unsaved edits belong to must never be stored apart
+    await this.ctx.storage.put({ [STATE_KEY]: Y.encodeStateAsUpdate(this.document), [SNAPSHOT_KEY]: this.core.snapshot() })
   }
 
   private announce(events: DraftEvent[]) {
@@ -71,14 +75,13 @@ export class TranslationRoom extends YServer<Env> {
   }
 
   isReadOnly(connection: Connection): boolean {
-    return this.readOnly.has(connection.id)
+    return this.people.get(connection)?.readOnly ?? true
   }
 
   async onConnect(connection: Connection, ctx: ConnectionContext): Promise<void> {
     const user = sessionUser(ctx.request)
-    this.users.set(connection.id, user)
     const readOnly = userType(user) === 'public' || !mayWrite(this.core?.stream ?? null, user)
-    if (readOnly) this.readOnly.add(connection.id)
+    this.people.set(connection, { user, readOnly })
     super.onConnect(connection, ctx)
     this.sendCustomMessage(connection, JSON.stringify({ type: 'hello', readOnly }))
     // another tab may have been open for a while: drafts written meanwhile come in now
@@ -87,8 +90,6 @@ export class TranslationRoom extends YServer<Env> {
 
   onClose(connection: Connection, code: number, reason: string, wasClean: boolean): void {
     super.onClose(connection, code, reason, wasClean)
-    this.users.delete(connection.id)
-    this.readOnly.delete(connection.id)
     // the last editor left: save now rather than when the debounce fires
     if ([...this.getConnections()].length === 0) void this.onSave()
   }
@@ -101,29 +102,37 @@ export class TranslationRoom extends YServer<Env> {
     } catch {
       return
     }
-    const user = this.users.get(connection.id) ?? 'public'
+    const { user, readOnly } = this.people.get(connection) ?? { user: 'public', readOnly: true }
+    // every request with a ref is answered, refused ones included
+    const answer = (ok: boolean) => {
+      if (msg.ref != null) this.sendCustomMessage(connection, JSON.stringify({ type: 'applied', ok, ref: msg.ref }))
+    }
+    const finish = async (run: Promise<ApplyResult>) => {
+      let ok = false
+      try {
+        const r = await run
+        ok = r.ok
+        this.announce(r.events)
+        await this.persist()
+      } catch (e) {
+        console.error('[room]', msg.type, e)
+      }
+      answer(ok)
+    }
     if (msg.type === 'sync') {
       const ids = Array.isArray(msg.chunkIds) ? msg.chunkIds.filter((x): x is number => typeof x === 'number') : undefined
-      this.announce(await this.core.syncFromD1(ids))
-      await this.persist()
-    } else if (msg.type === 'restore' && typeof msg.chunkId === 'number' && typeof msg.draftNumber === 'number') {
-      if (this.readOnly.has(connection.id)) return
-      this.announce(await this.core.restore(msg.chunkId, msg.draftNumber, user))
-      await this.persist()
-    } else if (msg.type === 'apply' && typeof msg.chunkId === 'number' && typeof msg.expect === 'string' && typeof msg.text === 'string') {
-      // accepted suggestion text, recorded as the agent's (the only author a client may name besides itself)
-      if (this.readOnly.has(connection.id) || msg.author !== 'ai:agent' || !mayWrite(this.core.stream, 'ai:agent')) return
-      const events = await this.core.applyAs(msg.chunkId, msg.expect, msg.text, 'ai:agent')
-      if (events) this.announce(events)
-      this.sendCustomMessage(connection, JSON.stringify({ type: 'applied', chunkId: msg.chunkId, ok: events != null, ref: msg.ref ?? null }))
-      await this.persist()
-    } else if (msg.type === 'merge' && typeof msg.chunkId === 'number' && typeof msg.expect === 'string'
-        && typeof msg.text === 'string' && typeof msg.mergeParentId === 'number') {
-      if (this.readOnly.has(connection.id)) return
-      const events = await this.core.merge(msg.chunkId, msg.expect, msg.text, user, msg.mergeParentId)
-      if (events) this.announce(events)
-      this.sendCustomMessage(connection, JSON.stringify({ type: 'applied', chunkId: msg.chunkId, ok: events != null, ref: msg.ref ?? null }))
-      await this.persist()
+      await finish(this.core.syncFromD1(ids).then((events) => ({ ok: true, events })))
+    } else if (msg.type === 'restore' || msg.type === 'apply' || msg.type === 'merge') {
+      if (readOnly || userType(user) === 'public' || typeof msg.chunkId !== 'number') return answer(false)
+      if (msg.type === 'restore' && typeof msg.draftNumber === 'number') {
+        await finish(this.core.restore(msg.chunkId, msg.draftNumber, user))
+      } else if (msg.type === 'apply' && typeof msg.expect === 'string' && typeof msg.text === 'string'
+          // accepted suggestion text, recorded as the agent's (the only author a client may name besides itself)
+          && msg.author === 'ai:agent' && mayWrite(this.core.stream, 'ai:agent')) {
+        await finish(this.core.applyAs(msg.chunkId, msg.expect, msg.text, 'ai:agent'))
+      } else if (msg.type === 'merge' && typeof msg.expect === 'string' && typeof msg.text === 'string' && typeof msg.mergeParentId === 'number') {
+        await finish(this.core.merge(msg.chunkId, msg.expect, msg.text, user, msg.mergeParentId))
+      } else answer(false)
     } else if (msg.type === 'flush') {
       await this.onSave()
       this.sendCustomMessage(connection, JSON.stringify({ type: 'flushed' }))

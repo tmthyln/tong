@@ -36,6 +36,9 @@ export type RoomStatus = 'off' | 'connecting' | 'live' | 'reconnecting' | 'faile
  */
 const FIRST_SYNC_MS = 10_000
 
+/** How long a room left while offline keeps trying to send the edits made there. */
+const KEEP_UNSENT_MS = 30 * 60_000
+
 const COLORS = ['#e57373', '#64b5f6', '#81c784', '#ffb74d', '#ba68c8', '#4db6ac']
 
 export function roomNameFor(documentId: number, streamId: number | null) {
@@ -47,6 +50,8 @@ export function useTranslationRoom() {
   const status = ref<RoomStatus>('off')
   const readOnly = ref(false)
   let provider: YProvider | null = null
+  /** The current connection's document, also while it has not synced (no `handle` yet). */
+  let owned: { doc: Y.Doc; undoManager: Y.UndoManager } | null = null
   let failTimer: ReturnType<typeof setTimeout> | null = null
   const draftListeners = new Set<(e: RoomDraftEvent) => void>()
   let flushWaiters: Array<() => void> = []
@@ -70,6 +75,7 @@ export function useTranslationRoom() {
     const color = COLORS[hash % COLORS.length]!
     p.awareness.setLocalStateField('user', { name: me.name, color, colorLight: `${color}33` })
     const undoManager = new Y.UndoManager(text)
+    owned = { doc, undoManager }
     p.on('sync', (synced: boolean) => {
       if (provider !== p) return
       if (synced) {
@@ -115,18 +121,38 @@ export function useTranslationRoom() {
   function disconnect() {
     if (failTimer) clearTimeout(failTimer)
     failTimer = null
-    const h = handle.value
+    const p = provider, own = owned
+    // connection lost after joining: edits made since are only here
+    const unsent = status.value === 'reconnecting'
     handle.value = null
-    provider?.destroy()
     provider = null
-    h?.undoManager.destroy()
-    h?.doc.destroy()
+    owned = null
+    if (p && own) {
+      const destroy = () => { p.destroy(); own.undoManager.destroy(); own.doc.destroy() }
+      if (unsent) sendThenDestroy(p, destroy)
+      else destroy()
+    }
     status.value = 'off'
     readOnly.value = false
     for (const w of flushWaiters) w()
     flushWaiters = []
     for (const w of applyWaiters.values()) w(false)
     applyWaiters.clear()
+  }
+
+  /** Keep a left room's connection trying in the background until its edits have been sent, then close it. */
+  function sendThenDestroy(p: YProvider, destroy: () => void) {
+    p.awareness.setLocalState(null)
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(giveUp)
+      destroy()
+    }
+    const giveUp = setTimeout(finish, KEEP_UNSENT_MS)
+    // the answer with our edits goes out as the sync completes; give the socket a moment to send it
+    p.on('sync', (synced: boolean) => { if (synced) setTimeout(finish, 2000) })
   }
 
   function send(msg: Record<string, unknown>) {
@@ -180,9 +206,10 @@ export function useTranslationRoom() {
     roomReadOnly: readOnly,
     connectRoom: connect,
     disconnectRoom: disconnect,
-    /** Drafts were written elsewhere (retranslation, accepted suggestion): the room brings them in. */
-    syncRoom: (chunkIds?: number[]) => send({ type: 'sync', chunkIds }),
-    restoreInRoom: (chunkId: number, draftNumber: number) => send({ type: 'restore', chunkId, draftNumber }),
+    /** Drafts were written elsewhere (retranslation, accepted suggestion): resolves true once the room has them in. */
+    syncRoom: (chunkIds?: number[]) => request({ type: 'sync', chunkIds }),
+    /** Resolves false when the draft was not restored (offline, refused). */
+    restoreInRoom: (chunkId: number, draftNumber: number) => request({ type: 'restore', chunkId, draftNumber }),
     flushRoom: flush,
     applyInRoom: applyAsAgent,
     mergeInRoom: merge,

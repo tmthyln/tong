@@ -19,7 +19,7 @@ vi.mock('./useTranslationAgent', async () => {
   return { useTranslationAgent: () => ({ state, resolveSuggestion: agent.resolveSuggestion, discussSuggestion: agent.discussSuggestion }) }
 })
 
-import { useProposals } from './useProposals'
+import { EQUAL_WAIT_MS, useProposals } from './useProposals'
 
 const DOC = { id: 1, chunks: [{ id: 7 }, { id: 8 }] } as unknown as Document
 
@@ -105,5 +105,38 @@ describe('merging another stream', () => {
     expect(applyMerge).toHaveBeenCalledWith(7, 'one two three four five', 'one 2 three four five', 50)
     expect(p.proposals.value.some((x) => x.source === 'merge')).toBe(false)
     expect(agent.resolveSuggestion).not.toHaveBeenCalledWith(m.id, expect.anything(), expect.anything())
+  })
+})
+
+describe('resolving a suggestion', () => {
+  it('happens once when its hunks are accepted one after another', async () => {
+    const p = setup({ 7: 'one two three four five' }, [suggestion('s', 7, 'one 2 three four 5')])
+    await p.acceptHunk('s', 0)
+    await p.acceptHunk('s', 0)
+    await nextTick()
+    expect(agent.resolveSuggestion).toHaveBeenCalledTimes(1)
+    expect(agent.resolveSuggestion).toHaveBeenCalledWith('s', 'accept', { applied: { accepted: 2, rejected: 0 } })
+  })
+
+  it('is left to the tab that accepted it; text matching with no decision anywhere counts as accepted', async () => {
+    vi.useFakeTimers()
+    try {
+      const p = setup({ 7: 'one two' }, [suggestion('s', 7, 'one 2')])
+      p.translations.value = { 7: 'one 2' } // accepted in another tab, or typed by hand
+      await nextTick()
+      expect(agent.resolveSuggestion).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(EQUAL_WAIT_MS)
+      expect(agent.resolveSuggestion).toHaveBeenCalledWith('s', 'accept', { applied: { accepted: 1, rejected: 0 } })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a rejected change stays rejected when an identical one before it is accepted', async () => {
+    const p = setup({ 7: 'a cat sat, then a cat ran, and a dog slept' }, [suggestion('s', 7, 'a fox sat, then a fox ran, and a dog slept')])
+    expect(p.proposals.value[0]!.hunks).toHaveLength(2)
+    p.rejectHunk('s', 1)
+    await p.acceptHunk('s', 0)
+    expect(p.proposals.value[0]!.hunks).toEqual([])
   })
 })

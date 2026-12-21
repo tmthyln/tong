@@ -10,7 +10,7 @@ export interface Hunk {
   to: number
   deleted: string
   insert: string
-  /** Stable while the hunk exists: its text and which repeat of the same change it is. */
+  /** Stable while other hunks are decided and the passage is edited: the change and where it falls in the proposed text. */
   key: string
 }
 
@@ -31,23 +31,27 @@ export function proposalHunks(current: string, proposed: string): Hunk[] {
   if (current.trim() && size >= MIN_SIZE_FOR_WHOLE && shared / size < MIN_SHARED_FOR_HUNKS) {
     return [{ from: 0, to: current.length, deleted: current, insert: proposed, key: `whole\u0000${proposed}` }]
   }
-  const raw: Array<{ from: number; to: number; insert: string }> = []
+  /** `at`: where the hunk's text falls in `proposed`, which no decision or edit moves. */
+  const raw: Array<{ from: number; to: number; insert: string; at: number }> = []
   let pos = 0
+  let at = 0
   for (const part of parts) {
     if (part.added) {
       const last = raw[raw.length - 1]
       if (last && last.to === pos) last.insert += part.value
-      else raw.push({ from: pos, to: pos, insert: part.value })
+      else raw.push({ from: pos, to: pos, insert: part.value, at })
+      at += part.value.length
     } else if (part.removed) {
       const last = raw[raw.length - 1]
       if (last && last.to === pos && last.insert === '') last.to = pos + part.value.length
       else if (last && last.to === pos) {
         // added then removed at the same place: fold into one replacement
         last.to = pos + part.value.length
-      } else raw.push({ from: pos, to: pos + part.value.length, insert: '' })
+      } else raw.push({ from: pos, to: pos + part.value.length, insert: '', at })
       pos += part.value.length
     } else {
       pos += part.value.length
+      at += part.value.length
     }
   }
   // merge hunks whose gap is whitespace only (“scaled the” → “climbed up the” reads as one change)
@@ -59,14 +63,10 @@ export function proposalHunks(current: string, proposed: string): Hunk[] {
       last.to = h.to
     } else merged.push({ ...h })
   }
-  const seen = new Map<string, number>()
   // whitespace-only changes (a model re-flowing paragraphs) are not changes worth reviewing
   return merged.filter((h) => /\S/.test(current.slice(h.from, h.to)) || /\S/.test(h.insert)).map((h) => {
     const deleted = current.slice(h.from, h.to)
-    const base = `${deleted}\u0000${h.insert}`
-    const n = seen.get(base) ?? 0
-    seen.set(base, n + 1)
-    return { ...h, deleted, key: `${base}\u0000${n}` }
+    return { from: h.from, to: h.to, insert: h.insert, deleted, key: `${deleted}\u0000${h.insert}\u0000${h.at}` }
   })
 }
 

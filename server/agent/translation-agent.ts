@@ -249,6 +249,8 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
     // ai:agent draft), so nothing is written here; the outcome is logged for later turns.
     const sp = suggestion.payload
     if (payload?.applied && sp.kind === 'translation') {
+      // another tab resolved it already: its counts are the ones that hold
+      if (suggestion.status !== 'pending') return { ok: true, status: suggestion.status }
       const { accepted, rejected } = payload.applied
       this.markSuggestion(id, accepted > 0 ? 'accepted' : 'dismissed')
       this.appendActions([{ type: 'suggestion_reviewed', documentId: sp.documentId, chunkId: sp.chunkId, accepted, rejected, at: new Date().toISOString() }])

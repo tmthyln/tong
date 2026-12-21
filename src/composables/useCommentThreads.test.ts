@@ -24,7 +24,7 @@ describe('useCommentThreads', () => {
     const h = room('<!--seg:7-->\nHe ranked third in seniority among them.')
     const c = useCommentThreads(shallowRef(h), ref(DOC), ref('user:alice'))
     const at = h.text.toString().indexOf('seniority')
-    const id = c.createCommentThread(7, at, at + 'seniority'.length, 'Is this right?')!
+    const id = (c.startCommentDraft(7, at, at + 'seniority'.length), c.submitCommentDraft('Is this right?')!)
     await nextTick()
     expect(c.commentThreads.value[0]).toMatchObject({ id, chunkId: 7, quote: 'seniority', messages: [{ author: 'user:alice', text: 'Is this right?' }] })
     h.text.insert(h.text.toString().indexOf('He'), 'Then ')
@@ -41,7 +41,7 @@ describe('useCommentThreads', () => {
     const h = room('<!--seg:7-->\nThe wind was big.')
     const c = useCommentThreads(shallowRef(h), ref(DOC), ref('user:alice'))
     const at = h.text.toString().indexOf('big')
-    const id = c.createCommentThread(7, at, at + 3, 'Big?')!
+    const id = (c.startCommentDraft(7, at, at + 3), c.submitCommentDraft('Big?')!)
     c.replyToComment(id, 'Or strong?')
     agent.discussComment.mockResolvedValueOnce({ ok: true, reply: '“Strong” fits wind better.', suggestionId: null })
     expect(await c.askAgentAboutComment(id)).toBeNull()
@@ -53,7 +53,35 @@ describe('useCommentThreads', () => {
 
   it('has nothing without the room', () => {
     const c = useCommentThreads(shallowRef(null), ref(DOC), ref('user:alice'))
-    expect(c.createCommentThread(7, 0, 3, 'x')).toBeNull()
+    c.startCommentDraft(7, 0, 3)
+    expect(c.submitCommentDraft('x')).toBeNull()
     expect(c.commentThreads.value).toEqual([])
+  })
+
+  it('keeps a comment being written on its text while others edit', () => {
+    const h = room('<!--seg:7-->\nThe wind was big.')
+    const c = useCommentThreads(shallowRef(h), ref(DOC), ref('user:alice'))
+    const at = h.text.toString().indexOf('big')
+    c.startCommentDraft(7, at, at + 3)
+    h.text.insert(h.text.toString().indexOf('The'), 'All night long. ')
+    c.submitCommentDraft('Big?')
+    const t = c.commentThreads.value[0]!
+    expect(h.text.toString().slice(t.range!.from, t.range!.to)).toBe('big')
+    expect(c.commentDraft.value).toBeNull()
+  })
+
+  it('keeps replies made at the same time in two tabs', () => {
+    const a = room('<!--seg:7-->\nThe wind was big.')
+    const ca = useCommentThreads(shallowRef(a), ref(DOC), ref('user:alice'))
+    ca.startCommentDraft(7, 13, 16)
+    const id = ca.submitCommentDraft('First')!
+    const doc = new Y.Doc()
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(a.doc))
+    const b: RoomHandle = { ...a, doc, text: doc.getText('translation') }
+    const cb = useCommentThreads(shallowRef(b), ref(DOC), ref('user:bob'))
+    ca.replyToComment(id, 'from Alice')
+    cb.replyToComment(id, 'from Bob')
+    Y.applyUpdate(a.doc, Y.encodeStateAsUpdate(b.doc))
+    expect(ca.commentThreads.value[0]!.messages.map((m) => m.text).sort()).toEqual(['First', 'from Alice', 'from Bob'])
   })
 })

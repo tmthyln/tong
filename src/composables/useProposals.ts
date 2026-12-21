@@ -5,7 +5,7 @@
  * passage as the agent's (through the live room when connected) and, once no hunk is left, the suggestion is resolved
  * with the agent (`applied`: nothing more to write); merged text becomes the user's draft recording the other stream's.
  */
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onScopeDispose, reactive, ref, watch } from 'vue'
 import type { Ref } from 'vue'
 import type { Document } from '../types/document'
 import type { Suggestion } from '../types/agent'
@@ -41,6 +41,9 @@ export function replacesMost(current: string, proposed: string): boolean {
   const base = current.trim()
   return base.length >= 40 && proposed.trim().length < base.length * 0.5
 }
+
+/** How long a suggestion whose text is already in the passage waits for the tab that accepted it to say so. */
+export const EQUAL_WAIT_MS = 5000
 
 interface Review { accepted: number; rejected: number; rejectedKeys: Set<string> }
 
@@ -129,16 +132,37 @@ export function useProposals(opts: {
     id: p.id, chunkId: p.chunkId, hunks: p.hunks, active: activeId.value === p.id, busy: busy.value.has(p.id),
   })))
 
-  /** A suggestion with nothing left to decide is resolved with the agent, once. */
-  watch(proposals, (list) => {
+  function resolve(id: string, accepted: number, rejected: number) {
+    if (resolving.has(id)) return
+    resolving.add(id)
+    // stays marked once it worked: the synced state that drops the suggestion arrives a moment later
+    void resolveSuggestion(id, 'accept', { applied: { accepted, rejected } }).then((r) => { if (!r?.ok) resolving.delete(id) })
+  }
+
+  /**
+   * A suggestion with nothing left to decide is resolved with the agent, once. Reviewed here: with this tab's counts.
+   * Otherwise the passage says what was proposed without a decision here — accepted in another tab, which gets time to
+   * report it, or typed by hand, which counts as accepted.
+   */
+  const equalSince = new Map<string, ReturnType<typeof setTimeout>>()
+  watch([proposals, busy], ([list]) => {
     for (const p of list) {
-      if (p.source !== 'agent' || p.hunks.length || busy.value.has(p.id) || resolving.has(p.id)) continue
-      const r = review(p.id)
-      resolving.add(p.id)
-      void resolveSuggestion(p.id, 'accept', { applied: { accepted: r.accepted, rejected: r.rejected } })
-        .finally(() => resolving.delete(p.id))
+      if (p.source !== 'agent' || busy.value.has(p.id)) continue
+      const r = reviews.get(p.id)
+      if (p.hunks.length) {
+        clearTimeout(equalSince.get(p.id))
+        equalSince.delete(p.id)
+      } else if (r && r.accepted + r.rejected > 0) resolve(p.id, r.accepted, r.rejected)
+      else if (!equalSince.has(p.id)) {
+        equalSince.set(p.id, setTimeout(() => {
+          equalSince.delete(p.id)
+          const now = find(p.id)
+          if (now && !now.hunks.length) resolve(p.id, 1, 0)
+        }, EQUAL_WAIT_MS))
+      }
     }
   })
+  onScopeDispose(() => { for (const t of equalSince.values()) clearTimeout(t) })
 
   function find(id: string) {
     return proposals.value.find((p) => p.id === id)
@@ -153,6 +177,7 @@ export function useProposals(opts: {
         ? await (opts.applyMerge?.(p.chunkId, current, text, p.mergeParentId!) ?? Promise.resolve(false))
         : await opts.applyAsAgent(p.chunkId, current, text)
       if (ok) review(p.id).accepted += hunks.length
+      replyError.value = { ...replyError.value, [p.id]: ok ? null : 'Not applied: the passage changed, or the connection is down. Try again.' }
       return ok
     } finally {
       const b = new Set(busy.value)
