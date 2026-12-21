@@ -2108,8 +2108,8 @@ onUnmounted(() => {
 }
 
 .document-content :deep(.entity-underline--highlighted) {
-  background: rgba(var(--v-theme-primary), 0.35);
-  outline: 1px solid rgba(var(--v-theme-primary), 0.6);
+  background: rgba(var(--v-theme-primary), var(--align-entity-fill, 0.4));
+  outline: 1px solid rgb(var(--v-theme-primary));
   border-radius: 2px;
 }
 
@@ -2211,7 +2211,10 @@ onUnmounted(() => {
 <style>
 /* CSS Custom Highlight API (src/aligner/dom.ts) — must stay unscoped: ::highlight() takes no attribute selector. */
 ::highlight(align-hover) {
-  background-color: rgba(var(--v-theme-primary), 0.28);
+  background-color: rgba(var(--v-theme-primary), var(--align-hover-fill, 0.4));
+  text-decoration: underline solid rgb(var(--v-theme-primary));
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
 }
 ::highlight(align-selection) {
   background-color: rgba(var(--v-theme-secondary), 0.35);
@@ -2220,7 +2223,7 @@ onUnmounted(() => {
   text-underline-offset: 3px;
 }
 ::highlight(align-focus) {
-  background-color: rgba(var(--v-theme-primary), 0.14);
+  background-color: rgba(var(--v-theme-primary), var(--align-focus-fill, 0.25));
 }
 ::highlight(align-omission),
 ::highlight(align-addition) {
@@ -2234,7 +2237,7 @@ onUnmounted(() => {
   text-underline-offset: 3px;
 }
 ::highlight(align-entity) {
-  background-color: rgba(var(--v-theme-primary), 0.35);
+  background-color: rgba(var(--v-theme-primary), var(--align-entity-fill, 0.4));
 }
 ::highlight(align-flash) {
   background-color: rgba(var(--v-theme-warning), 0.55);

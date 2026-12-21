@@ -28,7 +28,7 @@
 }
 .translation-editor .cm-selectionBackground,
 .translation-editor .cm-focused .cm-selectionBackground {
-  background: rgba(var(--v-theme-primary), 0.22) !important;
+  background: rgba(var(--v-theme-primary), var(--editor-selection-fill)) !important;
 }
 
 /* The passage being edited: a quiet edge, like the source passage beside it. */
@@ -82,9 +82,31 @@
   vertical-align: middle;
 }
 
+/*
+ * Strength of the blue cross-highlights, shared by both sides (the source side's ::highlight() rules read them too).
+ * A fill strong enough to stand out alone would wash out the text on a dark background, so the matching words also get
+ * a solid underline, which carries the contrast (over 3:1).
+ */
+.v-application {
+  --align-hover-fill: 0.34;
+  --align-focus-fill: 0.2;
+  --align-entity-fill: 0.38;
+  --editor-selection-fill: 0.22;
+}
+.v-application.v-theme--dark {
+  --align-hover-fill: 0.52;
+  --align-focus-fill: 0.34;
+  --align-entity-fill: 0.52;
+  --editor-selection-fill: 0.42;
+}
+
 /* ── Alignment mark layers (same look as the source side's ::highlight() rules in DocumentView) ── */
-.translation-editor .cm-align-hover { background-color: rgba(var(--v-theme-primary), 0.28); }
-.translation-editor .cm-align-focus { background-color: rgba(var(--v-theme-primary), 0.14); }
+.translation-editor .cm-align-hover {
+  background-color: rgba(var(--v-theme-primary), var(--align-hover-fill));
+  /* a shadow, not a text underline: it must not replace an issue or gap mark on the same words */
+  box-shadow: 0 2px 0 rgb(var(--v-theme-primary));
+}
+.translation-editor .cm-align-focus { background-color: rgba(var(--v-theme-primary), var(--align-focus-fill)); }
 .translation-editor .cm-align-selection {
   background-color: rgba(var(--v-theme-secondary), 0.35);
   text-decoration: underline solid rgba(var(--v-theme-secondary), 0.9);
@@ -107,7 +129,10 @@
   text-decoration-thickness: 1px;
   text-underline-offset: 3px;
 }
-.translation-editor .cm-align-entity { background-color: rgba(var(--v-theme-primary), 0.35); }
+.translation-editor .cm-align-entity {
+  background-color: rgba(var(--v-theme-primary), var(--align-entity-fill));
+  box-shadow: 0 2px 0 rgb(var(--v-theme-primary));
+}
 .translation-editor .cm-align-flash {
   background-color: rgba(var(--v-theme-warning), 0.55);
   color: rgb(var(--v-theme-on-surface));
