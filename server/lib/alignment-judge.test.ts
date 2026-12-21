@@ -283,6 +283,100 @@ describe('verdicts across edits and runs', () => {
   })
 })
 
+describe('the grouped first look at linked pairs', () => {
+  // 去了–went, 杭州–Guangzhou, 朋友–friends, 书–books, 买–bought: enough pairs for one request about all of them
+  const trip = (city: string, extra = '') => input('他去了杭州，见了朋友，买了书。', ['他', '去了', '杭州', '，', '见了', '朋友', '，', '买了', '书', '。'],
+    `He went to ${city}, met friends and bought books${extra}.`, ['He', 'went', 'to', city, ',', 'met', 'friends', 'and', 'bought', 'books', '.'],
+    [[0, 0], [1, 1], [2, 3], [4, 5], [5, 6], [7, 8], [8, 9], [9, 10]])
+  /** Wraps a scripted judge: answers the grouped request from p(mistranslated) per pair, and records it. */
+  function withFirstLook(script: Script, p: Record<string, number | null> = {}) {
+    const one = judgeWith(script), grouped: string[][] = []
+    const ask: AskFn = async (state, questions) => {
+      if (!('r0' in questions)) return one.ask(state, questions)
+      const pairs = Object.values(questions as Record<string, { instructions: string }>).map((q) => /^Pair \d+: "(.*)" -> "(.*)"\. How/.exec(q.instructions)!.slice(1).join('|'))
+      grouped.push(pairs)
+      return { tokens: 800, answers: Object.fromEntries(pairs.flatMap((pair, k) => {
+        const bad = pair in p ? p[pair] : 0.001
+        return bad == null ? [] : [[`r${k}`, { equivalent: 0.9 - bad, partial: 0.1, paraphrase: 0, mistranslated: bad, function: 0 }]]
+      })) }
+    }
+    return { ask, asked: one.asked, grouped }
+  }
+
+  it('asks about all pairs in one request, and the full question only about the doubtful one', async () => {
+    const inp = trip('Guangzhou')
+    const j = withFirstLook({ shifted: { '杭州|Guangzhou': { mispaired: 0.02 } } }, { '杭州|Guangzhou': 0.4 })
+    const r = await judgeClassification(j.ask, 'glide', inp, classifyAlignment(inp), 1)
+    expect(j.grouped).toEqual([['去了|went', '杭州|Guangzhou', '见了|met', '朋友|friends', '买了|bought', '书|books']])
+    expect(j.asked).toEqual(['rel:杭州|Guangzhou', 'pair:杭州|Guangzhou'])
+    expect(kinds(r.classification)).toEqual(['mistranslation'])
+    expect(r).toMatchObject({ judged: 6, remaining: 0, truncated: false })
+    expect(pendingCount(r.classification)).toBe(0)
+    expect(r.classification.groups.find((g) => g.src[0] === 1)).toMatchObject({ type: 'equivalent', by: 'glide', pShift: 0.001 })
+    expect(r.usd).toBeCloseTo((800 + 500 + 500) * 0.04 / 1e6, 12)
+  })
+
+  it('never raises an issue from the first look alone', async () => {
+    const inp = trip('Guangzhou')
+    const j = withFirstLook({}, { '杭州|Guangzhou': 0.99 })
+    const r = await judgeClassification(j.ask, 'glide', inp, classifyAlignment(inp), 1)
+    expect(j.asked).toEqual(['rel:杭州|Guangzhou'])
+    expect(validatedIssues(r.classification)).toEqual([])
+  })
+
+  it('asks the full question about a pair the first look did not answer', async () => {
+    const inp = trip('Hangzhou')
+    const j = withFirstLook({}, { '书|books': null })
+    const r = await judgeClassification(j.ask, 'glide', inp, classifyAlignment(inp), 1)
+    expect(j.asked).toEqual(['rel:书|books'])
+    expect(pendingCount(r.classification)).toBe(0)
+  })
+
+  it('leaves the pairs pending when the grouped request fails, and does not ask them one by one', async () => {
+    const inp = trip('Hangzhou')
+    const j = withFirstLook({})
+    const r = await judgeClassification(async (state, q) => {
+      if ('r0' in q) throw new Error('fastino HTTP 503')
+      return j.ask(state, q)
+    }, 'glide', inp, classifyAlignment(inp), 1)
+    expect(j.asked).toEqual([])
+    expect(r).toMatchObject({ judged: 0, remaining: 6, error: 'fastino HTTP 503', truncated: false })
+    const again = withFirstLook({})
+    expect(pendingCount((await judgeClassification(again.ask, 'glide', inp, r.classification, 1)).classification)).toBe(0)
+    expect(again.grouped).toHaveLength(1)
+  })
+
+  it('sends nothing without the budget for it', async () => {
+    const inp = trip('Hangzhou')
+    const j = withFirstLook({})
+    const r = await judgeClassification(j.ask, 'glide', inp, classifyAlignment(inp), 0.0001)
+    expect(j.grouped).toEqual([])
+    expect(r).toMatchObject({ remaining: 6, truncated: true })
+  })
+
+  it('asks directly after a small edit, for a number check, and for a judge it was not measured on', async () => {
+    const before = trip('Guangzhou'), after = trip('Hangzhou')
+    const first = await judgeClassification(withFirstLook({}).ask, 'glide', before, classifyAlignment(before), 1)
+    const only = (c: AlignmentClassification) => ({ ...c, groups: c.groups.map((g, k) => (k < 3 ? classifyAlignment(after).groups[k]! : g)) })
+    const small = withFirstLook({})
+    await judgeClassification(small.ask, 'glide', after, only(first.classification), 1)
+    expect(small.grouped).toEqual([])
+    expect(small.asked.length).toBeGreaterThan(0)
+
+    const clef = withFirstLook({})
+    await judgeClassification(clef.ask, 'clef', before, classifyAlignment(before), 1)
+    expect(clef.grouped).toEqual([])
+    expect(clef.asked.filter((q) => q.startsWith('rel'))).toHaveLength(6)
+
+    const shop = input('我买了三本书和笔，送给朋友。', ['我', '买了', '三', '本', '书', '和', '笔', '，', '送给', '朋友', '。'], 'I bought two books and pens and gave them to friends.',
+      ['I', 'bought', 'two', 'books', 'and', 'pens', 'and', 'gave', 'them', 'to', 'friends', '.'], [[0, 0], [1, 1], [2, 2], [4, 3], [5, 4], [6, 5], [8, 7], [9, 10], [10, 11]])
+    const number = withFirstLook({ shifted: { '三|two': { mispaired: 0 } } })
+    const r = await judgeClassification(number.ask, 'glide', shop, classifyAlignment(shop), 1)
+    expect(number.grouped.flat()).not.toContain('三|two')
+    expect(kinds(r.classification)).toEqual(['number'])
+  })
+})
+
 describe('running the judge', () => {
   it('estimates cost and stops issuing work once over budget', async () => {
     expect(estimateUsd(1000, 'clef')).toBeCloseTo(0.1488, 4)

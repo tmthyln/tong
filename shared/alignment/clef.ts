@@ -38,15 +38,17 @@ export interface JudgeSpec {
   model: string
   label: string
   pricePerM: number // USD per 1M input tokens (output is free for both)
-  tokensPerGroup: number // for estimates and the spend margin; actual spend is metered from reported usage
+  tokensPerGroup: number // of the full question; for (upper) estimates and the spend margin; actual spend is metered from reported usage
   calibrator: Calibrator
+  /** Linked pairs get a grouped first look before the full question (first-look.ts); measured on this judge. */
+  firstLook: boolean
 }
 
 export const JUDGES: Record<JudgeName, JudgeSpec> = {
   // benchmark mean 550 tokens per content group (clef 608); scaled like clef's benchmark -> Tong fiction ratio
-  glide: { name: 'glide', model: 'fastino/GLiDE', label: 'GLiDE 27B (Fastino)', pricePerM: 0.04, tokensPerGroup: 580, calibrator: glideCalibrator },
+  glide: { name: 'glide', model: 'fastino/GLiDE', label: 'GLiDE 27B (Fastino)', pricePerM: 0.04, tokensPerGroup: 580, calibrator: glideCalibrator, firstLook: true },
   // research mean 543 on the benchmark; ~625 on Tong's fiction (production, 2026-12-03)
-  clef: { name: 'clef', model: '@cf/cloudflare/clef', label: 'Clef 27B (Workers AI)', pricePerM: 0.24, tokensPerGroup: 620, calibrator: clefCalibrator },
+  clef: { name: 'clef', model: '@cf/cloudflare/clef', label: 'Clef 27B (Workers AI)', pricePerM: 0.24, tokensPerGroup: 620, calibrator: clefCalibrator, firstLook: false },
 }
 
 /** The judge a run uses when its provider key is configured (the server falls back to clef without FASTINO_API_KEY). */
@@ -63,7 +65,7 @@ export const CLEF_MODEL = JUDGES.clef.model
  */
 export const MISTRANSLATION_MIN_P = 0.6
 
-const LANG_NAME: Record<string, string> = { en: 'English', zh: 'Chinese', de: 'German', fr: 'French', ro: 'Romanian' }
+export const LANG_NAME: Record<string, string> = { en: 'English', zh: 'Chinese', de: 'German', fr: 'French', ro: 'Romanian' }
 
 const ONLY = 'Judge only the words between [[ and ]]; the rest of each sentence is context and may contain other errors that must be ignored. '
 const C_EQUIV = "a direct translation with the same meaning, e.g. 'house' -> 'Haus', 'three years' -> '三年'"
@@ -170,7 +172,7 @@ function marked(text: string, words: readonly Span[], idx: readonly number[], fr
   return out + text.slice(pos, to)
 }
 
-const phrase = (text: string, words: readonly Span[], idx: readonly number[]) =>
+export const phrase = (text: string, words: readonly Span[], idx: readonly number[]) =>
   runs(idx).map((r) => text.slice(words[r[0]!]![0], words[r.at(-1)!]![1])).join(' … ')
 
 const SENTENCE_FINAL = new Set(['。', '！', '？', '!', '?', '.', '；', ';'])

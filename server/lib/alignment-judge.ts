@@ -8,6 +8,7 @@ import {
   askQuestions, checkVerdict, claimState, isCheck, isMispaired, issueAsk, pendingJudgements, withRaisedIssues, type Ask, type Claim,
 } from '../../shared/alignment/judgement'
 import { counterpartLookup, foundFrom, isLoosePair, pendingLookups, recoveredPairs } from '../../shared/alignment/counterparts'
+import { FIRST_LOOK_MIN_PAIRS, firstLookRequests, firstLookVerdict } from '../../shared/alignment/first-look'
 import { isJudged } from '../../shared/alignment/structural'
 import type { AlignmentClassification, AlignmentGroup, ClassifyInput } from '../../shared/alignment/types'
 
@@ -98,10 +99,12 @@ export interface JudgeOutcome {
 
 /**
  * Judge every claim of a classification that has no verdict yet (shared/alignment/judgement.ts), then look for the
- * counterparts of the words left unlinked (shared/alignment/counterparts.ts), within a budget.
+ * counterparts of the words left unlinked (shared/alignment/counterparts.ts), within a budget. With `firstLook`, linked
+ * pairs are looked at together first and only the doubtful ones judged one by one (shared/alignment/first-look.ts).
  */
 export async function judgeClassification(
   ask: AskFn, judge: JudgeName, inp: ClassifyInput, c: AlignmentClassification, budgetUsd: number, at = new Date(),
+  firstLook = JUDGES[judge].firstLook,
 ): Promise<JudgeOutcome> {
   const { pricePerM, tokensPerGroup } = JUDGES[judge]
   let tokens = 0
@@ -150,23 +153,6 @@ export async function judgeClassification(
   const groups = c.groups.map((g) => ({ ...g }))
   const checks = c.issues.filter(isCheck)
   const pending = pendingJudgements({ ...c, issues: checks })
-  let judged = 0, kickedBack = 0
-  const work = [
-    ...pending.issues.map((k) => async () => {
-      const i = checks[k]!
-      const q = issueAsk(i)
-      checks[k] = checkVerdict(i, judge, q === 'link' ? { link: await link(i) }
-        : q === 'gap' ? { gap: await gap(i) } : { untranslated: round(option(await answer(i, q), 'left', 'untranslated')) })
-    }),
-    ...pending.groups.map((k) => async () => {
-      const g = groups[k]!
-      if (g.src.length && g.tgt.length) {
-        const v = await link(g)
-        groups[k] = { src: g.src, tgt: g.tgt, by: judge, ...v }
-        if (isMispaired(v)) kickedBack++
-      } else groups[k] = { ...g, by: judge, p: await gap(g) }
-    }),
-  ]
   /** Runs what fits the budget; returns how many were done. A failure is noted and leaves its claim pending. */
   const attempt = async (jobs: ReadonlyArray<() => Promise<void>>) => {
     let done = 0
@@ -180,9 +166,57 @@ export async function judgeClassification(
     })
     return done
   }
-  judged = await attempt(work)
+
+  // First look at the linked pairs, all in one request. A check's pair (a number, a name) is asked the full question anyway.
+  const checked = new Set(pending.issues.map((k) => checks[k]!).filter((i) => issueAsk(i) === 'link').map((i) => `${i.src}|${i.tgt}`))
+  const linked = firstLook
+    ? pending.groups.filter((k) => { const g = groups[k]!; return !isJudged(g) && g.src.length && g.tgt.length && !checked.has(`${g.src}|${g.tgt}`) }) : []
+  const cleared = new Set<number>()
+  /** Not looked at yet (a failed request, or no budget): left pending, rather than asked one by one at several times the cost. */
+  const held = new Set<number>()
+  if (linked.length >= FIRST_LOOK_MIN_PAIRS) {
+    let planned = 0
+    await attempt(firstLookRequests(inp, groups, linked).flatMap((r) => {
+      const about = Object.values(r.groups).flat()
+      about.forEach((k) => held.add(k))
+      planned += r.tokens
+      if ((planned * pricePerM) / 1e6 + margin > budgetUsd) return []
+      return [async () => {
+        const answers = await request(r.state, r.questions)
+        for (const [q, ks] of Object.entries(r.groups)) {
+          const v = firstLookVerdict(answers[q])
+          for (const k of ks) {
+            held.delete(k)
+            if (!v) continue
+            cleared.add(k)
+            groups[k] = { src: groups[k]!.src, tgt: groups[k]!.tgt, by: judge, type: v.type, p: round(v.p), pShift: round(v.pShift) }
+          }
+        }
+      }]
+    }))
+  }
+
+  let kickedBack = 0
+  const work = [
+    ...pending.issues.map((k) => async () => {
+      const i = checks[k]!
+      const q = issueAsk(i)
+      checks[k] = checkVerdict(i, judge, q === 'link' ? { link: await link(i) }
+        : q === 'gap' ? { gap: await gap(i) } : { untranslated: round(option(await answer(i, q), 'left', 'untranslated')) })
+    }),
+    ...pending.groups.filter((k) => !cleared.has(k) && !held.has(k)).map((k) => async () => {
+      const g = groups[k]!
+      if (g.src.length && g.tgt.length) {
+        const v = await link(g)
+        groups[k] = { src: g.src, tgt: g.tgt, by: judge, ...v }
+        if (isMispaired(v)) kickedBack++
+      } else groups[k] = { ...g, by: judge, p: await gap(g) }
+    }),
+  ]
+  const claims = pending.issues.length + pending.groups.length
+  const judged = cleared.size + await attempt(work)
   // Second pass, once every pair has its verdict: which words are loose depends on the pairs kicked back.
-  const lookups = judged === work.length ? pendingLookups(groups) : []
+  const lookups = judged === claims ? pendingLookups(groups) : []
   const lookedUp = await attempt(lookups.map(({ group, side }) => async () => {
     const g = groups[group]!
     const lookup = counterpartLookup(inp, groups, g, side)
@@ -196,7 +230,7 @@ export async function judgeClassification(
     }
     g.found = { ...g.found, [side]: found }
   }))
-  const remaining = work.length - judged + lookups.length - lookedUp
+  const remaining = claims - judged + lookups.length - lookedUp
   const day = at.toISOString().slice(0, 10)
   const before = c.judged?.spent?.day === day ? c.judged.spent.usd : 0
   return {

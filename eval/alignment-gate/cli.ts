@@ -2,7 +2,7 @@
  * Eval of the gate between word alignment and people: production's judge pass (server/lib/alignment-judge.ts,
  * shared/alignment/judgement.ts) and the agent's fix prompt, on gold alignments and on the local chapters. See README.md.
  *
- *   npm run eval:alignment-gate -- [gate] [recover] [pairs] [tong] [fix] [--judge=glide|clef] [--models=@cf/a,@cf/b] [--n=24] [--verbose]
+ *   npm run eval:alignment-gate -- [gate] [firstlook] [recover] [pairs] [tong] [fix] [--judge=glide|clef] [--no-first-look] [--models=@cf/a,@cf/b] [--n=24] [--verbose]
  *
  * Auth: FASTINO_API_KEY (env or .dev.vars) for GLiDE; CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID or the wrangler login for
  * clef and the fix models.
@@ -17,11 +17,12 @@ import { askFastino, judgeClassification, type AskFn, type JudgeOutcome } from '
 import { ALIGNMENT_FIX_MAX_TOKENS, alignmentFixPrompt, parseAlignmentFix } from '../../server/lib/agent/alignment-followup'
 import { mapLimit } from '../../server/lib/map-limit'
 import { localDevDbPath } from '../../server/lib/test/sqlite-d1'
-import { JUDGES, simplifyAnswers, type JudgeName } from '../../shared/alignment/clef'
+import { JUDGES, MISTRANSLATION_MIN_P, readout, simplifyAnswers, type JudgeName } from '../../shared/alignment/clef'
 import { groupText } from '../../shared/alignment/checks'
 import { classifyAlignment } from '../../shared/alignment/classify'
 import { recoveredPairs } from '../../shared/alignment/counterparts'
-import { isCheck, isMispaired, trustedLinks, validatedIssues, withRaisedIssues } from '../../shared/alignment/judgement'
+import { firstLookRequests, firstLookVerdict, FIRST_LOOK_MIN_P } from '../../shared/alignment/first-look'
+import { askQuestions, claimState, isCheck, isMispaired, issueAsk, pendingJudgements, trustedLinks, validatedIssues, withRaisedIssues } from '../../shared/alignment/judgement'
 import { isStop } from '../../shared/alignment/lexicon'
 import type { AlignmentClassification, AlignmentGroup, AlignmentIssue, ClassifyInput, GroupType, IssueKind, Link, Span } from '../../shared/alignment/types'
 import { cachedRawRun, type CacheStats } from '../common/cache'
@@ -35,6 +36,8 @@ const want = (part: string) => !parts.length || parts.includes(part)
 const verbose = args.includes('--verbose')
 const judge = (flag('judge') ?? 'glide') as JudgeName
 const N = Number(flag('n') ?? 24)
+/** Linked pairs looked at together first, as in production; `--no-first-look` = the full question for every pair. */
+const firstLook = JUDGES[judge].firstLook && !args.includes('--no-first-look')
 
 // ------------------------------------------------------------------ the judge, through the response cache
 
@@ -54,7 +57,7 @@ const ask: AskFn = async (state, questions) => {
   return { answers: simplifyAnswers(r.answers ?? {}), tokens: r.usage?.input_tokens ?? r.usage?.prompt_tokens ?? 0 }
 }
 async function run(inp: ClassifyInput, c: AlignmentClassification): Promise<JudgeOutcome> {
-  const r = await judgeClassification(ask, judge, inp, c, Infinity)
+  const r = await judgeClassification(ask, judge, inp, c, Infinity, new Date(), firstLook)
   if (r.error) throw new Error(r.error)
   return r
 }
@@ -340,7 +343,95 @@ async function fix() {
   }
 }
 
+// ------------------------------------------------------------------ the grouped first look
+
+/**
+ * What the first look (shared/alignment/first-look.ts) would clear, against the full question asked of every pair: the
+ * flags it loses, what it costs. `deen` and the planted errors were not used to design it.
+ */
+async function firstlook() {
+  interface Case { inp: ClassifyInput; groups: AlignmentGroup[]; which: number[]; gold?: (g: AlignmentGroup) => GroupType | undefined }
+  const has = (xs: readonly number[], ys: readonly number[]) => xs.some((x) => ys.includes(x))
+  /** The linked pairs production would look at: content words, without those a check asks about anyway. */
+  const caseOf = (inp: ClassifyInput, gold?: Case['gold']): Case => {
+    const c = classifyAlignment(inp), checked = new Set(c.issues.filter((i) => isCheck(i) && issueAsk(i) === 'link').map((i) => `${i.src}|${i.tgt}`))
+    const which = pendingJudgements(c).groups.filter((k) => { const g = c.groups[k]!; return g.src.length && g.tgt.length && !checked.has(`${g.src}|${g.tgt}`) })
+    return { inp, groups: c.groups, which, gold }
+  }
+  const bench = (set: keyof typeof SETS) => records(set).map((r) => caseOf(inputOf(r), (g) => {
+    const about = r.groups.filter((x) => has(g.src, x.s) && has(g.tgt, x.t))
+    return about.find((x) => x.type === 'shifted')?.type ?? about[0]?.type
+  }))
+  const deen = (JSON.parse(readFileSync(join(HERE, 'fixtures/deen-bench.json'), 'utf8')) as { records: Rec[] }).records.map((r): Case => {
+    const aligned = r.groups.filter((g) => g.s.length && g.t.length && g.type !== 'function') // no aligner links: gold pairs
+    const type = new Map(aligned.map((g) => [`${g.s}|${g.t}`, g.type]))
+    const groups = aligned.map((g): AlignmentGroup => ({ src: g.s, tgt: g.t, type: 'equivalent', by: 'rule' }))
+    return { inp: inputOf(r), groups, which: groups.map((_, k) => k), gold: (g) => type.get(`${g.src}|${g.tgt}`) }
+  })
+  /** Several errors per chapter passage: a word swapped for a wrong one, or for another phrase of the passage. */
+  const planted = (how: 'swap' | 'phrase') => {
+    const rnd = random(how === 'swap' ? 3 : 4)
+    return passages().map(({ inp }): Case => {
+      const text = (x: ClassifyInput, g: AlignmentGroup) => groupText(x.tgtText, x.tgtWords, g.tgt)
+      const solid = (g: AlignmentGroup) => g.type === 'equivalent' && g.src.length > 0 && g.tgt.length > 0 && g.tgt.every((x, k) => !k || x === g.tgt[k - 1]! + 1)
+      const all = classifyAlignment(inp).groups.filter(solid)
+      const targets = all.filter((g) => (how === 'swap' ? SWAPS[text(inp, g).toLowerCase()] : g.src.length >= 1 && groupText(inp.srcText, inp.srcWords, g.src).length >= 2))
+      const chosen = targets.map((g) => [rnd(), g] as const).sort((a, b) => a[0] - b[0]).slice(0, 5).map(([, g]) => g)
+      let now = inp
+      const done: number[][] = []
+      for (const t of chosen) {
+        const g = classifyAlignment(now).groups.find((x) => solid(x) && String(x.src) === String(t.src))
+        const other = targets[Math.floor(rnd() * targets.length)]!
+        const to = how === 'swap' ? SWAPS[text(inp, t).toLowerCase()]! : text(inp, other)
+        if (!g || to.toLowerCase() === text(inp, t).toLowerCase()) continue
+        now = replaceWords(now, g.tgt, to)
+        done.push(t.src)
+      }
+      const c = caseOf(now)
+      return { ...c, gold: (g) => (done.some((d) => String(d) === String(g.src)) ? 'shifted' : undefined) }
+    }).filter((c) => c.which.some((k) => c.gold!(c.groups[k]!)))
+  }
+  const sets: Array<[string, Case[], boolean]> = [
+    ['benchmark sentences', bench('sentences'), true], ['benchmark paragraphs', bench('paragraphs'), true], ['German-English, gold pairs (held out)', deen, true],
+    ['local chapters', passages().map((p) => caseOf(p.inp)), true],
+    ['planted wrong words (held out)', planted('swap'), false], ['planted wrong phrases (held out)', planted('phrase'), false],
+  ]
+  console.log(`\n## firstlook (${judge}): the full question for every pair, against a first look (p >= ${FIRST_LOOK_MIN_P} goes on)`)
+  for (const [name, cases, everyPair] of sets) {
+    const n = { pairs: 0, again: 0, flags: 0, lost: 0, gold: 0, goldFull: 0, goldKept: 0, before: 0, after: 0, asked: 0 }
+    const partial = { full: [0, 0], first: [0, 0], gold: 0 }
+    const lost: string[] = []
+    await mapLimit(cases, 6, async ({ inp, groups, which, gold }) => {
+      const cleared = new Map<number, GroupType>()
+      for (const r of firstLookRequests(inp, groups, which)) {
+        const a = await ask(r.state, r.questions)
+        n.after += a.tokens
+        for (const [q, ks] of Object.entries(r.groups)) { const v = firstLookVerdict(a.answers[q]); if (v) for (const k of ks) cleared.set(k, v.type) }
+      }
+      n.pairs += which.length
+      n.again += which.filter((k) => !cleared.has(k)).length
+      await mapLimit(everyPair ? which : which.filter((k) => gold!(groups[k]!) === 'shifted'), 4, async (k) => {
+        const g = groups[k]!, a = await ask(claimState(inp, g, 'link'), askQuestions('link', inp.srcLang)), v = readout(a.answers, judge)
+        const flagged = v.type === 'shifted' && v.pShift >= MISTRANSLATION_MIN_P, type = gold?.(g), kept = !cleared.has(k)
+        n.asked++
+        n.before += a.tokens
+        if (kept) n.after += a.tokens
+        if (flagged) { n.flags++; if (!kept) { n.lost++; lost.push(`  lost: ${groupText(inp.srcText, inp.srcWords, g.src)} -> ${groupText(inp.tgtText, inp.tgtWords, g.tgt)} (${v.pShift.toFixed(2)}${type ? `, gold ${type}` : ''})`) } }
+        if (type === 'shifted') { n.gold++; if (flagged) { n.goldFull++; if (kept) n.goldKept++ } }
+        if (type === 'partial') partial.gold++
+        for (const [t, x] of [[v.type, partial.full], [cleared.get(k) ?? v.type, partial.first]] as const) if (t === 'partial') { x[0]!++; if (type === 'partial') x[1]!++ }
+      })
+    })
+    console.log(`${name}: ${n.pairs} pairs, ${pct(n.again, n.pairs)} asked again; flags of the full question ${n.flags}, lost ${n.lost}`
+      + (n.gold ? `; real errors ${n.gold}, found before ${n.goldFull}, now ${n.goldKept}` : '')
+      + (everyPair ? `; tokens per pair ${Math.round(n.before / n.asked)} -> ${Math.round(n.after / n.pairs)} (${pct(n.after, n.before)})` : '')
+      + (partial.gold ? `; “partial” P/R ${pct(partial.full[1]!, partial.full[0]!)}/${pct(partial.full[1]!, partial.gold)} -> ${pct(partial.first[1]!, partial.first[0]!)}/${pct(partial.first[1]!, partial.gold)}` : ''))
+    if (lost.length && (verbose || lost.length <= 10)) console.log(lost.join('\n'))
+  }
+}
+
 if (want('gate')) for (const set of ['sentences', 'paragraphs'] as const) await gate(set)
+if (want('firstlook')) await firstlook()
 if (want('recover')) for (const set of ['sentences', 'paragraphs'] as const) await recover(set)
 if (want('pairs')) await pairs()
 if (want('tong')) await tong()
