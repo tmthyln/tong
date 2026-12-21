@@ -42,3 +42,15 @@ describe('appendMessage', () => {
     expect(m[0]!.text).toBe('5')
   })
 })
+
+describe('parseDiscussionReply on broken JSON', () => {
+  it('reads fields that hold raw newlines', () => {
+    const r = parseDiscussionReply('{"reply": "Done.", "translation": "Para one.\n\nPara two."}')
+    expect(r).toEqual({ reply: 'Done.', translation: 'Para one.\n\nPara two.' })
+  })
+
+  it('keeps the reply but drops a translation cut off at the output limit', () => {
+    const r = parseDiscussionReply('{"reply": "I will change it.", "translation": "Bashu has long held the renown of')
+    expect(r).toEqual({ reply: 'I will change it.', translation: null })
+  })
+})

@@ -149,3 +149,52 @@
 .translation-editor .cm-searchMatch-selected {
   background: rgba(var(--v-theme-warning), 0.6);
 }
+
+/* ── Proposed changes (agent suggestions as tracked changes) ── */
+.translation-editor .cm-sugg-del {
+  text-decoration: line-through;
+  text-decoration-color: rgba(var(--v-theme-error), 0.9);
+  background: rgba(var(--v-theme-error), 0.12);
+  color: rgba(var(--v-theme-on-surface), 0.7);
+  cursor: pointer;
+}
+.translation-editor .cm-sugg-ins {
+  position: relative;
+}
+.translation-editor .cm-sugg-ins-text {
+  background: rgba(var(--v-theme-success), 0.18);
+  text-decoration: underline;
+  text-decoration-color: rgba(var(--v-theme-success), 0.9);
+  text-underline-offset: 3px;
+}
+.translation-editor .cm-sugg--active.cm-sugg-del,
+.translation-editor .cm-sugg--active .cm-sugg-ins-text {
+  outline: 1px solid rgba(var(--v-theme-success), 0.8);
+  outline-offset: 1px;
+}
+/* accept / reject: tiny buttons after each change, clearer on hover */
+.translation-editor .cm-sugg-actions {
+  display: inline-flex;
+  gap: 1px;
+  margin: 0 2px;
+  vertical-align: 1px;
+  opacity: 0.55;
+}
+.translation-editor .cm-sugg-ins:hover .cm-sugg-actions,
+.translation-editor .cm-sugg--active .cm-sugg-actions,
+.translation-editor .cm-sugg-actions:focus-within {
+  opacity: 1;
+}
+.translation-editor .cm-sugg-btn {
+  font-size: 0.7rem;
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
+  cursor: pointer;
+}
+.translation-editor .cm-sugg-btn:first-child:hover { background: rgba(var(--v-theme-success), 0.3); }
+.translation-editor .cm-sugg-btn:last-child:hover { background: rgba(var(--v-theme-error), 0.25); }
+.translation-editor .cm-sugg-btn:disabled { opacity: 0.4; cursor: default; }

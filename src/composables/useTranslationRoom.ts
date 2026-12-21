@@ -50,6 +50,7 @@ export function useTranslationRoom() {
   let failTimer: ReturnType<typeof setTimeout> | null = null
   const draftListeners = new Set<(e: RoomDraftEvent) => void>()
   let flushWaiters: Array<() => void> = []
+  const applyWaiters = new Map<string, (ok: boolean) => void>()
 
   function connect(documentId: number, streamId: number | null, me: { id: string; name: string }) {
     disconnect()
@@ -89,7 +90,7 @@ export function useTranslationRoom() {
     })
     p.on('custom-message', (raw: string) => {
       if (provider !== p) return
-      let msg: { type?: string; readOnly?: boolean }
+      let msg: { type?: string; readOnly?: boolean; ok?: boolean; ref?: string }
       try {
         msg = JSON.parse(raw)
       } catch {
@@ -97,7 +98,10 @@ export function useTranslationRoom() {
       }
       if (msg.type === 'hello') readOnly.value = !!msg.readOnly
       else if (msg.type === 'draft') for (const fn of draftListeners) fn(msg as RoomDraftEvent)
-      else if (msg.type === 'flushed') {
+      else if (msg.type === 'applied' && msg.ref) {
+        applyWaiters.get(msg.ref)?.(!!msg.ok)
+        applyWaiters.delete(msg.ref)
+      } else if (msg.type === 'flushed') {
         const ws = flushWaiters
         flushWaiters = []
         for (const w of ws) w()
@@ -121,6 +125,8 @@ export function useTranslationRoom() {
     readOnly.value = false
     for (const w of flushWaiters) w()
     flushWaiters = []
+    for (const w of applyWaiters.values()) w(false)
+    applyWaiters.clear()
   }
 
   function send(msg: Record<string, unknown>) {
@@ -135,6 +141,20 @@ export function useTranslationRoom() {
       const t = setTimeout(() => { flushWaiters = flushWaiters.filter((w) => w !== done); resolve() }, 4000)
       flushWaiters.push(done)
       send({ type: 'flush' })
+    })
+  }
+
+  /**
+   * Put accepted suggestion text into a passage as the agent's. Resolves false when the passage changed since `expect`
+   * (or the room did not answer).
+   */
+  function applyAsAgent(chunkId: number, expect: string, text: string): Promise<boolean> {
+    if (!provider || status.value !== 'live') return Promise.resolve(false)
+    const ref = crypto.randomUUID()
+    return new Promise((resolve) => {
+      const t = setTimeout(() => { applyWaiters.delete(ref); resolve(false) }, 8000)
+      applyWaiters.set(ref, (ok) => { clearTimeout(t); resolve(ok) })
+      send({ type: 'apply', chunkId, expect, text, author: 'ai:agent', ref })
     })
   }
 
@@ -155,6 +175,7 @@ export function useTranslationRoom() {
     syncRoom: (chunkIds?: number[]) => send({ type: 'sync', chunkIds }),
     restoreInRoom: (chunkId: number, draftNumber: number) => send({ type: 'restore', chunkId, draftNumber }),
     flushRoom: flush,
+    applyInRoom: applyAsAgent,
     onRoomDraft: onDraft,
   }
 }

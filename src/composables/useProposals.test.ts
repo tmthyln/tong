@@ -1,0 +1,86 @@
+/**
+ * Agent suggestions as tracked changes: which proposal a passage shows inline, hunk decisions, and resolving the
+ * suggestion with the agent once nothing is left to decide.
+ */
+import { describe, expect, it, vi } from 'vitest'
+import { nextTick, ref } from 'vue'
+import type { Document } from '../types/document'
+import type { Suggestion } from '../types/agent'
+
+const agent = vi.hoisted(() => ({
+  state: { value: null as { suggestions: Suggestion[] } | null },
+  resolveSuggestion: vi.fn(async () => ({ ok: true })),
+  discussSuggestion: vi.fn(async () => ({ ok: true, reply: 'ok' })),
+}))
+vi.mock('./useTranslationAgent', async () => {
+  const { ref: vref } = await import('vue')
+  const state = vref<{ suggestions: Suggestion[] } | null>(null)
+  agent.state = state
+  return { useTranslationAgent: () => ({ state, resolveSuggestion: agent.resolveSuggestion, discussSuggestion: agent.discussSuggestion }) }
+})
+
+import { useProposals } from './useProposals'
+
+const DOC = { id: 1, chunks: [{ id: 7 }, { id: 8 }] } as unknown as Document
+
+function suggestion(id: string, chunkId: number, translation: string, createdAt = '2026-12-20T00:00:00Z'): Suggestion {
+  return {
+    id, kind: 'translation', surface: 'inline', status: 'pending', documentId: 1, chunkId, entityId: null,
+    payload: { kind: 'translation', documentId: 1, chunkId, translation }, originBranchId: null, createdAt,
+  } as Suggestion
+}
+
+function setup(texts: Record<number, string>, suggestions: Suggestion[]) {
+  agent.state.value = { suggestions }
+  agent.resolveSuggestion.mockClear()
+  const translations = ref(texts)
+  const applyAsAgent = vi.fn(async (chunkId: number, _expect: string, text: string) => {
+    translations.value = { ...translations.value, [chunkId]: text }
+    return true
+  })
+  const p = useProposals({ document: ref(DOC), enabled: ref(true), translations, applyAsAgent })
+  return { ...p, translations, applyAsAgent }
+}
+
+describe('useProposals', () => {
+  it('shows the newest proposal of a passage inline, a cut-down one only in its card', () => {
+    const p = setup(
+      { 7: 'He scaled the cliff in one go, without stopping to rest.', 8: 'Wind.' },
+      [suggestion('old', 7, 'He climbed the cliff in one go, without stopping to rest.', '2026-12-19'),
+        suggestion('new', 7, 'He scaled the steep cliff in one go, without stopping to rest.', '2026-12-20'),
+        suggestion('frag', 7, 'the steep cliff', '2026-12-21')],
+    )
+    const byId = Object.fromEntries(p.proposals.value.map((x) => [x.id, x]))
+    expect(byId.frag!.replacesMost).toBe(true)
+    expect(byId.frag!.inline).toBe(false)
+    expect(byId.new!.inline).toBe(true)
+    expect(byId.old!.inline).toBe(false)
+    expect(p.editorProposals.value.map((x) => x.id)).toEqual(['new'])
+    p.activeProposalId.value = 'old' // opening a card shows that one instead
+    expect(p.editorProposals.value.map((x) => x.id)).toEqual(['old'])
+  })
+
+  it('accepts and rejects hunk by hunk, then resolves the suggestion as reviewed', async () => {
+    const p = setup({ 7: 'one two three four five' }, [suggestion('s', 7, 'one 2 three four 5')])
+    expect(p.proposals.value[0]!.hunks.map((h) => h.insert)).toEqual(['2', '5'])
+    await p.acceptHunk('s', 0)
+    expect(p.applyAsAgent).toHaveBeenCalledWith(7, 'one two three four five', 'one 2 three four five')
+    expect(p.proposals.value[0]!.hunks.map((h) => h.insert)).toEqual(['5'])
+    p.rejectHunk('s', 0)
+    await nextTick()
+    expect(agent.resolveSuggestion).toHaveBeenCalledWith('s', 'accept', { applied: { accepted: 1, rejected: 1 } })
+  })
+
+  it('reject all resolves with nothing accepted', async () => {
+    const p = setup({ 7: 'one two three' }, [suggestion('s', 7, 'one 2 3')])
+    p.rejectAllHunks('s')
+    await nextTick()
+    expect(agent.resolveSuggestion).toHaveBeenCalledWith('s', 'accept', { applied: { accepted: 0, rejected: 1 } })
+  })
+
+  it('shows nothing in another stream', () => {
+    agent.state.value = { suggestions: [suggestion('s', 7, 'x y')] }
+    const p = useProposals({ document: ref(DOC), enabled: ref(false), translations: ref({ 7: 'a b' }), applyAsAgent: async () => true })
+    expect(p.proposals.value).toEqual([])
+  })
+})

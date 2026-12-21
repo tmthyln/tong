@@ -385,3 +385,124 @@ const layersField = StateField.define<ReadonlyMap<string, DecorationSet>>({
 export function markLayers(): Extension {
   return layersField
 }
+
+// ── Proposed changes (tracked-changes markup) ─────────────────────────────────
+
+/** A proposal's hunks in document positions (TranslationEditor converts from passage offsets). */
+export interface DocProposal {
+  id: string
+  hunks: ReadonlyArray<{ from: number; to: number; insert: string }>
+  /** Highlighted with its card (hovered or open). */
+  active?: boolean
+  /** Waiting for an accepted hunk to land: buttons disabled. */
+  busy?: boolean
+}
+
+export interface ProposalActions {
+  accept(id: string, hunk: number): void
+  reject(id: string, hunk: number): void
+  open(id: string): void
+}
+
+export const proposalActions = Facet.define<ProposalActions, ProposalActions | null>({ combine: (v) => v[0] ?? null })
+export const setProposals = StateEffect.define<readonly DocProposal[]>()
+
+class InsertWidget extends WidgetType {
+  constructor(readonly text: string, readonly id: string, readonly hunk: number, readonly active: boolean, readonly busy: boolean) { super() }
+  eq(o: InsertWidget) {
+    return o.text === this.text && o.id === this.id && o.hunk === this.hunk && o.active === this.active && o.busy === this.busy
+  }
+  toDOM(view: EditorView) {
+    const wrap = document.createElement('span')
+    wrap.className = `cm-sugg-ins${this.active ? ' cm-sugg--active' : ''}`
+    wrap.dataset.proposal = this.id
+    if (this.text) {
+      const t = document.createElement('span')
+      t.className = 'cm-sugg-ins-text'
+      t.textContent = this.text
+      wrap.appendChild(t)
+    }
+    const actions = document.createElement('span')
+    actions.className = 'cm-sugg-actions'
+    const button = (label: string, title: string, run: (a: ProposalActions) => void) => {
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.className = 'cm-sugg-btn'
+      b.textContent = label
+      b.title = title
+      b.setAttribute('aria-label', title)
+      b.disabled = this.busy
+      b.addEventListener('mousedown', (e) => e.preventDefault()) // keep the editor's selection
+      b.addEventListener('click', (e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        const a = view.state.facet(proposalActions)
+        if (a) run(a)
+      })
+      return b
+    }
+    const what = this.text ? `“${this.text.trim().slice(0, 40)}”` : 'this deletion'
+    actions.append(
+      button('✓', `Accept ${what}`, (a) => a.accept(this.id, this.hunk)),
+      button('✕', `Reject ${what}`, (a) => a.reject(this.id, this.hunk)),
+    )
+    wrap.appendChild(actions)
+    return wrap
+  }
+  ignoreEvent() { return true }
+}
+
+const delDeco = new Map<string, Decoration>()
+function deletedMark(id: string, active: boolean): Decoration {
+  const key = `${id}|${active}`
+  let d = delDeco.get(key)
+  if (!d) {
+    d = Decoration.mark({ class: `cm-sugg-del${active ? ' cm-sugg--active' : ''}`, attributes: { 'data-proposal': id } })
+    delDeco.set(key, d)
+  }
+  return d
+}
+
+interface ProposalsValue { deco: DecorationSet; reveal: ReadonlyArray<readonly [number, number]> }
+
+const proposalsField = StateField.define<ProposalsValue>({
+  create: () => ({ deco: Decoration.none, reveal: [] }),
+  update(v, tr) {
+    let next = tr.docChanged ? { deco: v.deco.map(tr.changes), reveal: v.reveal.map(([a, b]) => [tr.changes.mapPos(a), tr.changes.mapPos(b)] as const) } : v
+    for (const e of tr.effects) {
+      if (!e.is(setProposals)) continue
+      const len = tr.state.doc.length
+      const ranges: Range<Decoration>[] = []
+      const reveal: Array<readonly [number, number]> = []
+      for (const p of e.value) {
+        p.hunks.forEach((h, i) => {
+          const from = Math.max(0, Math.min(len, h.from)), to = Math.max(from, Math.min(len, h.to))
+          if (to > from) ranges.push(deletedMark(p.id, !!p.active).range(from, to))
+          ranges.push(Decoration.widget({ widget: new InsertWidget(h.insert, p.id, i, !!p.active, !!p.busy), side: 1 }).range(to))
+          reveal.push([from, to])
+        })
+      }
+      next = { deco: Decoration.set(ranges, true), reveal }
+    }
+    return next
+  },
+  provide: (f) => [
+    EditorView.decorations.from(f, (v) => v.deco),
+    revealRanges.compute([f], (s) => s.field(f).reveal),
+  ],
+})
+
+/** Clicking deleted text opens its proposal's card. */
+const openOnClick = EditorView.domEventHandlers({
+  mousedown(e, view) {
+    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-proposal]')
+    const id = el?.dataset.proposal
+    if (!id) return false
+    view.state.facet(proposalActions)?.open(id)
+    return false
+  },
+})
+
+export function proposals(): Extension {
+  return [proposalsField, openOnClick]
+}

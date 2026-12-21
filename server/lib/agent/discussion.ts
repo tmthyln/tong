@@ -18,7 +18,10 @@ function transcript(messages: readonly ThreadMessage[]): string {
 }
 
 const REPLY_FORMAT = `Reply with JSON only: {"reply": "your answer to the user, one to four sentences, plain text", "translation": "a revised translation of the WHOLE passage, keeping its wording everywhere you are not changing, or null"}
-Give a translation only when the conversation calls for a change; never shorten the passage to the part under discussion.`
+Give a translation only when the conversation calls for a change; never shorten the passage to the part under discussion, and keep its line and paragraph breaks exactly (write them as \\n in the JSON string).`
+
+/** Room for a whole revised passage in the reply (Workers AI's default output limit is 256 tokens). */
+export const DISCUSSION_MAX_TOKENS = 3000
 
 export interface SuggestionDiscussion {
   source: string
@@ -73,14 +76,35 @@ ${transcript(d.messages)}`,
 
 export interface DiscussionReply { reply: string; translation: string | null }
 
-/** The model's JSON reply; a reply that is not JSON is taken as plain text with no revision. */
-export function parseDiscussionReply(text: string): DiscussionReply {
+/** A JSON string field read from malformed JSON (raw newlines inside it, or the reply cut off); null if absent or unclosed. */
+function looseField(text: string, name: string): string | null {
+  const m = new RegExp(`"${name}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`, 's').exec(text)
+  if (!m) return null
   try {
-    const o = JSON.parse(extractJsonObject(stripJsonFences(text))) as Record<string, unknown>
+    return JSON.parse(`"${m[1]!.replace(/\n/g, '\\n').replace(/\r/g, '')}"`) as string
+  } catch {
+    return m[1]!
+  }
+}
+
+/**
+ * The model's JSON reply. Models often break the JSON (raw newlines in a multi-paragraph translation, a reply cut off at
+ * the output limit): the fields are then read loosely, and a translation that never closed is dropped, never applied.
+ * A reply with no JSON at all is taken as plain text with no revision.
+ */
+export function parseDiscussionReply(text: string): DiscussionReply {
+  const body = stripJsonFences(text)
+  try {
+    const o = JSON.parse(extractJsonObject(body)) as Record<string, unknown>
     const reply = typeof o.reply === 'string' ? o.reply.trim() : ''
     const translation = typeof o.translation === 'string' && o.translation.trim() ? o.translation.trim() : null
     if (reply || translation) return { reply: reply || 'I revised the proposal.', translation }
-  } catch { /* not JSON */ }
+  } catch { /* malformed: read the fields loosely */ }
+  if (/"reply"\s*:/.test(body)) {
+    const reply = looseField(body, 'reply')?.trim() ?? ''
+    const translation = looseField(body, 'translation')?.trim() || null
+    return { reply: reply || (translation ? 'I revised the proposal.' : 'Sorry, my answer was cut off.'), translation }
+  }
   return { reply: text.trim() || 'Sorry, I could not answer that.', translation: null }
 }
 

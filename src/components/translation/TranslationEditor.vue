@@ -16,9 +16,10 @@ import { closeSearchPanel, search, searchKeymap } from '@codemirror/search'
 import { buildDocText, sanitize, segmentAt, segmentText } from '../../../shared/translation/segments'
 import type { Segment } from '../../../shared/translation/segments'
 import {
-  externalChange, livePreview, markLayers, passagePlaceholder, passages as passagesExt, segmentsField,
-  setMarkLayer, setPassageClasses, setRowPads,
+  externalChange, livePreview, markLayers, passagePlaceholder, passages as passagesExt, proposalActions, proposals as proposalsExt,
+  segmentsField, setMarkLayer, setPassageClasses, setProposals, setRowPads,
 } from '@/editor/extensions'
+import type { Hunk } from '@/editor/proposals'
 import type { DraftSurface, PassageSpan } from '@/editor/surface'
 import { yCollab, ySyncAnnotation, yUndoManagerKeymap } from 'y-codemirror.next'
 import type { RoomHandle } from '@/composables/useTranslationRoom'
@@ -35,6 +36,8 @@ const props = defineProps<{
   label?: string
   /** The live room: when set, the editor edits its shared text (other tabs and people) instead of `texts`. */
   room?: RoomHandle | null
+  /** Proposed revisions shown as tracked changes (hunks in passage offsets). */
+  proposals?: ReadonlyArray<{ id: string; chunkId: number; hunks: readonly Hunk[]; active?: boolean; busy?: boolean }>
 }>()
 
 const emit = defineEmits<{
@@ -47,6 +50,9 @@ const emit = defineEmits<{
   rows: [heights: Record<number, number>]
   /** Passage texts were patched in from `texts` (marks drawn against the old text may need redrawing). */
   synced: []
+  acceptHunk: [proposalId: string, hunk: number]
+  rejectHunk: [proposalId: string, hunk: number]
+  openProposal: [proposalId: string]
 }>()
 
 /** Space between rows, below the taller side. */
@@ -188,6 +194,12 @@ function createState(): EditorState {
         passagesExt(),
         livePreview(),
         markLayers(),
+        proposalsExt(),
+        proposalActions.of({
+          accept: (id, i) => emit('acceptHunk', id, i),
+          reject: (id, i) => emit('rejectHunk', id, i),
+          open: (id) => emit('openProposal', id),
+        }),
         editableConf.of(editableExt(props.editable)),
         keymap.of([
           { key: 'Alt-ArrowUp', run: jumpPassage(-1) },
@@ -226,6 +238,7 @@ onMounted(() => {
   if (!host.value) return
   view = new EditorView({ parent: host.value, state: createState() })
   if (props.passageClasses) view.dispatch({ effects: setPassageClasses.of(props.passageClasses) })
+  pushProposals()
   measure()
 })
 
@@ -248,9 +261,22 @@ watch(() => props.room, () => {
     const t = segmentText(view.state.doc, seg)
     if (t !== passageText(seg.chunkId)) emit('edit', seg.chunkId, t, false)
   }
+  pushProposals()
   measure()
   emit('synced')
 })
+function pushProposals() {
+  if (!view) return
+  const byId = new Map(segments().map((s) => [s.chunkId, s]))
+  view.dispatch({
+    effects: setProposals.of((props.proposals ?? []).flatMap((p) => {
+      const s = byId.get(p.chunkId)
+      if (!s) return []
+      return [{ id: p.id, active: p.active, busy: p.busy, hunks: p.hunks.map((h) => ({ from: s.from + h.from, to: s.from + h.to, insert: h.insert })) }]
+    })),
+  })
+}
+watch(() => props.proposals, pushProposals, { deep: true })
 watch(() => props.editable, (e) => view?.dispatch({ effects: editableConf.reconfigure(editableExt(e)) }))
 watch(() => props.passageClasses, (c) => view?.dispatch({ effects: setPassageClasses.of(c ?? {}) }), { deep: true })
 

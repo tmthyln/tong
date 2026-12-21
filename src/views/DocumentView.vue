@@ -10,6 +10,9 @@ import { useSelectionToolbar } from '../composables/useSelectionToolbar'
 import { useTranslationAgent } from '../composables/useTranslationAgent'
 import { useAlignmentView } from '../composables/useAlignmentView'
 import { useTranslationRoom } from '../composables/useTranslationRoom'
+import { useProposals } from '../composables/useProposals'
+import ProposalCard from '../components/translation/ProposalCard.vue'
+import { useDisplay } from 'vuetify'
 import InlineSuggestions from '../components/agent/InlineSuggestions.vue'
 import TranslationEditor from '../components/translation/TranslationEditor.vue'
 import StreamSwitcher from '../components/translation/StreamSwitcher.vue'
@@ -255,7 +258,7 @@ function updateScrollbarStyle(segments: Array<{ topPct: number; bottomPct: numbe
 
 /** The document stream's live room: when connected, the editor edits its shared text and the room saves drafts. */
 const {
-  room, roomStatus, roomReadOnly, connectRoom, disconnectRoom, syncRoom, restoreInRoom, flushRoom, onRoomDraft,
+  room, roomStatus, roomReadOnly, connectRoom, disconnectRoom, syncRoom, restoreInRoom, flushRoom, onRoomDraft, applyInRoom,
 } = useTranslationRoom()
 /**
  * Whether the editor works in the room. Set once the room has synced — after a slow start that fell back to saving
@@ -439,6 +442,34 @@ watch([() => document.value?.id, () => document.value?.translationStream?.id ?? 
 /** Until the room answers (or if it can't be reached), saves go through the API. */
 const editorEditable = computed(() => canEdit.value && !roomReadOnly.value && !roomBinding.value)
 const editorRoom = computed(() => (liveRoom.value ? room.value : null))
+
+// ── Agent suggestions as tracked changes ──────────────────────────────────────
+
+const {
+  proposalsByChunk, editorProposals, activeProposalId, proposalBusy, acceptHunk, rejectHunk, acceptAllHunks, rejectAllHunks,
+  replyToProposal, proposalReplying, proposalReplyError,
+} = useProposals({
+  document,
+  enabled: computed(() => !currentStream.value),
+  translations,
+  // through the room, recorded as the agent's draft; without the room, an edit of the user's (saved as usual)
+  applyAsAgent: async (chunkId, expect, text) => {
+    if (liveRoom.value) return applyInRoom(chunkId, expect, text)
+    if ((translations.value[chunkId] ?? '') !== expect) return false
+    translations.value[chunkId] = text
+    scheduleSave(chunkId)
+    return true
+  },
+})
+const { width: viewportW } = useDisplay()
+/** Below 1280px the rail keeps icons only; cards open in a popover. */
+const narrowRail = computed(() => viewportW.value < 1280)
+const proposalMenuOpen = ref<Record<string, boolean>>({})
+/** A proposal opened from its markup or card: its card expands (a popover on narrow screens), its markup is highlighted. */
+function openProposal(id: string) {
+  activeProposalId.value = id
+  if (narrowRail.value) proposalMenuOpen.value = { ...proposalMenuOpen.value, [id]: true }
+}
 const roomStatusIcon = computed(() => ({
   off: 'mdi-cloud-off-outline', connecting: 'mdi-cloud-sync-outline', live: 'mdi-cloud-check-outline',
   reconnecting: 'mdi-cloud-sync-outline', failed: 'mdi-cloud-alert-outline',
@@ -975,7 +1006,7 @@ onUnmounted(() => {
                   v-if="!practicing"
                   :chunk-id="chunk.id"
                   :current-draft="translations[chunk.id] ?? chunk.translation"
-                  :show-translations="!currentStream"
+                  :show-translations="false"
                 />
               </div>
             </div>
@@ -987,6 +1018,10 @@ onUnmounted(() => {
               :texts="translations"
               :editable="editorEditable"
               :room="editorRoom"
+              :proposals="editorProposals"
+              @accept-hunk="acceptHunk"
+              @reject-hunk="rejectHunk"
+              @open-proposal="openProposal"
               :passage-classes="passageClasses"
               :source-height="sideHeight"
               :label="`Translation of ${documentTitle}`"
@@ -1074,6 +1109,49 @@ onUnmounted(() => {
                     >{{ issue.message }}</v-list-item>
                   </v-list>
                 </v-menu>
+                <template v-for="p in proposalsByChunk.get(chunk.id) ?? []" :key="p.id">
+                  <v-menu v-if="narrowRail" v-model="proposalMenuOpen[p.id]" location="left" :close-on-content-click="false">
+                    <template #activator="{ props: menu }">
+                      <v-btn
+                        v-bind="menu"
+                        size="x-small"
+                        variant="tonal"
+                        color="success"
+                        class="tx-rail-proposal-btn"
+                        :title="`Translation agent suggests ${p.hunks.length} change${p.hunks.length === 1 ? '' : 's'}`"
+                        :aria-label="`Suggestion from the translation agent for passage ${chunkIndex + 1}`"
+                      ><v-icon size="14" icon="mdi-robot-outline" />{{ p.hunks.length }}</v-btn>
+                    </template>
+                    <div class="tx-proposal-popover">
+                      <ProposalCard
+                        :proposal="p"
+                        :compact="false"
+                        :busy="proposalBusy.has(p.id)"
+                        :replying="proposalReplying.has(p.id)"
+                        :error="proposalReplyError[p.id] ?? null"
+                        :can-edit="editorEditable"
+                        @accept-all="acceptAllHunks(p.id)"
+                        @reject-all="rejectAllHunks(p.id)"
+                        @reply="(text, done) => replyToProposal(p.id, text).then(done)"
+                        @hover="(on) => { activeProposalId = on ? p.id : (activeProposalId === p.id ? null : activeProposalId) }"
+                      />
+                    </div>
+                  </v-menu>
+                  <ProposalCard
+                    v-else
+                    :proposal="p"
+                    :compact="focusedChunkId !== chunk.id && activeProposalId !== p.id"
+                    :busy="proposalBusy.has(p.id)"
+                    :replying="proposalReplying.has(p.id)"
+                    :error="proposalReplyError[p.id] ?? null"
+                    :can-edit="editorEditable"
+                    @accept-all="acceptAllHunks(p.id)"
+                    @reject-all="rejectAllHunks(p.id)"
+                    @reply="(text, done) => replyToProposal(p.id, text).then(done)"
+                    @open="openProposal(p.id)"
+                    @hover="(on) => { activeProposalId = on ? p.id : (activeProposalId === p.id ? null : activeProposalId) }"
+                  />
+                </template>
               </div>
             </div>
           </div>
@@ -1540,7 +1618,7 @@ onUnmounted(() => {
 /* Translation mode: source | editor | passage rail, rows aligned by the editor (rowHeights) */
 .tx-columns {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 168px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 240px;
   column-gap: 16px;
   align-items: start;
 }
@@ -1603,6 +1681,21 @@ onUnmounted(() => {
   gap: 4px;
   font-size: 0.8rem;
   color: rgba(var(--v-theme-on-surface), 0.6);
+}
+
+.tx-proposal-popover {
+  width: 300px;
+}
+
+.tx-rail-proposal-btn {
+  min-width: 0 !important;
+  padding: 0 4px !important;
+}
+
+@media (min-width: 1600px) {
+  .tx-columns {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 300px;
+  }
 }
 
 .compare-diff {

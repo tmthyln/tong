@@ -30,7 +30,7 @@ import {
 import { createEntityFromText, deleteEntityCascade, enrichAfterEntityChange } from '../lib/agent/entities'
 import { writeAgentTranslationDraft } from '../lib/translation'
 import {
-  appendMessage, commentDiscussionPrompt, parseDiscussionReply, suggestionDiscussionPrompt, type ThreadMessage,
+  appendMessage, commentDiscussionPrompt, DISCUSSION_MAX_TOKENS, parseDiscussionReply, suggestionDiscussionPrompt, type ThreadMessage,
 } from '../lib/agent/discussion'
 import {
   ROOT_NODE_ID,
@@ -350,7 +350,7 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
     let parsed
     try {
       const workersai = createWorkersAI({ binding: this.env.AI })
-      parsed = parseDiscussionReply((await generateText({ model: workersai(AGENT_MODEL), system, prompt })).text)
+      parsed = parseDiscussionReply((await generateText({ model: workersai(AGENT_MODEL), system, prompt, maxOutputTokens: DISCUSSION_MAX_TOKENS })).text)
     } catch (err) {
       console.error('[agent] discussSuggestion', err)
       return { ok: false, error: 'The agent could not answer just now.' }
@@ -381,7 +381,7 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
     let parsed
     try {
       const workersai = createWorkersAI({ binding: this.env.AI })
-      parsed = parseDiscussionReply((await generateText({ model: workersai(AGENT_MODEL), system, prompt })).text)
+      parsed = parseDiscussionReply((await generateText({ model: workersai(AGENT_MODEL), system, prompt, maxOutputTokens: DISCUSSION_MAX_TOKENS })).text)
     } catch (err) {
       console.error('[agent] discussComment', err)
       return { ok: false, error: 'The agent could not answer just now.' }
