@@ -12,6 +12,8 @@ import { useAlignmentView } from '../composables/useAlignmentView'
 import { useTranslationRoom } from '../composables/useTranslationRoom'
 import { useProposals } from '../composables/useProposals'
 import ProposalCard from '../components/translation/ProposalCard.vue'
+import CommentThreadCard from '../components/translation/CommentThreadCard.vue'
+import { useCommentThreads } from '../composables/useCommentThreads'
 import { useDisplay } from 'vuetify'
 import InlineSuggestions from '../components/agent/InlineSuggestions.vue'
 import TranslationEditor from '../components/translation/TranslationEditor.vue'
@@ -465,6 +467,52 @@ const { width: viewportW } = useDisplay()
 /** Below 1280px the rail keeps icons only; cards open in a popover. */
 const narrowRail = computed(() => viewportW.value < 1280)
 const proposalMenuOpen = ref<Record<string, boolean>>({})
+// ── Comment threads (in the live room) ────────────────────────────────────────
+
+const {
+  commentThreads, commentThreadsByChunk, createCommentThread, replyToComment, resolveComment, askAgentAboutComment,
+} = useCommentThreads(editorRoom, document, userId)
+/** A comment being written: the stretch it is on (document positions), shown as a new card beside its passage. */
+const newComment = ref<{ chunkId: number; from: number; to: number; quote: string } | null>(null)
+const activeCommentId = ref<string | null>(null)
+const commentMenuOpen = ref<Record<string, boolean>>({})
+const askingAgent = ref(new Set<string>())
+const commentError = ref<Record<string, string | null>>({})
+const canComment = computed(() => !!editorRoom.value && editorEditable.value && !practicing.value)
+const editorComments = computed(() => [
+  ...commentThreads.value.flatMap((t) => (t.range ? [{ id: t.id, ...t.range, active: activeCommentId.value === t.id }] : [])),
+  ...(newComment.value ? [{ id: 'new', from: newComment.value.from, to: newComment.value.to, active: true }] : []),
+])
+
+function startComment(chunkId: number, from: number, to: number) {
+  newComment.value = { chunkId, from, to, quote: editorRoom.value?.text.toString().slice(from, to) ?? '' }
+  if (narrowRail.value) commentMenuOpen.value = { ...commentMenuOpen.value, new: true }
+}
+function submitComment(text: string) {
+  const c = newComment.value
+  if (!c) return
+  const id = createCommentThread(c.chunkId, c.from, c.to, text)
+  newComment.value = null
+  commentMenuOpen.value = { ...commentMenuOpen.value, new: false }
+  if (id) activeCommentId.value = id
+}
+function openComment(id: string) {
+  activeCommentId.value = id
+  if (narrowRail.value) commentMenuOpen.value = { ...commentMenuOpen.value, [id]: true }
+}
+async function askAgent(id: string) {
+  askingAgent.value = new Set(askingAgent.value).add(id)
+  commentError.value = { ...commentError.value, [id]: null }
+  try {
+    const err = await askAgentAboutComment(id)
+    commentError.value = { ...commentError.value, [id]: err }
+  } finally {
+    const s = new Set(askingAgent.value)
+    s.delete(id)
+    askingAgent.value = s
+  }
+}
+
 /** A proposal opened from its markup or card: its card expands (a popover on narrow screens), its markup is highlighted. */
 function openProposal(id: string) {
   activeProposalId.value = id
@@ -1022,6 +1070,10 @@ onUnmounted(() => {
               @accept-hunk="acceptHunk"
               @reject-hunk="rejectHunk"
               @open-proposal="openProposal"
+              :comments="editorComments"
+              :can-comment="canComment"
+              @comment="startComment"
+              @open-comment="openComment"
               :passage-classes="passageClasses"
               :source-height="sideHeight"
               :label="`Translation of ${documentTitle}`"
@@ -1150,6 +1202,55 @@ onUnmounted(() => {
                     @reply="(text, done) => replyToProposal(p.id, text).then(done)"
                     @open="openProposal(p.id)"
                     @hover="(on) => { activeProposalId = on ? p.id : (activeProposalId === p.id ? null : activeProposalId) }"
+                  />
+                </template>
+                <!-- a comment being written on this passage -->
+                <template v-if="newComment?.chunkId === chunk.id">
+                  <v-menu v-if="narrowRail" v-model="commentMenuOpen.new" location="left" :close-on-content-click="false" @update:model-value="(v) => { if (!v) newComment = null }">
+                    <template #activator="{ props: menu }">
+                      <v-btn v-bind="menu" size="x-small" variant="tonal" color="warning" class="tx-rail-proposal-btn" title="New comment" aria-label="New comment"><v-icon size="14" icon="mdi-comment-plus-outline" /></v-btn>
+                    </template>
+                    <div class="tx-proposal-popover">
+                      <CommentThreadCard is-new :quote="newComment.quote" :compact="false" :can-edit="true" :me="userId" @submit="submitComment" @cancel="newComment = null" />
+                    </div>
+                  </v-menu>
+                  <CommentThreadCard v-else is-new :quote="newComment.quote" :compact="false" :can-edit="true" :me="userId" @submit="submitComment" @cancel="newComment = null" />
+                </template>
+                <template v-for="t in commentThreadsByChunk.get(chunk.id) ?? []" :key="t.id">
+                  <v-menu v-if="narrowRail" v-model="commentMenuOpen[t.id]" location="left" :close-on-content-click="false">
+                    <template #activator="{ props: menu }">
+                      <v-btn
+                        v-bind="menu"
+                        size="x-small"
+                        variant="tonal"
+                        color="warning"
+                        class="tx-rail-proposal-btn"
+                        :title="`Comment on “${t.quote.slice(0, 40)}”`"
+                        :aria-label="`Comment on “${t.quote.slice(0, 40)}”`"
+                      ><v-icon size="14" icon="mdi-comment-text-outline" />{{ t.messages.length }}</v-btn>
+                    </template>
+                    <div class="tx-proposal-popover">
+                      <CommentThreadCard
+                        :thread="t" :compact="false" :can-edit="canComment" :me="userId"
+                        :asking="askingAgent.has(t.id)" :error="commentError[t.id] ?? null"
+                        @reply="(text) => replyToComment(t.id, text)" @ask="askAgent(t.id)" @resolve="resolveComment(t.id)"
+                        @hover="(on) => { activeCommentId = on ? t.id : (activeCommentId === t.id ? null : activeCommentId) }"
+                      />
+                    </div>
+                  </v-menu>
+                  <CommentThreadCard
+                    v-else
+                    :thread="t"
+                    :compact="focusedChunkId !== chunk.id && activeCommentId !== t.id"
+                    :can-edit="canComment"
+                    :me="userId"
+                    :asking="askingAgent.has(t.id)"
+                    :error="commentError[t.id] ?? null"
+                    @reply="(text) => replyToComment(t.id, text)"
+                    @ask="askAgent(t.id)"
+                    @resolve="resolveComment(t.id)"
+                    @open="openComment(t.id)"
+                    @hover="(on) => { activeCommentId = on ? t.id : (activeCommentId === t.id ? null : activeCommentId) }"
                   />
                 </template>
               </div>

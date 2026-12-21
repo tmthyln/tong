@@ -5,8 +5,8 @@
  */
 import { Annotation, EditorSelection, EditorState, Facet, RangeSet, StateEffect, StateField, Transaction } from '@codemirror/state'
 import type { Extension, Range, Text } from '@codemirror/state'
-import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view'
-import type { DecorationSet, ViewUpdate } from '@codemirror/view'
+import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, showTooltip } from '@codemirror/view'
+import type { DecorationSet, Tooltip, ViewUpdate } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
 import { ySyncAnnotation } from 'y-codemirror.next'
 import { caretInPassage, parseSegments, protectChanges, sameBoundaries } from '../../shared/translation/segments'
@@ -505,4 +505,104 @@ const openOnClick = EditorView.domEventHandlers({
 
 export function proposals(): Extension {
   return [proposalsField, openOnClick]
+}
+
+// ── Comments (highlights and the selection's Comment button) ──────────────────
+
+export interface DocComment { id: string; from: number; to: number; active?: boolean }
+export const setComments = StateEffect.define<readonly DocComment[]>()
+
+export interface CommentActions {
+  /** Start a comment on [from, to) (inside one passage). */
+  create(chunkId: number, from: number, to: number): void
+  open(id: string): void
+}
+export const commentActions = Facet.define<CommentActions, CommentActions | null>({ combine: (v) => v[0] ?? null })
+/** Whether comments can be made (the live room is joined and the user may edit). */
+export const commentsEnabled = Facet.define<boolean, boolean>({ combine: (v) => v.some(Boolean) })
+
+const commentDecoCache = new Map<string, Decoration>()
+function commentMark(id: string, active: boolean): Decoration {
+  const key = `${id}|${active}`
+  let d = commentDecoCache.get(key)
+  if (!d) {
+    d = Decoration.mark({ class: `cm-comment${active ? ' cm-comment--active' : ''}`, attributes: { 'data-comment': id } })
+    commentDecoCache.set(key, d)
+  }
+  return d
+}
+
+const commentsField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(v, tr) {
+    let next = tr.docChanged ? v.map(tr.changes) : v
+    for (const e of tr.effects) {
+      if (!e.is(setComments)) continue
+      const len = tr.state.doc.length
+      next = Decoration.set(e.value.flatMap((c) => {
+        const from = Math.max(0, Math.min(len, c.from)), to = Math.max(0, Math.min(len, c.to))
+        return to > from ? [commentMark(c.id, !!c.active).range(from, to)] : []
+      }), true)
+    }
+    return next
+  },
+  provide: (f) => EditorView.decorations.from(f),
+})
+
+/** The selection, when it is a non-empty stretch inside one passage. */
+function selectedStretch(state: EditorState): { chunkId: number; from: number; to: number } | null {
+  const r = state.selection.main
+  if (r.empty) return null
+  const segs = state.field(segmentsField)
+  const s = segs.find((g) => r.from >= g.from && r.to <= g.to)
+  return s ? { chunkId: s.chunkId, from: r.from, to: r.to } : null
+}
+
+function startComment(view: EditorView): boolean {
+  const s = selectedStretch(view.state)
+  const a = view.state.facet(commentActions)
+  if (!s || !a || !view.state.facet(commentsEnabled)) return false
+  a.create(s.chunkId, s.from, s.to)
+  view.dispatch({ selection: { anchor: s.to } }) // the Comment button goes; the stretch stays highlighted as the new comment's
+  return true
+}
+
+const commentTooltip = StateField.define<readonly Tooltip[]>({
+  create: () => [],
+  update(_v, tr) {
+    const s = tr.state.facet(commentsEnabled) ? selectedStretch(tr.state) : null
+    if (!s) return []
+    return [{
+      pos: s.to,
+      above: true,
+      strictSide: false,
+      arrow: false,
+      create: (view) => {
+        const dom = document.createElement('div')
+        dom.className = 'cm-comment-tooltip'
+        const b = document.createElement('button')
+        b.type = 'button'
+        b.className = 'cm-comment-tooltip-btn'
+        b.textContent = '💬 Comment'
+        b.title = 'Comment on the selected text (Ctrl+Alt+M)'
+        b.addEventListener('mousedown', (e) => e.preventDefault())
+        b.addEventListener('click', (e) => { e.preventDefault(); startComment(view) })
+        dom.appendChild(b)
+        return { dom }
+      },
+    }]
+  },
+  provide: (f) => showTooltip.computeN([f], (state) => state.field(f)),
+})
+
+const openCommentOnClick = EditorView.domEventHandlers({
+  mousedown(e, view) {
+    const id = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-comment]')?.dataset.comment
+    if (id) view.state.facet(commentActions)?.open(id)
+    return false
+  },
+})
+
+export function comments(): Extension {
+  return [commentsField, commentTooltip, openCommentOnClick, keymap.of([{ key: 'Mod-Alt-m', run: startComment }])]
 }

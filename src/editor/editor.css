@@ -198,3 +198,31 @@
 .translation-editor .cm-sugg-btn:first-child:hover { background: rgba(var(--v-theme-success), 0.3); }
 .translation-editor .cm-sugg-btn:last-child:hover { background: rgba(var(--v-theme-error), 0.25); }
 .translation-editor .cm-sugg-btn:disabled { opacity: 0.4; cursor: default; }
+
+/* ── Comments ── */
+.translation-editor .cm-comment {
+  background: rgba(var(--v-theme-warning), 0.18);
+  border-bottom: 2px solid rgba(var(--v-theme-warning), 0.7);
+  cursor: pointer;
+}
+.translation-editor .cm-comment--active {
+  background: rgba(var(--v-theme-warning), 0.38);
+}
+.translation-editor .cm-tooltip.cm-tooltip-above,
+.translation-editor .cm-tooltip {
+  border: none;
+  background: transparent;
+}
+.translation-editor .cm-comment-tooltip-btn {
+  font-size: 0.8rem;
+  padding: 2px 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+  cursor: pointer;
+}
+.translation-editor .cm-comment-tooltip-btn:hover {
+  background: rgba(var(--v-theme-warning), 0.25);
+}

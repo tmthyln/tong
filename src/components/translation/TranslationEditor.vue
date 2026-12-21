@@ -16,8 +16,9 @@ import { closeSearchPanel, search, searchKeymap } from '@codemirror/search'
 import { buildDocText, sanitize, segmentAt, segmentText } from '../../../shared/translation/segments'
 import type { Segment } from '../../../shared/translation/segments'
 import {
-  externalChange, livePreview, markLayers, passagePlaceholder, passages as passagesExt, proposalActions, proposals as proposalsExt,
-  segmentsField, setMarkLayer, setPassageClasses, setProposals, setRowPads,
+  commentActions, comments as commentsExt, commentsEnabled, externalChange, livePreview, markLayers, passagePlaceholder,
+  passages as passagesExt, proposalActions, proposals as proposalsExt, segmentsField, setComments, setMarkLayer,
+  setPassageClasses, setProposals, setRowPads,
 } from '@/editor/extensions'
 import type { Hunk } from '@/editor/proposals'
 import type { DraftSurface, PassageSpan } from '@/editor/surface'
@@ -38,6 +39,9 @@ const props = defineProps<{
   room?: RoomHandle | null
   /** Proposed revisions shown as tracked changes (hunks in passage offsets). */
   proposals?: ReadonlyArray<{ id: string; chunkId: number; hunks: readonly Hunk[]; active?: boolean; busy?: boolean }>
+  /** Comment threads' anchored stretches (document positions: the room's text), and whether new ones can be made. */
+  comments?: ReadonlyArray<{ id: string; from: number; to: number; active?: boolean }>
+  canComment?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -53,6 +57,9 @@ const emit = defineEmits<{
   acceptHunk: [proposalId: string, hunk: number]
   rejectHunk: [proposalId: string, hunk: number]
   openProposal: [proposalId: string]
+  /** Start a comment on a stretch of a passage (document positions). */
+  comment: [chunkId: number, from: number, to: number]
+  openComment: [threadId: string]
 }>()
 
 /** Space between rows, below the taller side. */
@@ -73,6 +80,8 @@ function passageText(chunkId: number) {
 function docText() {
   return buildDocText(props.chunkIds.map((id) => ({ chunkId: id, text: passageText(id) })))
 }
+
+const commentConf = new Compartment()
 
 function editableExt(editable: boolean) {
   return [
@@ -195,6 +204,12 @@ function createState(): EditorState {
         livePreview(),
         markLayers(),
         proposalsExt(),
+        commentsExt(),
+        commentConf.of(commentsEnabled.of(!!props.canComment)),
+        commentActions.of({
+          create: (chunkId, from, to) => emit('comment', chunkId, from, to),
+          open: (id) => emit('openComment', id),
+        }),
         proposalActions.of({
           accept: (id, i) => emit('acceptHunk', id, i),
           reject: (id, i) => emit('rejectHunk', id, i),
@@ -262,6 +277,7 @@ watch(() => props.room, () => {
     if (t !== passageText(seg.chunkId)) emit('edit', seg.chunkId, t, false)
   }
   pushProposals()
+  pushComments()
   measure()
   emit('synced')
 })
@@ -277,6 +293,11 @@ function pushProposals() {
   })
 }
 watch(() => props.proposals, pushProposals, { deep: true })
+function pushComments() {
+  view?.dispatch({ effects: setComments.of(props.comments ?? []) })
+}
+watch(() => props.comments, pushComments, { deep: true })
+watch(() => props.canComment, (c) => view?.dispatch({ effects: commentConf.reconfigure(commentsEnabled.of(!!c)) }))
 watch(() => props.editable, (e) => view?.dispatch({ effects: editableConf.reconfigure(editableExt(e)) }))
 watch(() => props.passageClasses, (c) => view?.dispatch({ effects: setPassageClasses.of(c ?? {}) }), { deep: true })
 
