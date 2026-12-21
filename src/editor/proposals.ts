@@ -14,11 +14,26 @@ export interface Hunk {
   key: string
 }
 
+/**
+ * Below this share of unchanged text the two versions are different translations, not an edit of one another: word
+ * hunks taken one at a time would splice them into nonsense, so the proposal is one whole-passage replacement.
+ */
+export const MIN_SHARED_FOR_HUNKS = 0.3
+/** Short passages are always edited hunk by hunk (a few words share little text even in a small edit). */
+const MIN_SIZE_FOR_WHOLE = 60
+
 /** Hunks turning `current` into `proposed`; changes separated only by whitespace are one hunk. */
 export function proposalHunks(current: string, proposed: string): Hunk[] {
+  if (current === proposed) return []
+  const parts = diffWordsWithSpace(current, proposed)
+  const shared = parts.filter((p) => !p.added && !p.removed && /\S/.test(p.value)).reduce((n, p) => n + p.value.length, 0)
+  const size = Math.max(current.replace(/\s+/g, '').length, proposed.replace(/\s+/g, '').length)
+  if (current.trim() && size >= MIN_SIZE_FOR_WHOLE && shared / size < MIN_SHARED_FOR_HUNKS) {
+    return [{ from: 0, to: current.length, deleted: current, insert: proposed, key: `whole\u0000${proposed}` }]
+  }
   const raw: Array<{ from: number; to: number; insert: string }> = []
   let pos = 0
-  for (const part of diffWordsWithSpace(current, proposed)) {
+  for (const part of parts) {
     if (part.added) {
       const last = raw[raw.length - 1]
       if (last && last.to === pos) last.insert += part.value

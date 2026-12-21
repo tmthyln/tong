@@ -1233,9 +1233,9 @@ onUnmounted(() => {
                         variant="tonal"
                         color="success"
                         class="tx-rail-proposal-btn"
-                        :title="`Translation agent suggests ${p.hunks.length} change${p.hunks.length === 1 ? '' : 's'}`"
-                        :aria-label="`Suggestion from the translation agent for passage ${chunkIndex + 1}`"
-                      ><v-icon size="14" icon="mdi-robot-outline" />{{ p.hunks.length }}</v-btn>
+                        :title="`${p.label}: ${p.replacesMost ? 'replace the passage' : `${p.hunks.length} change${p.hunks.length === 1 ? '' : 's'}`}`"
+                        :aria-label="`${p.label}: suggestion for passage ${chunkIndex + 1}`"
+                      ><v-icon size="14" :icon="p.source === 'merge' ? 'mdi-source-merge' : 'mdi-robot-outline'" />{{ p.replacesMost ? '' : p.hunks.length }}</v-btn>
                     </template>
                     <div class="tx-proposal-popover">
                       <ProposalCard

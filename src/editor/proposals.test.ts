@@ -36,3 +36,16 @@ describe('whitespace-only differences', () => {
     expect(hunks[0]!.from).toBe('One.\n\nTwo is '.length) // offsets in the current text, whatever the whitespace
   })
 })
+
+describe('very different versions', () => {
+  it('are one whole-passage replacement, not interleaved word hunks', () => {
+    const cur = 'Bashu has long been praised as a land of plenty.'
+    const hunks = proposalHunks(cur, 'The Tangmen is situated in a mysterious location, halfway up a mountain.')
+    expect(hunks).toHaveLength(1)
+    expect(hunks[0]).toMatchObject({ from: 0, to: cur.length, deleted: cur })
+  })
+
+  it('an empty passage gets the whole text as one insertion', () => {
+    expect(proposalHunks('', 'New text.')).toMatchObject([{ from: 0, to: 0, insert: 'New text.' }])
+  })
+})

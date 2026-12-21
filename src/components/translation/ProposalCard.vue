@@ -65,8 +65,15 @@ function send() {
         <button type="button" class="proposal-card-link" @click="emit('open')">Show this one</button>
       </div>
       <div v-if="canEdit" class="proposal-card-actions">
-        <v-btn size="x-small" variant="tonal" color="success" :disabled="busy || !n" :loading="busy" @click="emit('acceptAll')">Accept all</v-btn>
-        <v-btn size="x-small" variant="text" :disabled="busy" @click="emit('rejectAll')">Reject all</v-btn>
+        <!-- replacing the whole passage with a cut-down text is rarely right: rejecting is the main action then -->
+        <template v-if="proposal.replacesMost">
+          <v-btn size="x-small" variant="tonal" :disabled="busy" @click="emit('rejectAll')">Reject</v-btn>
+          <v-btn size="x-small" variant="text" :disabled="busy || !n" :loading="busy" @click="emit('acceptAll')">Replace passage</v-btn>
+        </template>
+        <template v-else>
+          <v-btn size="x-small" variant="tonal" color="success" :disabled="busy || !n" :loading="busy" @click="emit('acceptAll')">Accept all</v-btn>
+          <v-btn size="x-small" variant="text" :disabled="busy" @click="emit('rejectAll')">Reject all</v-btn>
+        </template>
       </div>
       <div v-if="messages.length" class="proposal-card-thread" aria-label="Conversation with the agent">
         <div v-for="(m, k) in messages" :key="k" class="proposal-card-msg" :class="{ 'proposal-card-msg--agent': m.author.startsWith('ai:') }">
