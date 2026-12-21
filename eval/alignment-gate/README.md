@@ -5,11 +5,15 @@ agent's fix prompt (`server/lib/agent/alignment-followup.ts`) offline. It answer
 how much of what reaches the user is real, and does the agent repair it?
 
 ```bash
-npm run eval:alignment-gate -- [gate] [pairs] [tong] [fix] [--judge=glide|clef] [--models=@cf/a,@cf/b] [--n=24] [--verbose]
+npm run eval:alignment-gate -- [gate] [recover] [pairs] [tong] [fix] [--judge=glide|clef] [--models=@cf/a,@cf/b] [--n=24] [--verbose]
 ```
 
-- `gate`: the 100 benchmark pairs (`shared/alignment/fixtures/classify-bench.json`) with the aligner's **own** links. An issue is
-  right when it touches a gold mistranslation, omission or addition.
+- `gate`: the 100 benchmark sentences (`shared/alignment/fixtures/classify-bench.json`) and 40 paragraphs
+  (`fixtures/para-bench.json`, the research repo's `zhen_para_llm`) with the aligner's **own** links. An issue is right when it
+  touches a gold mistranslation, omission or addition. Shown with and without the second pass.
+- `recover`: the second pass (`shared/alignment/counterparts.ts`) on the same texts: gold links the aligner missed that it brings
+  back, wrong ones it adds. *Grammar only* = gold calls the gap's words function words (片, 已), so the link hides no error.
+  *Unlinked by hand* = one correct content pair per text has its links removed.
 - `pairs`: the pairing question. Gold mistranslations must survive it; correct translations linked to the wrong words must not
   become mistranslations.
 - `tong`: the stored alignments of the local chapters. How much is shown, and whether planted errors (a swapped word, a
@@ -21,20 +25,48 @@ Responses are cached in `data/` (gitignored).
 
 ## Results (2026-12-20)
 
-| | shown | precision | recall (53 gold errors) |
-|---|---|---|---|
-| before the gate: rule-made gaps and checks | 155 | .25 | |
-| GLiDE | 40 | .88 | .66 |
-| clef (fallback) | 46 | .83 | .70 |
+| shown / precision / recall | sentences (53 gold errors) | paragraphs (27) |
+|---|---|---|
+| before the gate: rule-made gaps and checks | 155 / .25 | 214 / .12 |
+| GLiDE, first pass only | 40 / .88 / .66 | 25 / .72 / .56 |
+| GLiDE, both passes | 38 / .89 / .64 | 25 / .72 / .56 |
+| clef (fallback), first pass only | 46 / .83 / .70 | 24 / .79 / .63 |
+| clef, both passes | 45 / .82 / .68 | 23 / .83 / .63 |
+
+### Second pass: counterparts of unlinked words
+
+| | GLiDE sentences | GLiDE paragraphs | clef sentences | clef paragraphs |
+|---|---|---|---|---|
+| pairs added: right / grammar only / wrong | 40 / 4 / 1 | 51 / 9 / 3 | 24 / 2 / 1 | 26 / 4 / 1 |
+| unlinked spans with a gold counterpart, linked | 42/88 | 59/129 | 27/88 | 29/129 |
+| content groups missed on both sides, linked | 6/9 | 8/9 | 6/9 | 6/9 |
+| unlinked by hand, linked again | 98/99 | 40/40 | 92/99 | 35/40 |
+| word links F1, before → after | .816 → .829 | .752 → .763 | .815 → .823 | .752 → .757 |
+
+On the local chapters (43 passages, GLiDE) it links 80 pairs that were unlinked on both sides (天府 / Abundance, 说完 / With that)
+and joins 115 spans to a linked neighbour; marks 24 → 22; $0.0021 → $0.0023 per passage. No gold there.
+
+How it was chosen, on the sentences:
+
+- One multiple-choice question per gap beats one question per candidate pair: ~200 tokens per gap against 450 (own pair question)
+  and 1,100 (the research prompt), and more precise. At p ≥ 0.6, pairs with a linked neighbour were right 52% of the time with
+  the own pair question and 70% with the research prompt.
+- Naming the neighbour a linked candidate translates finds more of those; offering unlinked function words too (这件事 / it)
+  finds more loose pairs. The 0.6 threshold is the other questions' and was not tuned.
+- The paragraphs were held out for the question and threshold, but not for one rule. Raising every recovered pair judged a
+  mistranslation took their precision from .72 to .64 (他 / Old Zhou, them / 幻灯片), so such a pair is now shown only in place of
+  an omission or addition that would have been shown anyway.
+
+### The rest
 
 | pairs | shown as a mistranslation | kicked back | not flagged |
 |---|---|---|---|
 | gold mistranslations (23), GLiDE / clef | 19 / 19 | 0 / 1 | 4 / 3 |
 | mis-linked correct words (100), GLiDE / clef | 0 / 0 | 75 / 57 | 25 / 43 |
 
-Local chapters (43 passages, GLiDE): 588 marks before, 24 now, 3 links kicked back, $0.0021 per passage. Planted errors
-confirmed: swapped word 35/36, left in Chinese 42/43, dropped phrase 24/43 (many of the missed ones can be read off the
-context, e.g. 解释道, 也就是说).
+Local chapters (43 passages, GLiDE): 588 marks before, 22 now, 3 links kicked back, $0.0023 per passage. Planted errors
+confirmed: swapped word 35/36, left in Chinese 42/43, dropped phrase 23/43 (24 without the second pass; many of the
+missed ones can be read off the context, e.g. 解释道, 也就是说).
 
 | fix model | output limit | usable reply | fixed | other words changed (max) |
 |---|---|---|---|---|
@@ -49,5 +81,6 @@ Known limits:
   of one novel. The gap result holds on both benchmark halves; the other two have no held-out set.
 - The judge sees no preferred translations, so a name rendered differently but correctly is not confirmed; a name replaced by a
   pronoun was called an error in about 12 of 20 constructed cases.
-- A gap on both sides that is really one missed link (天府之 / of Abundance) is suppressed when each side's meaning is found in
-  the other text, but the words are not linked to each other.
+- The second pass can hide a real omission inside a longer gap: “quietly closed” is linked to 合上, so the missing “quietly” is no
+  longer shown (1 of the 80 gold errors, 1 of 43 planted omissions). The judge calls the pair *partial*, as it does correct ones.
+- About half of the unlinked spans with a gold counterpart stay unlinked (two thirds or more with clef).

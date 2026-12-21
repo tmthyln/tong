@@ -7,6 +7,7 @@ import { JUDGES, MISTRANSLATION_MIN_P, readout, simplifyAnswers, type ClefAnswer
 import {
   askQuestions, checkVerdict, claimState, isCheck, isMispaired, issueAsk, pendingJudgements, withRaisedIssues, type Ask, type Claim,
 } from '../../shared/alignment/judgement'
+import { counterpartLookup, foundFrom, isLoosePair, pendingLookups, recoveredPairs } from '../../shared/alignment/counterparts'
 import { isJudged } from '../../shared/alignment/structural'
 import type { AlignmentClassification, AlignmentGroup, ClassifyInput } from '../../shared/alignment/types'
 
@@ -87,13 +88,18 @@ export interface JudgeOutcome {
   remaining: number
   /** Links called a mistranslation whose pair was wrong. */
   kickedBack: number
+  /** Pairs linked by the second pass (all of the chunk's, not only this run's). */
+  recovered: number
   usd: number
   truncated: boolean
   /** The first failed request, if any: what succeeded is in `classification`, so a retry asks only for the rest. */
   error?: string
 }
 
-/** Judge every claim of a classification that has no verdict yet (shared/alignment/judgement.ts), within a budget. */
+/**
+ * Judge every claim of a classification that has no verdict yet (shared/alignment/judgement.ts), then look for the
+ * counterparts of the words left unlinked (shared/alignment/counterparts.ts), within a budget.
+ */
 export async function judgeClassification(
   ask: AskFn, judge: JudgeName, inp: ClassifyInput, c: AlignmentClassification, budgetUsd: number, at = new Date(),
 ): Promise<JudgeOutcome> {
@@ -107,14 +113,16 @@ export async function judgeClassification(
 
   /** One request per distinct question about the same words (a number check and its word group share theirs). */
   const asked = new Map<string, Promise<ClefAnswers>>()
+  const request = async (state: string, questions: Record<string, unknown>) => {
+    const r = await ask(state, questions)
+    tokens += r.tokens
+    return r.answers
+  }
   const answer = (claim: Claim, q: Ask): Promise<ClefAnswers> => {
     const state = claimState(inp, claim, q)
     const key = `${q}\n${state}`
     let p = asked.get(key)
-    if (!p) {
-      p = ask(state, askQuestions(q, inp.srcLang)).then((r) => { tokens += r.tokens; return r.answers })
-      asked.set(key, p)
-    }
+    if (!p) asked.set(key, p = request(state, askQuestions(q, inp.srcLang)))
     return p
   }
   const noul = (a: ClefAnswers, q: string) => {
@@ -127,14 +135,15 @@ export async function judgeClassification(
     return x[o]!
   }
   const gap = async (claim: Claim) => round(noul(await answer(claim, 'gap'), 'info'))
-  const link = async (claim: Claim) => {
+  /** `loose`: both sides were unlinked, so their own gap verdicts are in already. */
+  const link = async (claim: Claim, loose = false) => {
     const r = readout(await answer(claim, 'link'), judge)
     const v: Pick<AlignmentGroup, 'type' | 'pMispaired' | 'gapSrc' | 'gapTgt'> & { p: number; pShift: number } =
       { type: r.type, p: round(r.p), pShift: round(r.pShift) }
     if (r.type !== 'shifted' || v.pShift < MISTRANSLATION_MIN_P) return v
     v.pMispaired = round(option(await answer(claim, 'pair'), 'pair', 'mispaired'))
     // Kicked back: the words are unlinked after all, so ask whether either side's meaning is missing from the other.
-    if (isMispaired(v)) [v.gapSrc, v.gapTgt] = await Promise.all([gap({ src: claim.src, tgt: [] }), gap({ src: [], tgt: claim.tgt })])
+    if (isMispaired(v) && !loose) [v.gapSrc, v.gapTgt] = await Promise.all([gap({ src: claim.src, tgt: [] }), gap({ src: [], tgt: claim.tgt })])
     return v
   }
 
@@ -158,19 +167,40 @@ export async function judgeClassification(
       } else groups[k] = { ...g, by: judge, p: await gap(g) }
     }),
   ]
-  await mapLimitUntil(work, CONCURRENCY, overBudget, async (run) => {
-    try {
-      await run()
-      judged++
-    } catch (e) {
-      error ??= e instanceof Error ? e.message : String(e)
+  /** Runs what fits the budget; returns how many were done. A failure is noted and leaves its claim pending. */
+  const attempt = async (jobs: ReadonlyArray<() => Promise<void>>) => {
+    let done = 0
+    await mapLimitUntil(jobs, CONCURRENCY, overBudget, async (run) => {
+      try {
+        await run()
+        done++
+      } catch (e) {
+        error ??= e instanceof Error ? e.message : String(e)
+      }
+    })
+    return done
+  }
+  judged = await attempt(work)
+  // Second pass, once every pair has its verdict: which words are loose depends on the pairs kicked back.
+  const lookups = judged === work.length ? pendingLookups(groups) : []
+  const lookedUp = await attempt(lookups.map(({ group, side }) => async () => {
+    const g = groups[group]!
+    const lookup = counterpartLookup(inp, groups, g, side)
+    const which = lookup ? (await request(lookup.state, lookup.questions)).which : {}
+    if (!which || typeof which === 'number') throw new Error(`${judge} did not answer "which"`)
+    let found = foundFrom(lookup, which)
+    found.p = round(found.p)
+    if (isLoosePair(found)) {
+      const { type, pShift, pMispaired } = await link(side === 'src' ? { src: found.gap, tgt: found.words } : { src: found.words, tgt: found.gap }, true)
+      found = { ...found, type, pShift, ...(pMispaired != null ? { pMispaired } : {}) }
     }
-  })
-  const remaining = work.length - judged
+    g.found = { ...g.found, [side]: found }
+  }))
+  const remaining = work.length - judged + lookups.length - lookedUp
   const day = at.toISOString().slice(0, 10)
   const before = c.judged?.spent?.day === day ? c.judged.spent.usd : 0
   return {
-    judged, remaining, kickedBack, usd: usd(), truncated: remaining > 0 && !error, ...(error ? { error } : {}),
+    judged, remaining, kickedBack, recovered: recoveredPairs(groups).length, usd: usd(), truncated: remaining > 0 && !error, ...(error ? { error } : {}),
     classification: judged || c.judged ? {
       ...c, groups, issues: withRaisedIssues(inp, groups, checks),
       judged: { model: JUDGES[judge].model, at: at.toISOString(), groups: groups.filter(isJudged).length, spent: { day, usd: before + usd() } },

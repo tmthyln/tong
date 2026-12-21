@@ -27,6 +27,23 @@ export interface AlignmentGroup {
   /** Of a kicked-back pair, whose words are then unlinked: probability that each side's meaning is missing from the other. */
   gapSrc?: number
   gapTgt?: number
+  /** Second pass (counterparts.ts): the counterpart found for this gap's words, per side (a kicked-back pair has two). */
+  found?: { src?: Found; tgt?: Found }
+}
+
+/** The second pass's answer about one gap: which words of the other text are its counterpart. */
+export interface Found {
+  /** The gap's words asked about (without grammar words at its ends). */
+  gap: number[]
+  /** The likeliest counterpart, a link only from FOUND_MIN_P (`recoveredPairs`); empty when there was nothing to choose from. */
+  words: number[]
+  p: number
+  /** The counterpart is a linked neighbour's: the gap is part of that expression. Otherwise the words were loose too. */
+  joined?: boolean
+  /** The judge's answer about a loose pair, as on a judged group. */
+  type?: GroupType
+  pShift?: number
+  pMispaired?: number
 }
 
 /** `number`, `entity`, `untranslated` are claims of the deterministic checks; the rest are raised by the judge. */

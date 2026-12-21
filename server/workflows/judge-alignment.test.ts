@@ -25,7 +25,8 @@ vi.mock('../lib/alignment-judge', async (orig) => ({
     const bad = state.includes('[[三]]')
     const q = Object.keys(questions)[0]
     const answers = q === 'rel' ? { rel: { equivalent: bad ? 0.005 : 0.99, partial: 0.001, paraphrase: 0.001, mistranslated: bad ? 0.99 : 0.001, function: 0.001 }, back: bad ? 0.02 : 0.98 }
-      : q === 'pair' ? { pair: { mispaired: verdict.mispaired, error: 1 - verdict.mispaired, fine: 0 } } : { info: 0.05 }
+      : q === 'pair' ? { pair: { mispaired: verdict.mispaired, error: 1 - verdict.mispaired, fine: 0 } }
+        : q === 'which' ? { which: { none: 1 } } : { info: 0.05 }
     return { answers, tokens: 500 }
   },
 }))

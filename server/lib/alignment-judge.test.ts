@@ -3,7 +3,7 @@ import { FASTINO_URL, askFastino, estimateUsd, judgeClassification, judgeFor, ma
 import { classifyAlignment, reclassify } from '../../shared/alignment/classify'
 import { isMispaired, pendingCount, trustedLinks, validatedIssues } from '../../shared/alignment/judgement'
 import type { ClefAnswers } from '../../shared/alignment/clef'
-import type { ClassifyInput, Link, Span } from '../../shared/alignment/types'
+import type { AlignmentClassification, ClassifyInput, Link, Span } from '../../shared/alignment/types'
 
 /** Words found in order in the text. */
 function spans(text: string, words: string[]): Span[] {
@@ -26,6 +26,8 @@ interface Script {
   /** Per marked span: p(expressed nowhere in the other text). */
   gaps?: Record<string, number>
   untranslated?: number
+  /** Per unlinked span: the words picked as its counterpart. Unlisted spans have none. */
+  counterparts?: Record<string, string>
 }
 const markedWords = (state: string, side: 'source' | 'translation') => new RegExp(`Marked ${side} words: "(.*)"`).exec(state)?.[1] ?? ''
 
@@ -42,6 +44,11 @@ function judgeWith(script: Script) {
       return { tokens: 500, answers: { rel: { equivalent: 0.995 - bad, partial: 0.001, paraphrase: 0.001, mistranslated: bad, function: 0.001 }, back: !hit ? 0.98 : bad < 0.5 ? 0.6 : 0.02 } }
     }
     if (q === 'pair') return { tokens: 500, answers: { pair: { mispaired: hit!.mispaired, error: 1 - hit!.mispaired, fine: 0 } } }
+    if (q === 'which') {
+      const options = (questions[q] as { criteria: Record<string, string> }).criteria, pick = script.counterparts?.[s || t]
+      const chosen = Object.keys(options).find((o) => pick && options[o]!.startsWith(`“${pick}”`)) ?? 'none'
+      return { tokens: 400, answers: { which: Object.fromEntries(Object.keys(options).map((o) => [o, o === chosen ? 0.9 : 0.1 / Object.keys(options).length])) } }
+    }
     if (q === 'info') return { tokens: 300, answers: { info: script.gaps?.[s || t] ?? 0.05 } }
     return { tokens: 300, answers: { left: { untranslated: script.untranslated ?? 0, gloss: 1 - (script.untranslated ?? 0) } } }
   }
@@ -77,6 +84,7 @@ describe('the gate: nothing is an issue until the judge confirms it', () => {
     expect(validatedIssues(r.classification)).toEqual([])
     expect(pendingCount(r.classification)).toBe(0) // answered, so not asked again
     expect(asked.filter((q) => q.startsWith('pair'))).toEqual([])
+    expect(asked).toContain('which:昨天|') // the missed link is looked for
   })
 
   it('kicks a wrong pair back to alignment: no issue, no counterpart, and its words are checked as unlinked', async () => {
@@ -114,6 +122,103 @@ describe('the gate: nothing is an issue until the judge confirms it', () => {
     const c = classifyAlignment(lake)
     expect(kinds((await judgeClassification(judgeWith({ untranslated: 0.95 }).ask, 'glide', lake, c, 1)).classification)).toEqual(['untranslated'])
     expect(kinds((await judgeClassification(judgeWith({ untranslated: 0.2 }).ask, 'glide', lake, c, 1)).classification)).toEqual([])
+  })
+})
+
+describe('the second pass: counterparts of words left unlinked', () => {
+  const pairs = (c: AlignmentClassification, inp: ClassifyInput) => {
+    const before = new Set(inp.links.map(([i, j]) => `${i},${j}`))
+    return trustedLinks(c, inp.links).filter(([i, j]) => !before.has(`${i},${j}`)).map(([i, j]) => [i, j])
+  }
+  // 天府之 and “of Abundance” were both left unlinked
+  const bashu = input('巴蜀，历来有天府之国的美誉。', ['巴蜀', '，', '历来', '有', '天府', '之', '国', '的', '美誉', '。'],
+    'Bashu has long held the reputation of being the Land of Abundance.', ['Bashu', 'has', 'long', 'held', 'the', 'reputation', 'of', 'being', 'the', 'Land', 'of', 'Abundance', '.'],
+    [[0, 0], [2, 2], [3, 3], [6, 9], [8, 5], [9, 12]])
+
+  it('links two unlinked spans that translate each other; neither is an omission or addition', async () => {
+    const { ask, asked } = judgeWith({ counterparts: { 天府: 'Abundance', Abundance: '天府' }, gaps: { 天府之: 0.7, 'of Abundance': 0.7 } })
+    const r = await judgeClassification(ask, 'glide', bashu, classifyAlignment(bashu), 1)
+    expect(validatedIssues(r.classification)).toEqual([])
+    expect(pairs(r.classification, bashu)).toEqual([[4, 11]])
+    expect(r).toMatchObject({ recovered: 1, remaining: 0 })
+    expect(asked.filter((q) => q === 'rel:天府|Abundance')).toHaveLength(1) // found from both sides, judged once
+    expect(pendingCount(r.classification)).toBe(0)
+  })
+
+  it('joins a gap to its linked neighbour, but not when its meaning is missing from the other text', async () => {
+    const land = input('天府之国很美。', ['天府', '之', '国', '很', '美', '。'], 'The Land is beautiful.', ['The', 'Land', 'is', 'beautiful', '.'], [[2, 1], [4, 3], [5, 4]])
+    const joined = await judgeClassification(judgeWith({ counterparts: { 天府: 'Land' } }).ask, 'glide', land, classifyAlignment(land), 1)
+    expect(pairs(joined.classification, land)).toEqual([[0, 1]])
+    const missing = await judgeClassification(judgeWith({ counterparts: { 天府: 'Land' }, gaps: { 天府之: 0.9 } }).ask, 'glide', land, classifyAlignment(land), 1)
+    expect(pairs(missing.classification, land)).toEqual([])
+    expect(kinds(missing.classification)).toEqual(['omission'])
+  })
+
+  it('shows a wrong translation as one, in place of an omission and an addition', async () => {
+    const wrong: Script = { counterparts: { 天府: 'Abundance', Abundance: '天府' }, shifted: { '天府|Abundance': { mispaired: 0.1 } } }
+    const r = await judgeClassification(judgeWith({ ...wrong, gaps: { 天府之: 0.9, 'of Abundance': 0.9 } }).ask, 'glide', bashu, classifyAlignment(bashu), 1)
+    expect(validatedIssues(r.classification).map((i) => [i.kind, i.src, i.tgt])).toEqual([['mistranslation', [4], [11]]])
+    // both meanings are in the other text (a pronoun for a name): a counterpart, and no new issue
+    const said = await judgeClassification(judgeWith(wrong).ask, 'glide', bashu, classifyAlignment(bashu), 1)
+    expect(validatedIssues(said.classification)).toEqual([])
+    expect(pairs(said.classification, bashu)).toEqual([[4, 11]])
+  })
+
+  it('drops a pair the judge calls wrong: the gaps keep their own verdicts', async () => {
+    const { ask } = judgeWith({ counterparts: { 天府: 'Abundance' }, shifted: { '天府|Abundance': { mispaired: 0.9 } }, gaps: { 天府之: 0.9 } })
+    const r = await judgeClassification(ask, 'glide', bashu, classifyAlignment(bashu), 1)
+    expect(kinds(r.classification)).toEqual(['omission'])
+    expect(pairs(r.classification, bashu)).toEqual([])
+  })
+
+  it('finds the right counterpart for the words of a kicked-back pair', async () => {
+    const swapped = input('他去了杭州。', ['他', '去了', '杭州', '。'], 'He left for Hangzhou.', ['He', 'left', 'for', 'Hangzhou', '.'], [[0, 0], [2, 1], [3, 4]])
+    const { ask } = judgeWith({ shifted: { '杭州|left': { mispaired: 0.95 } }, counterparts: { 杭州: 'Hangzhou', left: '去了' } })
+    const r = await judgeClassification(ask, 'glide', swapped, classifyAlignment(swapped), 1)
+    expect(trustedLinks(r.classification, swapped.links).map(([i, j]) => [i, j]).sort()).toEqual([[0, 0], [1, 1], [2, 3], [3, 4]])
+    expect(validatedIssues(r.classification)).toEqual([])
+  })
+
+  it('offers only the corresponding sentences, and keeps its answers when others are edited', async () => {
+    const src = '他累了。巴蜀有天府之国的美誉。', sw = ['他', '累了', '。', '巴蜀', '有', '天府', '之', '国', '的', '美誉', '。']
+    const draft = (first: string[]) => {
+      const n = first.length + 1, tail = ['Bashu', 'is', 'called', 'the', 'Land', 'of', 'Abundance', '.']
+      return input(src, sw, `${first.join(' ')}. Bashu is called the Land of Abundance.`, [...first, '.', ...tail],
+        [[0, 0], [1, first.length - 1], [2, n - 1], [3, n], [7, n + 4], [9, n + 2], [10, n + 7]])
+    }
+    const script: Script = { counterparts: { 天府: 'Abundance' } }
+    const before = draft(['He', 'exhausted', 'tired']), asked: string[] = []
+    const first = await judgeClassification(async (state, q) => {
+      if ('which' in q) asked.push(state + JSON.stringify(q))
+      return judgeWith(script).ask(state, q)
+    }, 'glide', before, classifyAlignment(before), 1)
+    expect(asked.find((q) => q.includes('[[天府]]'))).not.toMatch(/exhausted/)
+
+    const after = draft(['He', 'was', 'very', 'very', 'tired'])
+    const carried = reclassify(after, first.classification, before)
+    expect(pairs(carried, after)).toEqual([[5, 12]]) // the same link, at the words' new positions
+    const again = judgeWith(script)
+    const second = await judgeClassification(again.ask, 'glide', after, carried, 1)
+    expect(again.asked.filter((q) => q.startsWith('which'))).toEqual([])
+    expect(pairs(second.classification, after)).toEqual([[5, 12]])
+  })
+
+  it('looks only once every verdict is in, and again for what failed', async () => {
+    const good = judgeWith({ counterparts: { 天府: 'Abundance' } })
+    const failing = (what: (state: string, q: string) => boolean): AskFn => async (state, q) => {
+      if (what(state, Object.keys(q)[0]!)) throw new Error('fastino HTTP 503')
+      return good.ask(state, q)
+    }
+    const early = await judgeClassification(failing((s, q) => q === 'rel' && s.includes('[[巴蜀]]')), 'glide', bashu, classifyAlignment(bashu), 1)
+    expect(early.remaining).toBe(1)
+    expect(good.asked.filter((q) => q.startsWith('which'))).toEqual([])
+    const late = await judgeClassification(failing((s, q) => q === 'which' && s.includes('[[天府]]')), 'glide', bashu, early.classification, 1)
+    expect(late).toMatchObject({ remaining: 1, error: 'fastino HTTP 503', truncated: false })
+    expect(pendingCount(late.classification)).toBe(1)
+    const retry = judgeWith({ counterparts: { 天府: 'Abundance' } })
+    const done = await judgeClassification(retry.ask, 'glide', bashu, late.classification, 1)
+    expect(retry.asked).toEqual(['which:天府|', 'rel:天府|Abundance'])
+    expect(pairs(done.classification, bashu)).toEqual([[4, 11]])
   })
 })
 

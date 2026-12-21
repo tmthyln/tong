@@ -2,7 +2,7 @@
  * Eval of the gate between word alignment and people: production's judge pass (server/lib/alignment-judge.ts,
  * shared/alignment/judgement.ts) and the agent's fix prompt, on gold alignments and on the local chapters. See README.md.
  *
- *   npm run eval:alignment-gate -- [gate] [pairs] [tong] [fix] [--judge=glide|clef] [--models=@cf/a,@cf/b] [--n=24] [--verbose]
+ *   npm run eval:alignment-gate -- [gate] [recover] [pairs] [tong] [fix] [--judge=glide|clef] [--models=@cf/a,@cf/b] [--n=24] [--verbose]
  *
  * Auth: FASTINO_API_KEY (env or .dev.vars) for GLiDE; CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID or the wrangler login for
  * clef and the fix models.
@@ -18,8 +18,11 @@ import { ALIGNMENT_FIX_MAX_TOKENS, alignmentFixPrompt, parseAlignmentFix } from 
 import { mapLimit } from '../../server/lib/map-limit'
 import { localDevDbPath } from '../../server/lib/test/sqlite-d1'
 import { JUDGES, simplifyAnswers, type JudgeName } from '../../shared/alignment/clef'
+import { groupText } from '../../shared/alignment/checks'
 import { classifyAlignment } from '../../shared/alignment/classify'
-import { isMispaired, validatedIssues } from '../../shared/alignment/judgement'
+import { recoveredPairs } from '../../shared/alignment/counterparts'
+import { isCheck, isMispaired, trustedLinks, validatedIssues, withRaisedIssues } from '../../shared/alignment/judgement'
+import { isStop } from '../../shared/alignment/lexicon'
 import type { AlignmentClassification, AlignmentGroup, AlignmentIssue, ClassifyInput, GroupType, IssueKind, Link, Span } from '../../shared/alignment/types'
 import { cachedRawRun, type CacheStats } from '../common/cache'
 import { clients } from '../common/workers-ai'
@@ -69,7 +72,15 @@ interface Rec {
   id: string; src_lang: string; tgt_lang: string; src: string[]; tgt: string[]
   groups: Array<{ s: number[]; t: number[]; type: GroupType }>; links: Link[]
 }
-const records = () => (JSON.parse(readFileSync('shared/alignment/fixtures/classify-bench.json', 'utf8')) as { records: Rec[] }).records
+/** `sentences`: what prompts and thresholds were chosen on. `paragraphs`: held out for the second pass. */
+const SETS = { sentences: 'shared/alignment/fixtures/classify-bench.json', paragraphs: 'eval/alignment-gate/fixtures/para-bench.json' }
+const records = (set: keyof typeof SETS = 'sentences') => (JSON.parse(readFileSync(SETS[set], 'utf8')) as { records: Rec[] }).records
+
+/** The same judgement as if the second pass (shared/alignment/counterparts.ts) did not exist. */
+const withoutSecondPass = (inp: ClassifyInput, c: AlignmentClassification): AlignmentClassification => {
+  const groups = c.groups.map(({ found: _, ...g }) => g)
+  return { ...c, groups, issues: withRaisedIssues(inp, groups, c.issues.filter(isCheck)) }
+}
 
 function joined(toks: string[], lang: string): { text: string; spans: Span[] } {
   const sep = lang === 'zh' ? '' : ' '
@@ -86,30 +97,96 @@ const ERRORS: readonly GroupType[] = ['shifted', 'omission', 'addition']
 const touches = (i: { src: readonly number[]; tgt: readonly number[] }, g: Rec['groups'][number]) => i.src.some((k) => g.s.includes(k)) || i.tgt.some((k) => g.t.includes(k))
 
 /** What was shown before (every rule-made gap and check) and what is now, against the gold errors. */
-async function gate() {
-  const tally = { claims: 0, claimsReal: 0, shown: 0, shownReal: 0, errors: 0, found: 0, kicked: 0 }
-  const shown: AlignmentIssue[] = [], wrong: string[] = []
-  await mapLimit(records(), 6, async (r) => {
+async function gate(set: keyof typeof SETS) {
+  const tally = { claims: 0, claimsReal: 0, errors: 0, kicked: 0 }
+  const now = { shown: [] as AlignmentIssue[], real: 0, found: 0, wrong: [] as string[], missed: [] as string[] }
+  const firstOnly: typeof now = { shown: [], real: 0, found: 0, wrong: [], missed: [] }
+  await mapLimit(records(set), 6, async (r) => {
     const inp = inputOf(r), c = classifyAlignment(inp)
     const errors = r.groups.filter((g) => ERRORS.includes(g.type))
     const real = (i: { src: readonly number[]; tgt: readonly number[] }) => errors.some((g) => touches(i, g))
     const claims = [...c.issues, ...c.groups.filter((g) => g.type === 'omission' || g.type === 'addition')]
     const out = await run(inp, c)
-    const now = validatedIssues(out.classification)
     tally.claims += claims.length
     tally.claimsReal += claims.filter(real).length
-    tally.shown += now.length
-    tally.shownReal += now.filter(real).length
     tally.errors += errors.length
-    tally.found += errors.filter((g) => now.some((i) => touches(i, g))).length
     tally.kicked += out.kickedBack
-    shown.push(...now)
-    for (const i of now) if (!real(i)) wrong.push(`${r.id} [${i.kind}] ${i.message}`)
+    for (const [t, result] of [[now, out.classification], [firstOnly, withoutSecondPass(inp, out.classification)]] as const) {
+      const shown = validatedIssues(result)
+      t.shown.push(...shown)
+      t.real += shown.filter(real).length
+      t.found += errors.filter((g) => shown.some((i) => touches(i, g))).length
+      for (const i of shown) if (!real(i)) t.wrong.push(`${r.id} [${i.kind}] ${i.message}`)
+      for (const g of errors) if (!shown.some((i) => touches(i, g))) t.missed.push(`${r.id} [${g.type}] ${g.s.map((k) => r.src[k]).join(' ')} | ${g.t.map((k) => r.tgt[k]).join(' ')}`)
+    }
   })
-  console.log(`\n## gate: ${records().length} benchmark pairs, the aligner's own links (${judge})`)
+  console.log(`\n## gate: ${records(set).length} benchmark ${set}, the aligner's own links (${judge})`)
   console.log(`before (rule gaps + checks): ${tally.claims} shown, precision ${pct(tally.claimsReal, tally.claims)}`)
-  console.log(`now (validated):             ${tally.shown} shown, precision ${pct(tally.shownReal, tally.shown)}, recall ${pct(tally.found, tally.errors)} of ${tally.errors} gold errors; ${byKind(shown)}; ${tally.kicked} links kicked back`)
-  if (verbose) console.log(wrong.map((w) => `  not a gold error: ${w}`).join('\n'))
+  for (const [name, t] of [['validated, first pass only', firstOnly], ['validated, both passes', now]] as const) {
+    console.log(`${name}: ${t.shown.length} shown, precision ${pct(t.real, t.shown.length)}, recall ${pct(t.found, tally.errors)} of ${tally.errors} gold errors; ${byKind(t.shown)}`)
+  }
+  console.log(`${tally.kicked} links kicked back`)
+  if (verbose) {
+    console.log(now.wrong.map((w) => `  not a gold error${firstOnly.wrong.includes(w) ? '' : ' (new)'}: ${w}`).join('\n'))
+    console.log(firstOnly.wrong.filter((w) => !now.wrong.includes(w)).map((w) => `  no longer shown, was wrong: ${w}`).join('\n'))
+    console.log(now.missed.filter((w) => !firstOnly.missed.includes(w)).map((w) => `  lost gold error: ${w}`).join('\n'))
+  }
+}
+
+/** The second pass against gold: links the aligner missed that it brings back, and wrong ones it adds. */
+async function recover(set: keyof typeof SETS) {
+  const n = { right: 0, grammar: 0, wrong: 0, gaps: 0, gapsLinked: 0, both: 0, bothFound: 0, dropped: 0, droppedFound: 0 }
+  const links = { before: { n: 0, ok: 0 }, after: { n: 0, ok: 0 }, gold: 0 }
+  const lines: string[] = []
+  const rnd = random(7)
+  await mapLimit(records(set), 6, async (r) => {
+    const inp = inputOf(r), c = (await run(inp, classifyAlignment(inp))).classification
+    const pairs = recoveredPairs(c.groups)
+    const aligned = r.groups.filter((g) => g.s.length && g.t.length)
+    const has = (xs: readonly number[], ys: readonly number[]) => xs.some((x) => ys.includes(x))
+    const joins = (p: { src: number[]; tgt: number[] }) => aligned.some((g) => has(p.src, g.s) && has(p.tgt, g.t))
+    // what gold calls the words of a pair: grammar only on the side that was a gap = the link hides no error
+    const words = (g: Rec['groups'][number]) => `${g.s.map((k) => r.src[k]).join(' ')}|${g.t.map((k) => r.tgt[k]).join(' ')}`
+    for (const p of pairs) {
+      const gapOnSrc = p.found.gap === p.src
+      const about = r.groups.filter((g) => (gapOnSrc ? has(p.src, g.s) : has(p.tgt, g.t)))
+      const how = joins(p) ? 'right' : about.every((g) => g.type === 'function') ? 'grammar' : 'wrong'
+      n[how]++
+      lines.push(`  ${how.padEnd(7)} ${r.id} ${p.p.toFixed(2)} ${p.found.joined ? 'joined' : `loose, ${p.found.type}`} ${words({ s: p.src, t: p.tgt, type: 'equivalent' })}   gold ${about.map((g) => `${g.type} ${words(g)}`).join('; ')}`)
+    }
+    // gaps whose gold counterpart is somewhere in the other text, and content groups missed on both sides
+    for (const g of c.groups.filter((x) => (x.type === 'omission' || x.type === 'addition'))) {
+      const gold = aligned.filter((x) => x.type !== 'function' && (has(g.src, x.s) || has(g.tgt, x.t)))
+      if (!gold.length) continue
+      n.gaps++
+      if (pairs.some((p) => gold.some((x) => has(p.src, x.s) && has(p.tgt, x.t)) && (has(p.src, g.src) || has(p.tgt, g.tgt)))) n.gapsLinked++
+    }
+    const isContent = (g: Rec['groups'][number]) => g.type !== 'function' && !g.s.every((k) => isStop(r.src[k]!, r.src_lang)) && !g.t.every((k) => isStop(r.tgt[k]!, r.tgt_lang))
+    for (const g of aligned) {
+      if (!isContent(g) || r.links.some(([i, j]) => g.s.includes(i) || g.t.includes(j))) continue
+      n.both++
+      if (pairs.some((p) => has(p.src, g.s) && has(p.tgt, g.t))) n.bothFound++
+    }
+    const gold = new Set(aligned.flatMap((g) => g.s.flatMap((i) => g.t.map((j) => `${i},${j}`))))
+    const count = (ls: readonly Link[], t: { n: number; ok: number }) => { t.n += ls.length; t.ok += ls.filter(([i, j]) => gold.has(`${i},${j}`)).length }
+    links.gold += gold.size
+    count(trustedLinks(withoutSecondPass(inp, c), inp.links), links.before)
+    count(trustedLinks(c, inp.links), links.after)
+    // one correct content pair per text, unlinked by hand: is it linked again?
+    const eq = aligned.filter((g) => g.type === 'equivalent' && isContent(g) && g.s.every((i) => r.links.some((l) => l[0] === i && g.t.includes(l[1]))) && g.t.every((j) => r.links.some((l) => l[1] === j && g.s.includes(l[0]))))
+    const g = eq[Math.floor(rnd() * eq.length)]
+    if (!g) return
+    const cut = inputOf(r, r.links.filter(([i, j]) => !g.s.includes(i) && !g.t.includes(j)))
+    n.dropped++
+    if (recoveredPairs((await run(cut, classifyAlignment(cut))).classification.groups).some((p) => has(p.src, g.s) && has(p.tgt, g.t))) n.droppedFound++
+    else lines.push(`  not relinked ${r.id} ${words(g)}`)
+  })
+  const f = (t: { n: number; ok: number }) => `precision ${pct(t.ok, t.n)}, recall ${pct(t.ok, links.gold)}, F1 ${((2 * t.ok) / (t.n + links.gold)).toFixed(3)}`
+  console.log(`\n## recover: ${records(set).length} benchmark ${set} (${judge})`)
+  console.log(`pairs added ${n.right + n.grammar + n.wrong}: ${n.right} right, ${n.grammar} on words gold calls grammar only, ${n.wrong} wrong`)
+  console.log(`unlinked words with a gold counterpart: ${n.gapsLinked}/${n.gaps} spans linked; content groups missed on both sides: ${n.bothFound}/${n.both}; unlinked by hand: ${n.droppedFound}/${n.dropped}`)
+  console.log(`word links: before ${links.before.n} (${f(links.before)}); after ${links.after.n} (${f(links.after)})`)
+  if (verbose) console.log(lines.sort().join('\n'))
 }
 
 /** Gold mistranslations must survive the pairing question; correct translations linked to the wrong words must not. */
@@ -196,8 +273,8 @@ const hits = (p: Planted, i: AlignmentIssue) => i.src.some((k) => p.src.includes
 /** How much the reader shows for real drafts, before and now, and whether planted errors still get through. */
 async function tong() {
   const ps = passages()
-  let claims = 0, kicked = 0, usd = 0
-  const shown: AlignmentIssue[] = []
+  let claims = 0, kicked = 0, usd = 0, firstOnly = 0
+  const shown: AlignmentIssue[] = [], linked = { loose: 0, joined: 0 }
   await mapLimit(ps, 6, async ({ id, inp }) => {
     const c = classifyAlignment(inp)
     claims += c.issues.length + c.groups.filter((g) => g.type === 'omission' || g.type === 'addition').length
@@ -206,16 +283,27 @@ async function tong() {
     usd += r.usd
     const now = validatedIssues(r.classification)
     shown.push(...now)
-    if (verbose) for (const i of now) console.log(`  ${id} [${i.kind} ${i.verdict!.p}] ${i.message}`)
+    firstOnly += validatedIssues(withoutSecondPass(inp, r.classification)).length
+    const pairs = recoveredPairs(r.classification.groups)
+    for (const p of pairs) linked[p.found.joined ? 'joined' : 'loose']++
+    if (verbose) {
+      for (const i of now) console.log(`  ${id} [${i.kind} ${i.verdict!.p}] ${i.message}`)
+      for (const p of pairs) console.log(`  ${id} linked ${p.p} ${p.found.joined ? 'joined' : `loose, ${p.found.type}`}: ${groupText(inp.srcText, inp.srcWords, p.src)} | ${groupText(inp.tgtText, inp.tgtWords, p.tgt)}`)
+    }
   })
   console.log(`\n## tong: ${ps.length} passages of the local chapters (${judge})`)
-  console.log(`shown before the gate ${claims}; now ${shown.length} (${byKind(shown)}); ${kicked} links kicked back; $${usd.toFixed(4)} (${(usd / ps.length).toFixed(5)} per passage)`)
+  console.log(`shown before the gate ${claims}; first pass only ${firstOnly}, now ${shown.length} (${byKind(shown)}); ${kicked} links kicked back; $${usd.toFixed(4)} (${(usd / ps.length).toFixed(5)} per passage)`)
+  console.log(`linked by the second pass: ${linked.loose} pairs unlinked on both sides, ${linked.joined} joined to a linked neighbour`)
   const planted = plant(ps)
-  const found = await mapLimit(planted, 6, async (p) => ({ p, ok: validatedIssues((await run(p.inp, classifyAlignment(p.inp))).classification).some((i) => hits(p, i)) }))
+  const found = await mapLimit(planted, 6, async (p) => {
+    const c = (await run(p.inp, classifyAlignment(p.inp))).classification
+    const confirmed = (x: AlignmentClassification) => validatedIssues(x).some((i) => hits(p, i))
+    return { p, ok: confirmed(c), first: confirmed(withoutSecondPass(p.inp, c)) }
+  })
   for (const kind of ['swap', 'omission', 'untranslated'] as const) {
     const of = found.filter((f) => f.p.kind === kind)
-    console.log(`planted ${kind}: ${of.filter((f) => f.ok).length}/${of.length} confirmed`)
-    if (verbose) for (const f of of) if (!f.ok) console.log(`  missed ${f.p.id}: ${f.p.src.map((i) => f.p.inp.srcText.slice(...f.p.inp.srcWords[i]!)).join('')} ${f.p.was} -> ${f.p.now || '(dropped)'}`)
+    console.log(`planted ${kind}: ${of.filter((f) => f.ok).length}/${of.length} confirmed (first pass only ${of.filter((f) => f.first).length})`)
+    if (verbose) for (const f of of) if (!f.ok) console.log(`  ${f.first ? 'hidden by the second pass' : 'missed'} ${f.p.id}: ${f.p.src.map((i) => f.p.inp.srcText.slice(...f.p.inp.srcWords[i]!)).join('')} ${f.p.was} -> ${f.p.now || '(dropped)'}`)
   }
 }
 
@@ -252,7 +340,8 @@ async function fix() {
   }
 }
 
-if (want('gate')) await gate()
+if (want('gate')) for (const set of ['sentences', 'paragraphs'] as const) await gate(set)
+if (want('recover')) for (const set of ['sentences', 'paragraphs'] as const) await recover(set)
 if (want('pairs')) await pairs()
 if (want('tong')) await tong()
 if (want('fix')) await fix()

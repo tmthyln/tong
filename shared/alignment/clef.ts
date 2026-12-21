@@ -127,6 +127,24 @@ export const UNTRANSLATED_QUESTION: Record<string, ClefQuestion> = {
   },
 }
 
+/**
+ * Which words of the other text are an unlinked span's counterpart? One option per candidate (`w1`…), shown with a few
+ * words around it, plus `none`. `via` = the marked words' neighbour that the candidate already translates.
+ */
+export function counterpartQuestion(options: ReadonlyArray<{ words: string; context: string; via?: string }>): Record<string, ClefQuestion> {
+  return {
+    which: {
+      type: 'choice',
+      instructions: 'Which words of the other text are the counterpart of the marked words, i.e. translate them or are translated by them, alone or together with neighbouring words?',
+      criteria: {
+        ...Object.fromEntries(options.map((o, k) => [`w${k + 1}`, `“${o.words}” (in “${o.context}”)`
+          + (o.via ? `, which translates the neighbouring “${o.via}”: the marked words are part of that same expression` : '')])),
+        none: 'no words of the other text correspond to the marked words',
+      },
+    },
+  }
+}
+
 /** An unlinked span is an omission / addition from this p(expressed nowhere). */
 export const GAP_MIN_P = 0.6
 /** A pair judged a mistranslation is kicked back as an alignment error from this p(mispaired). */
@@ -185,18 +203,18 @@ export function clefState(
 
 /**
  * State for a span on one side only (the other side's list is empty): the sentence holding it, marked, against the whole
- * other text — "expressed nowhere" can only be answered from all of it.
+ * other text — "expressed nowhere" can only be answered from all of it — or its char range `within`.
  */
 export function oneSidedState(
   srcText: string, tgtText: string, srcWords: readonly Span[], tgtWords: readonly Span[],
-  g: { src: readonly number[]; tgt: readonly number[] }, srcLang: string, tgtLang: string,
+  g: { src: readonly number[]; tgt: readonly number[] }, srcLang: string, tgtLang: string, within?: readonly [number, number],
 ): string {
   const onSrc = g.src.length > 0
   const [text, words, idx] = onSrc ? [srcText, srcWords, g.src] as const : [tgtText, tgtWords, g.tgt] as const
   const [a, b] = sentenceRange(text, words, idx)
   const own = marked(text, words, idx, a, b).trim()
-  const src = `Source (${LANG_NAME[srcLang]}): ${onSrc ? own : srcText.trim()}`
-  const tgt = `Translation (${LANG_NAME[tgtLang]}): ${onSrc ? tgtText.trim() : own}`
+  const src = `Source (${LANG_NAME[srcLang]}): ${onSrc ? own : srcText.slice(...(within ?? [0])).trim()}`
+  const tgt = `Translation (${LANG_NAME[tgtLang]}): ${onSrc ? tgtText.slice(...(within ?? [0])).trim() : own}`
   const side = onSrc ? ['source', 'translation'] : ['translation', 'source']
   return `${src}\n${tgt}\nMarked ${side[0]} words: "${phrase(text, words, idx)}"\nMarked ${side[1]} words: (none)`
 }

@@ -3,7 +3,8 @@
  * Workers AI). Starts by itself: for one chunk whenever its alignment is stored (`startChunkJudgement`), and for the
  * chunks still unjudged when a document is opened (POST /api/aligner/document/:id/judge).
  *
- * Per chunk, two steps: ask about every claim without a verdict (shared/alignment/judgement.ts) and store the verdicts —
+ * Per chunk, two steps: ask about every claim without a verdict (shared/alignment/judgement.ts), look for the
+ * counterparts of the words left unlinked (shared/alignment/counterparts.ts) and store the verdicts —
  * over the alignment they were made of only — then hand the confirmed issues to the user's translation agent. Alignments
  * of anything but the chunk's current shared draft are skipped. Spend is metered from the judge's reported input tokens
  * and capped per document and day. Document runs are recorded as an `alignment_judgement` enrichment run.
@@ -34,6 +35,7 @@ interface ChunkResult {
   judged: number
   issues: number
   kickedBack: number
+  recovered: number
   usd: number
   truncated: boolean
 }
@@ -74,7 +76,7 @@ export class JudgeAlignmentWorkflow extends WorkflowEntrypoint<Env, JudgeAlignme
       const sum = (f: (r: ChunkResult) => number) => results.reduce((s, r) => s + f(r), 0)
       const summary = {
         chunks: results.length, chunksAligned: chunks.length, claimsJudged: sum((r) => r.judged), issues: sum((r) => r.issues),
-        kickedBack: sum((r) => r.kickedBack), usd: Math.round(sum((r) => r.usd) * 1e4) / 1e4, capUsd,
+        kickedBack: sum((r) => r.kickedBack), recovered: sum((r) => r.recovered), usd: Math.round(sum((r) => r.usd) * 1e4) / 1e4, capUsd,
         truncated: results.some((r) => r.truncated),
       }
       if (failure) throw new Error(failure)
@@ -90,7 +92,7 @@ export class JudgeAlignmentWorkflow extends WorkflowEntrypoint<Env, JudgeAlignme
   }
 
   private async judgeChunk(documentId: number, chunkId: number, model: string, capUsd: number, judge: JudgeName): Promise<ChunkResult> {
-    const none: ChunkResult = { judged: 0, issues: 0, kickedBack: 0, usd: 0, truncated: false }
+    const none: ChunkResult = { judged: 0, issues: 0, kickedBack: 0, recovered: 0, usd: 0, truncated: false }
     const row = await this.row(chunkId, model)
     if (!row || !(await isCurrentDraft(this.env.DB, row))) return none
     // reclassified first: rules or preferred translations may have changed since it was stored
@@ -102,7 +104,7 @@ export class JudgeAlignmentWorkflow extends WorkflowEntrypoint<Env, JudgeAlignme
     const issues = saved ? validatedIssues(r.classification).length : 0
     if (r.error && saved) throw new Error(r.error) // the verdicts so far are stored: the retry asks only for the rest
     // reported per run in the summary and per chunk in the classification (`judged.spent`)
-    return { judged: r.judged, issues, kickedBack: r.kickedBack, usd: r.usd, truncated: r.truncated }
+    return { judged: r.judged, issues, kickedBack: r.kickedBack, recovered: r.recovered, usd: r.usd, truncated: r.truncated }
   }
 
   private async followUp(documentId: number, chunkId: number, model: string, userId: string): Promise<number> {

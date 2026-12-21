@@ -7,7 +7,7 @@ import { newIssues } from './agent/alignment-followup'
 import { headDraft } from './drafts'
 import { JUDGE_CAP_USD, judgeFor, type JudgeEnv } from './alignment-judge'
 import { reclassify } from '../../shared/alignment/classify'
-import { pendingJudgements, validatedIssues } from '../../shared/alignment/judgement'
+import { pendingCount, pendingJudgements, validatedIssues } from '../../shared/alignment/judgement'
 import { issueKey, type AlignmentClassification, type ClassifyInput, type Link, type Span } from '../../shared/alignment/types'
 
 export async function sha256Hex(text: string): Promise<string> {
@@ -86,11 +86,10 @@ export async function spentToday(db: D1Database, documentId: number, at = new Da
   return r?.usd ?? 0
 }
 
-/** Work left for a judge run on this row: claims without a verdict, or confirmed issues the agent has not been given. */
+/** Work left for a judge run on this row: claims without a verdict, unlinked words not looked up, or confirmed issues the agent has not been given. */
 export function needsJudging(c: AlignmentClassification | null, followedUp: readonly string[]): boolean {
   if (!c) return false
-  const p = pendingJudgements(c)
-  return p.groups.length > 0 || p.issues.length > 0 || newIssues(c, followedUp).length > 0
+  return pendingCount(c) > 0 || newIssues(c, followedUp).length > 0
 }
 
 export const parseKeys = (s: string | null | undefined) => JSON.parse(s ?? '[]') as string[]
