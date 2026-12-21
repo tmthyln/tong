@@ -30,7 +30,7 @@ import { fetchVectorsByIds } from '../lib/chunk-vectors'
 import { extractTermsFromText } from '../lib/text-terms'
 import { runScopePromotion } from '../lib/scope-promotion-run'
 import { rerunDocumentCoreference } from '../lib/agent/entities'
-import { createStream, getStream, headDraft, headsByChunk, insertNextDraft, lineageOf, listStreams, mayWrite } from '../lib/drafts'
+import { createStream, getStream, headsByChunk, lineageOf, listStreams, mayWrite, saveDraft } from '../lib/drafts'
 import type { StreamKind } from '../lib/drafts'
 import {
   computeProcessingStatus,
@@ -1025,30 +1025,9 @@ libraryRoutes.put('/chunk/:chunkId/translation', async (c) => {
   }
   if (!mayWrite(stream, userId)) return c.json({ error: 'This practice stream belongs to someone else' }, 403)
 
-  const now = new Date().toISOString()
-
-  // The draft being edited is the passage's head in the stream (possibly a draft of the stream it follows); only the
-  // stream's own newest draft can be overwritten.
-  const lineage = stream ? lineageOf(stream.id, await listStreams(c.env.DB, stream.documentId)) : [null]
-  const head = await headDraft(c.env.DB, chunkId, lineage)
-  const own = head && head.stream_id === streamId ? head : null
-
-  let draftNumber: number
-  let created: boolean
-
-  const fromOlderDraft = head != null && typeof body.baseDraft === 'number' && body.baseDraft !== head.draft_number
-  if (!own || fromOlderDraft || own.translator !== userId) {
-    draftNumber = await insertNextDraft(c.env, chunkId, body.content, userId, { streamId, parentId: head?.id ?? null })
-    created = true
-  } else {
-    draftNumber = own.draft_number
-    await c.env.DB.prepare(
-      `UPDATE translation_chunk SET content = ?, translator = ?, date_last_modified = ? WHERE id = ?`
-    )
-      .bind(body.content, userId, now, own.id)
-      .run()
-    created = false
-  }
+  const { draftNumber, created, dateLastModified: now } = await saveDraft(c.env, chunkId, body.content, userId, {
+    stream, baseDraft: body.baseDraft,
+  })
 
   if (created) {
     c.executionCtx.waitUntil(

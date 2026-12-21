@@ -30,7 +30,8 @@ enabled = true
 bindings = [
   { name = "LEXICON", class_name = "Lexicon" },
   { name = "UMAP_CONTAINER", class_name = "UmapContainer" },
-  { name = "TRANSLATION_AGENT", class_name = "TranslationAgent" }
+  { name = "TRANSLATION_AGENT", class_name = "TranslationAgent" },
+  { name = "TRANSLATION_ROOM", class_name = "TranslationRoom" }
 ]
 
 [[migrations]]
@@ -44,6 +45,10 @@ new_sqlite_classes = ["UmapContainer"]
 [[migrations]]
 tag = "v3"
 new_sqlite_classes = ["TranslationAgent"]
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["TranslationRoom"]
 
 [[containers]]
 class_name = "UmapContainer"

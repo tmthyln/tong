@@ -5,13 +5,16 @@ import { useLocalStorage } from '@vueuse/core'
 import { marked } from 'marked'
 import DefinePopup from '../components/dictionary/DefinePopup.vue'
 import { useUser } from '../composables/useUser'
-import { useTranslation, translatorLabel } from '../composables/useTranslation'
+import { useTranslation, translatorLabel, type LiveRoom } from '../composables/useTranslation'
 import { useSelectionToolbar } from '../composables/useSelectionToolbar'
 import { useTranslationAgent } from '../composables/useTranslationAgent'
 import { useAlignmentView } from '../composables/useAlignmentView'
+import { useTranslationRoom } from '../composables/useTranslationRoom'
 import InlineSuggestions from '../components/agent/InlineSuggestions.vue'
 import TranslationEditor from '../components/translation/TranslationEditor.vue'
 import StreamSwitcher from '../components/translation/StreamSwitcher.vue'
+import { Text } from '@codemirror/state'
+import { parseSegments } from '../../shared/translation/segments'
 import type { Entity, Chunk, Document, SimilarDoc, TranslationStream } from '../types/document'
 import { isTranslationNotReady, type EnrichmentRunStatus } from '../composables/translationReadiness'
 
@@ -250,6 +253,24 @@ function updateScrollbarStyle(segments: Array<{ topPct: number; bottomPct: numbe
 
 // ── Composables ───────────────────────────────────────────────────────────────
 
+/** The document stream's live room: when connected, the editor edits its shared text and the room saves drafts. */
+const {
+  room, roomStatus, roomReadOnly, connectRoom, disconnectRoom, syncRoom, restoreInRoom, flushRoom, onRoomDraft,
+} = useTranslationRoom()
+/**
+ * Whether the editor works in the room. Set once the room has synced — after a slow start that fell back to saving
+ * through the API, only once those saves are written (the room then brings them in), so nothing typed meanwhile is lost.
+ */
+const roomBound = ref(false)
+/** Typing waits only while the editor switches into the room (a moment), never while the room is being reached. */
+const roomBinding = ref(false)
+/** Edits made before the room was joined (saved through the API): the room must bring them in before the editor joins. */
+let editedBeforeRoom = false
+const liveRoom = computed<LiveRoom | null>(() =>
+  roomBound.value && room.value && (roomStatus.value === 'live' || roomStatus.value === 'reconnecting')
+    ? { sync: syncRoom, restore: restoreInRoom, flush: flushRoom }
+    : null)
+
 const {
   translationMode,
   translations,
@@ -263,6 +284,7 @@ const {
   flushAllSaves,
   settleSaves,
   resetTranslations,
+  applyRoomDraft,
   startCompare,
   closeCompare,
   onDraftChanged,
@@ -271,7 +293,7 @@ const {
   retranslating,
   retranslated,
   watchRetranslation,
-} = useTranslation(document, computeOverview, documentMode)
+} = useTranslation(document, computeOverview, documentMode, liveRoom, userId)
 
 /**
  * Where a draft in the history sits in the tree, when it is not simply the next step of the stream on screen: written in
@@ -377,10 +399,62 @@ function observeRowInner(el: unknown) {
   if (el instanceof HTMLElement) rowObserver?.observe(el)
 }
 
-function onEditorEdit(chunkId: number, text: string) {
+function onEditorEdit(chunkId: number, text: string, local: boolean) {
   translations.value[chunkId] = text
+  if (!local) return
+  if (!liveRoom.value) editedBeforeRoom = true
   scheduleSave(chunkId)
 }
+
+onRoomDraft((e) => applyRoomDraft(e))
+
+watch(roomStatus, async (s) => {
+  if (s === 'off' || s === 'connecting') roomBound.value = false
+  else if (s === 'live' && !roomBound.value) {
+    // the room's passages must be this document's: never bind the editor to anything else
+    const ids = parseSegments(Text.of((room.value?.text.toString() ?? '').split('\n'))).map((g) => g.chunkId)
+    if (ids.join(',') !== chunkIds.value.join(',')) {
+      console.warn('[room] passages do not match the document; saving directly')
+      return
+    }
+    roomBinding.value = true
+    try {
+      if (editedBeforeRoom) {
+        await settleSaves()
+        syncRoom()
+        editedBeforeRoom = false
+      }
+      roomBound.value = true
+    } finally {
+      roomBinding.value = false
+    }
+  }
+})
+
+/** The room the editor joins: the document stream on screen, in translation mode. */
+watch([() => document.value?.id, () => document.value?.translationStream?.id ?? null, translationMode], ([id, stream, on]) => {
+  if (id == null || !on) return disconnectRoom()
+  connectRoom(id, stream, { id: userId.value ?? 'public', name: translatorLabel(userId.value, null) || 'Guest' })
+}, { immediate: true })
+/** Until the room answers (or if it can't be reached), saves go through the API. */
+const editorEditable = computed(() => canEdit.value && !roomReadOnly.value && !roomBinding.value)
+const editorRoom = computed(() => (liveRoom.value ? room.value : null))
+const roomStatusIcon = computed(() => ({
+  off: 'mdi-cloud-off-outline', connecting: 'mdi-cloud-sync-outline', live: 'mdi-cloud-check-outline',
+  reconnecting: 'mdi-cloud-sync-outline', failed: 'mdi-cloud-alert-outline',
+}[roomStatus.value]))
+const roomStatusLabel = computed(() => ({
+  off: '', connecting: 'Connecting…', live: 'Live', reconnecting: 'Reconnecting…', failed: 'Not live',
+}[roomStatus.value]))
+const roomStatusTitle = computed(() => ({
+  off: '',
+  connecting: 'Joining the live document…',
+  live: roomReadOnly.value
+    ? 'Live: you see edits as they happen (read-only)'
+    : 'Live: your other tabs see edits as you type; passages are saved as drafts as you go',
+  reconnecting: 'Connection lost: your edits are kept and sent when it is back',
+  failed: 'The live document could not be reached: edits are saved directly, without live sharing',
+}[roomStatus.value]))
 
 function onEditorFocus(chunkId: number | null) {
   focusedChunkId.value = chunkId
@@ -725,6 +799,10 @@ onUnmounted(() => {
             @select="selectStream"
             @create="createStream"
           />
+          <span class="room-status mr-2" role="status" :title="roomStatusTitle">
+            <v-icon size="16" :icon="roomStatusIcon" :color="roomStatus === 'failed' ? 'warning' : undefined" />
+            <span v-if="roomStatus !== 'live'" class="room-status-label">{{ roomStatusLabel }}</span>
+          </span>
           <span v-if="alignmentOn && alignerStatus === 'loading'" class="aligner-status mr-2">
             <template v-if="alignerProgress < 0.99">Loading aligner {{ Math.round(alignerProgress * 100) }}%</template>
             <template v-else>Starting aligner…</template>
@@ -907,7 +985,8 @@ onUnmounted(() => {
               ref="editorRef"
               :chunk-ids="chunkIds"
               :texts="translations"
-              :editable="canEdit"
+              :editable="editorEditable"
+              :room="editorRoom"
               :passage-classes="passageClasses"
               :source-height="sideHeight"
               :label="`Translation of ${documentTitle}`"
@@ -1516,6 +1595,14 @@ onUnmounted(() => {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+.room-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: rgba(var(--v-theme-on-surface), 0.6);
 }
 
 .compare-diff {

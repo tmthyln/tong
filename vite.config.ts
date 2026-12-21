@@ -31,6 +31,8 @@ export default defineConfig({
 		alias: {
 			'@': fileURLToPath(new URL('./src', import.meta.url))
 		},
+		// one copy of Yjs for the editor binding and the room provider (two break its constructor checks)
+		dedupe: ['yjs'],
 		// onnxruntime-web (word aligner): pick the builds that fetch their .wasm and JS glue from `ort.env.wasm.wasmPaths`
 		// (R2, /api/aligner/files) instead of the default ones, which make Vite emit the WASM binaries as static assets —
 		// the WebGPU one is 28.7 MB, over Workers' 25 MiB asset limit, and failed the deploy.

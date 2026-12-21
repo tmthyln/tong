@@ -53,6 +53,8 @@
 		"vuetify": "^3.11.8",
 		"workers-ai-provider": "^3.1.14",
 		"y-codemirror.next": "^0.3.6",
+		"y-partyserver": "^2.2.0",
+		"y-protocols": "^1.0.7",
 		"yjs": "^13.6.33",
 		"zod": "^4.4.3"
 	},
@@ -72,6 +74,11 @@
 		"vitest": "^4.1.10",
 		"vue-tsc": "^3.2.2",
 		"wrangler": "^4.170.0"
+	},
+	"overrides": {
+		"y-partyserver": {
+			"@cloudflare/workers-types": "^5.20261201.1"
+		}
 	},
 	"engines": {
 		"node": "^20.19.0 || >=22.12.0"

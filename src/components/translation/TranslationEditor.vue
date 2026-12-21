@@ -13,13 +13,15 @@ import { EditorView, drawSelection, keymap } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { closeSearchPanel, search, searchKeymap } from '@codemirror/search'
-import { buildDocText, sanitize, segmentAt, segmentText } from '@/editor/segments'
-import type { Segment } from '@/editor/segments'
+import { buildDocText, sanitize, segmentAt, segmentText } from '../../../shared/translation/segments'
+import type { Segment } from '../../../shared/translation/segments'
 import {
   externalChange, livePreview, markLayers, passagePlaceholder, passages as passagesExt, segmentsField,
   setMarkLayer, setPassageClasses, setRowPads,
 } from '@/editor/extensions'
 import type { DraftSurface, PassageSpan } from '@/editor/surface'
+import { yCollab, ySyncAnnotation, yUndoManagerKeymap } from 'y-codemirror.next'
+import type { RoomHandle } from '@/composables/useTranslationRoom'
 import '@/editor/editor.css'
 
 const props = defineProps<{
@@ -31,10 +33,13 @@ const props = defineProps<{
   /** Natural height (px) of the source shown beside a passage, for row alignment. */
   sourceHeight: (chunkId: number) => number | null
   label?: string
+  /** The live room: when set, the editor edits its shared text (other tabs and people) instead of `texts`. */
+  room?: RoomHandle | null
 }>()
 
 const emit = defineEmits<{
-  edit: [chunkId: number, text: string]
+  /** A passage's text changed: typed here (`local`), or arrived from the room. */
+  edit: [chunkId: number, text: string, local: boolean]
   /** The passage holding the caret while the editor has focus; null when it loses focus. */
   focusPassage: [chunkId: number | null]
   selectionChange: []
@@ -84,7 +89,7 @@ function patch(from: number, have: string, want: string): ChangeSpec {
 }
 
 function syncFromProps() {
-  if (!view) return
+  if (!view || props.room) return // live: the room's text is the truth
   const segs = segments()
   if (segs.map((s) => s.chunkId).join(',') !== props.chunkIds.join(',')) {
     // another document: a fresh state (undo history and marks belong to the old one)
@@ -171,10 +176,11 @@ function jumpPassage(dir: -1 | 1) {
 }
 
 function createState(): EditorState {
+  const room = props.room ?? null
   return EditorState.create({
-      doc: docText(),
+      doc: room ? room.text.toString() : docText(),
       extensions: [
-        history(),
+        room ? yCollab(room.text, room.awareness, { undoManager: room.undoManager }) : history(),
         drawSelection(),
         EditorView.lineWrapping,
         markdown({ base: markdownLanguage }),
@@ -188,7 +194,7 @@ function createState(): EditorState {
           { key: 'Alt-ArrowDown', run: jumpPassage(1) },
           // Escape closes find/replace first, then leaves the editor
           { key: 'Escape', run: (v) => closeSearchPanel(v) || (v.contentDOM.blur(), true) },
-          ...searchKeymap, ...defaultKeymap, ...historyKeymap,
+          ...searchKeymap, ...defaultKeymap, ...(room ? yUndoManagerKeymap : historyKeymap),
         ]),
         EditorView.contentAttributes.of({ 'aria-label': props.label ?? 'Translation', 'aria-multiline': 'true' }),
         EditorView.updateListener.of((u) => {
@@ -198,7 +204,8 @@ function createState(): EditorState {
             u.changes.iterChangedRanges((_fa, _ta, fromB, toB) => {
               for (const s of segs) if (s.to >= fromB && s.from <= toB) touched.add(s)
             })
-            for (const s of touched) emit('edit', s.chunkId, segmentText(u.state.doc, s))
+            const local = u.transactions.some((t) => t.docChanged && t.annotation(ySyncAnnotation) === undefined && !t.annotation(externalChange))
+            for (const s of touched) emit('edit', s.chunkId, segmentText(u.state.doc, s), local)
           }
           if (u.geometryChanged || u.docChanged || u.viewportChanged) measure()
           if (u.selectionSet || u.focusChanged) {
@@ -228,6 +235,22 @@ onBeforeUnmount(() => {
 })
 
 watch(() => [props.chunkIds, props.texts], syncFromProps, { deep: true })
+// joining or leaving the room: a fresh state bound to (or detached from) its shared text
+watch(() => props.room, () => {
+  if (!view) return
+  view.setState(createState())
+  emptyLayers.clear()
+  lastPads = {}
+  lastHeights = ''
+  if (props.passageClasses) view.dispatch({ effects: setPassageClasses.of(props.passageClasses) })
+  // the room may hold edits not saved yet (another tab's): the page hears about passages that differ from `texts`
+  for (const seg of segments()) {
+    const t = segmentText(view.state.doc, seg)
+    if (t !== passageText(seg.chunkId)) emit('edit', seg.chunkId, t, false)
+  }
+  measure()
+  emit('synced')
+})
 watch(() => props.editable, (e) => view?.dispatch({ effects: editableConf.reconfigure(editableExt(e)) }))
 watch(() => props.passageClasses, (c) => view?.dispatch({ effects: setPassageClasses.of(c ?? {}) }), { deep: true })
 

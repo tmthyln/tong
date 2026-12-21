@@ -155,3 +155,28 @@ export function mayWrite(stream: TranslationStream | null, translator: string): 
   if (stream.kind === 'human') return !automated && (stream.owner == null || stream.owner === translator)
   return true
 }
+
+export interface SavedDraft { draftNumber: number; created: boolean; dateLastModified: string }
+
+/**
+ * Save `content` as the passage's translation in a stream, by `translator`. `baseDraft` is the draft the edit started
+ * from: the stream's own newest draft is overwritten only when it is that draft and `translator`'s own; otherwise (an
+ * AI or another person's draft, a draft of the stream this one follows, an older draft being restored) it becomes a new
+ * draft whose parent is the head. Callers check `mayWrite` first.
+ */
+export async function saveDraft(env: { DB: D1Database }, chunkId: number, content: string, translator: string,
+  opts: { stream: TranslationStream | null; baseDraft?: number | null }): Promise<SavedDraft> {
+  const streamId = opts.stream?.id ?? null
+  const lineage = opts.stream ? lineageOf(opts.stream.id, await listStreams(env.DB, opts.stream.documentId)) : [null]
+  const head = await headDraft(env.DB, chunkId, lineage)
+  const own = head && head.stream_id === streamId ? head : null
+  const now = new Date().toISOString()
+  const fromOlderDraft = head != null && typeof opts.baseDraft === 'number' && opts.baseDraft !== head.draft_number
+  if (!own || fromOlderDraft || own.translator !== translator) {
+    const draftNumber = await insertNextDraft(env, chunkId, content, translator, { streamId, parentId: head?.id ?? null })
+    return { draftNumber, created: true, dateLastModified: now }
+  }
+  await env.DB.prepare('UPDATE translation_chunk SET content = ?, translator = ?, date_last_modified = ? WHERE id = ?')
+    .bind(content, translator, now, own.id).run()
+  return { draftNumber: own.draft_number, created: false, dateLastModified: now }
+}

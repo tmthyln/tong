@@ -9,8 +9,8 @@ import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view
 import type { DecorationSet, ViewUpdate } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
 import { ySyncAnnotation } from 'y-codemirror.next'
-import { caretInPassage, parseSegments, protectChanges, sameBoundaries } from './segments'
-import type { Segment } from './segments'
+import { caretInPassage, parseSegments, protectChanges, sameBoundaries } from '../../shared/translation/segments'
+import type { Segment } from '../../shared/translation/segments'
 
 /** Changes made by the page itself (a draft that arrived, a restore): never trimmed, never merged with typing. */
 export const externalChange = Annotation.define<boolean>()

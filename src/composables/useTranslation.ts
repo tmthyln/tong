@@ -31,10 +31,34 @@ export interface DraftComparison {
   parts: Change[]
 }
 
+/** The live room, when connected: it saves passages itself (useTranslationRoom). */
+export interface LiveRoom {
+  /** Drafts were written elsewhere: bring them in. */
+  sync(chunkIds: number[]): void
+  restore(chunkId: number, draftNumber: number): void
+  flush(): Promise<void>
+}
+
+/** A draft the room saved or brought in (RoomDraftEvent). */
+export interface RoomDraft {
+  chunkId: number
+  draftNumber: number
+  translator: string
+  dateLastModified: string | null
+  created: boolean
+  content: string
+  source: 'checkpoint' | 'd1'
+}
+
+/** How long "Saving…" waits for the room's word before going quiet (typed and undone: nothing to save). */
+const LIVE_SAVE_QUIET_MS = 15_000
+
 export function useTranslation(
   document: Ref<Document | null>,
   computeOverview: () => void,
   documentMode: Ref<DocumentMode>,
+  live: Ref<LiveRoom | null> = ref(null),
+  me: Ref<string | null> = ref(null),
 ) {
   const translationMode = computed(() => documentMode.value === 'translation')
   const translations = ref<Record<number, string>>({})
@@ -165,6 +189,16 @@ export function useTranslation(
 
   function scheduleSave(chunkId: number) {
     delete retranslated.value[chunkId]
+    if (live.value) {
+      // the room saves typed text itself; show it pending until the room reports the draft
+      if (saveTimers.value[chunkId]) clearTimeout(saveTimers.value[chunkId])
+      saveStatus.value[chunkId] = 'saving'
+      saveTimers.value[chunkId] = setTimeout(() => {
+        delete saveTimers.value[chunkId]
+        if (saveStatus.value[chunkId] === 'saving') delete saveStatus.value[chunkId]
+      }, LIVE_SAVE_QUIET_MS)
+      return
+    }
     if (saveTimers.value[chunkId]) clearTimeout(saveTimers.value[chunkId])
     delete saveStatus.value[chunkId]
     saveTimers.value[chunkId] = setTimeout(() => {
@@ -174,6 +208,10 @@ export function useTranslation(
   }
 
   function flushSave(chunkId: number) {
+    if (live.value) {
+      void live.value.flush()
+      return
+    }
     if (!saveTimers.value[chunkId]) return
     clearTimeout(saveTimers.value[chunkId])
     delete saveTimers.value[chunkId]
@@ -182,11 +220,16 @@ export function useTranslation(
 
   /** Save every passage with pending edits now (the editor lost focus, the page is hidden). */
   function flushAllSaves() {
+    if (live.value) {
+      if (Object.keys(saveTimers.value).length) void live.value.flush()
+      return
+    }
     for (const id of Object.keys(saveTimers.value)) flushSave(Number(id))
   }
 
   /** Save pending edits and wait for every save in flight (before the document switches stream). */
   async function settleSaves() {
+    if (live.value) await live.value.flush()
     flushAllSaves()
     await Promise.allSettled([...saveChains.values()])
   }
@@ -220,6 +263,13 @@ export function useTranslation(
       ? comparison.value.text
       : await fetchDraft(chunk.id, draftNumber)
     if (text == null) return
+    if (live.value) {
+      // the room saves pending edits, writes the restore as a new draft and shows it to every open editor
+      if (comparison.value?.chunkId === chunk.id) comparison.value = null
+      delete retranslated.value[chunk.id]
+      live.value.restore(chunk.id, draftNumber)
+      return
+    }
     if (saveTimers.value[chunk.id]) clearTimeout(saveTimers.value[chunk.id])
     delete saveTimers.value[chunk.id]
     await saveChains.get(chunk.id)
@@ -241,6 +291,10 @@ export function useTranslation(
   const offDraftApplied = onDraftApplied((d) => {
     const chunk = document.value?.id === d.documentId ? document.value.chunks.find(c => c.id === d.chunkId) : undefined
     if (!chunk || streamId() != null) return // accepted drafts go to main, not the stream on screen
+    if (live.value) {
+      live.value.sync([d.chunkId]) // the room brings it in for every open editor
+      return
+    }
     addDraft(chunk, d)
     if (d.chunkId in translations.value && !saveTimers.value[d.chunkId]) {
       translations.value[d.chunkId] = d.content
@@ -286,6 +340,12 @@ export function useTranslation(
         // the retranslation is an AI draft: a draft the user saved meanwhile is not it
         if (!latest || latest.draftNumber <= last || !/^(ai|mt):/.test(latest.translator)) continue
         const previous = currentDraftIndices.value[id] ?? chunk.availableTranslationDrafts.length
+        if (live.value) {
+          live.value.sync([id])
+          if (previous > 0) retranslated.value[id] = previous
+          awaitingDraft.delete(id)
+          continue
+        }
         addDraft(chunk, latest)
         if (id in translations.value && !saveTimers.value[id] && focusedChunkId.value !== id) {
           translations.value[id] = latest.content
@@ -300,6 +360,25 @@ export function useTranslation(
     retranslating.value = new Set(awaitingDraft.keys())
     computeOverview()
     if (awaitingDraft.size) retranslateTimer = setTimeout(pollRetranslation, RETRANSLATE_POLL_MS)
+  }
+
+  /** A draft the room saved (typed here or in another tab) or brought in from elsewhere. */
+  function applyRoomDraft(e: RoomDraft) {
+    const chunk = document.value?.chunks.find((c) => c.id === e.chunkId)
+    if (!chunk) return
+    addDraft(chunk, e)
+    currentDraftIndices.value[e.chunkId] = chunk.availableTranslationDrafts.length
+    computeOverview()
+    if (e.source !== 'checkpoint') return
+    if (saveTimers.value[e.chunkId]) clearTimeout(saveTimers.value[e.chunkId])
+    delete saveTimers.value[e.chunkId]
+    saveStatus.value[e.chunkId] = 'saved'
+    setTimeout(() => { if (saveStatus.value[e.chunkId] === 'saved') delete saveStatus.value[e.chunkId] }, 2000)
+    const documentId = document.value?.id
+    if (documentId != null && streamId() == null && e.translator === me.value) {
+      recordAction({ type: 'translation_saved', documentId, chunkId: e.chunkId, draftNumber: e.draftNumber, at: new Date().toISOString() })
+    }
+    for (const fn of draftChangeListeners) fn(e.chunkId, e.content)
   }
 
   onUnmounted(() => {
@@ -322,6 +401,7 @@ export function useTranslation(
     flushAllSaves,
     settleSaves,
     resetTranslations,
+    applyRoomDraft,
     startCompare,
     closeCompare,
     onDraftChanged,

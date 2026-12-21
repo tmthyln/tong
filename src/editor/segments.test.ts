@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { EditorSelection, EditorState, Text } from '@codemirror/state'
-import { buildDocText, markerFor, parseSegments, segmentAt, segmentText } from './segments'
+import { buildDocText, markerFor, parseSegments, segmentAt, segmentText } from '../../shared/translation/segments'
 import { externalChange, passages, segmentsField } from './extensions'
 
 const DOC = buildDocText([

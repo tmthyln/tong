@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import { routeAgentRequest, getAgentByName } from 'agents'
+import { getServerByName, routePartykitRequest } from 'partyserver'
 import lexiconRoutes from './routes/lexicon'
 import libraryRoutes from './routes/library'
 import libraryVisualizationRoutes from './routes/library-visualization'
@@ -27,6 +28,7 @@ export { UmapContainer } from './containers/umap'
 // Required by @cloudflare/containers outbound interception (outboundByHost).
 export { ContainerProxy } from '@cloudflare/containers'
 export { TranslationAgent } from './agent/translation-agent'
+export { TranslationRoom } from './collab/translation-room'
 
 const app = new Hono<{ Bindings: Env }>()
 
@@ -64,6 +66,19 @@ export default {
       }
       const agentResponse = await routeAgentRequest(request, env)
       if (agentResponse) return agentResponse
+    }
+    // Live translation rooms (y-partyserver): /rooms/translation-room/<doc-…-s-…>
+    if (url.pathname.startsWith('/rooms/')) {
+      const instanceName = url.pathname.split('/')[3]
+      if (instanceName) {
+        try {
+          await getServerByName(env.TRANSLATION_ROOM, decodeURIComponent(instanceName)) // same dev-runtime name bootstrap as above
+        } catch (err) {
+          console.error('[room] name bootstrap failed', err)
+        }
+      }
+      const roomResponse = await routePartykitRequest(request, env, { prefix: 'rooms' })
+      if (roomResponse) return roomResponse
     }
     return app.fetch(request, env, ctx)
   },
