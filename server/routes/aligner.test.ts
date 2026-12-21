@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { Hono } from 'hono'
 import alignerRoutes, { parseAlignment } from './aligner'
 import { insertDocument, migratedDb, sqliteD1 } from '../lib/test/sqlite-d1'
 import { sha256Hex } from '../lib/alignment-store'
+import { validatedIssues } from '../../shared/alignment/judgement'
 import type { AlignmentClassification } from '../../shared/alignment/types'
 
 const H = 'a'.repeat(64)
@@ -41,25 +42,61 @@ describe('PUT /chunk/:chunkId', () => {
     }, env, { ...ctx, passThroughOnException() {}, props: {} } as unknown as ExecutionContext)
   }
 
-  it('stores and classifies the alignment without handing its issues to the agent', async () => {
-    const db = migratedDb()
-    const { chunkIds: [chunkId] } = insertDocument(db, [src])
-    const waitUntil = vi.fn()
-    const agent = vi.fn(() => { throw new Error('the PUT must not reach the translation agent') })
-    const env = { DB: sqliteD1(db), get TRANSLATION_AGENT() { return agent() } }
+  /** The workflow binding: like the real one, refuses an instance id it has seen. */
+  function workflow() {
+    const created: Array<{ id: string; params: Record<string, unknown> }> = []
+    return { created, create: async (o: { id: string; params: Record<string, unknown> }) => {
+      if (created.some((x) => x.id === o.id)) throw new Error('(instance.already_exists) Instance already exists')
+      created.push(o)
+    } }
+  }
+  const noCtx = { waitUntil: () => {} }
 
-    const res = await put(chunkId!, env, { waitUntil })
+  it('stores and classifies the alignment, and starts judging it', async () => {
+    const db = migratedDb()
+    const { documentId, chunkIds: [chunkId] } = insertDocument(db, [src])
+    const wf = workflow()
+
+    const res = await put(chunkId!, { DB: sqliteD1(db), JUDGE_ALIGNMENT_WORKFLOW: wf }, noCtx)
     expect(res.status).toBe(200)
-    const { classification } = (await res.json()) as { classification: AlignmentClassification }
+    const { classification, judging } = (await res.json()) as { classification: AlignmentClassification; judging: boolean }
     expect(classification.issues.map((i) => i.kind)).toContain('number')
+    expect(validatedIssues(classification)).toEqual([]) // a claim until the judge confirms it
+    expect(judging).toBe(true)
+    expect(wf.created.map((x) => x.params)).toEqual([{ documentId, userId: 'user:tester', chunkIds: [chunkId], runId: null, capUsd: 1, judge: 'clef' }])
 
     const row = db.prepare('SELECT target_text, classification, followed_up FROM chunk_alignment WHERE text_chunk_id = ?').get(chunkId!) as
       { target_text: string; classification: string; followed_up: string | null }
     expect(row.target_text).toBe(tgt)
     expect(JSON.parse(row.classification)).toEqual(classification)
     expect(row.followed_up).toBeNull()
-    expect(waitUntil).not.toHaveBeenCalled()
-    expect(agent).not.toHaveBeenCalled()
+  })
+
+  it('starts one run when two tabs store the same alignment', async () => {
+    const db = migratedDb()
+    const { chunkIds: [chunkId] } = insertDocument(db, [src])
+    const env = { DB: sqliteD1(db), JUDGE_ALIGNMENT_WORKFLOW: workflow() }
+    for (let i = 0; i < 2; i++) expect(((await (await put(chunkId!, env, noCtx)).json()) as { judging: boolean }).judging).toBe(true)
+    expect(env.JUDGE_ALIGNMENT_WORKFLOW.created).toHaveLength(1)
+  })
+
+  it('starts nothing once everything is judged, or the document reached its daily limit', async () => {
+    const db = migratedDb()
+    const { chunkIds: [chunkId] } = insertDocument(db, [src])
+    const env = { DB: sqliteD1(db), JUDGE_ALIGNMENT_WORKFLOW: workflow() }
+    const { classification: c } = (await (await put(chunkId!, env, noCtx)).json()) as { classification: AlignmentClassification }
+    const day = new Date().toISOString().slice(0, 10)
+    const save = (x: AlignmentClassification) => db.prepare('UPDATE chunk_alignment SET classification = ?').run(JSON.stringify(x))
+
+    save({ ...c, judged: { model: 'm', at: 'now', groups: 0, spent: { day, usd: 1.2 } } })
+    expect(((await (await put(chunkId!, env, noCtx)).json()) as { judging: boolean }).judging).toBe(false)
+
+    save({ ...c, groups: c.groups.map((g) => ({ ...g, by: 'glide' })), issues: c.issues.map((i) => ({ ...i, verdict: { real: false, p: 0.01, by: 'glide' } })),
+      judged: { model: 'm', at: 'now', groups: c.groups.length, spent: { day, usd: 0.01 } } })
+    const again = (await (await put(chunkId!, env, noCtx)).json()) as { judging: boolean; classification: AlignmentClassification }
+    expect(again.judging).toBe(false)
+    expect(again.classification.issues[0]!.verdict!.real).toBe(false) // the verdict survives storing the alignment again
+    expect(env.JUDGE_ALIGNMENT_WORKFLOW.created).toHaveLength(1)
   })
 
   it('rejects the public user', async () => {

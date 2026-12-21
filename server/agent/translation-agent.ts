@@ -1,5 +1,5 @@
 import { AIChatAgent } from '@cloudflare/ai-chat'
-import { alignmentFixPrompt, parseAlignmentFix, type FollowUpInput } from '../lib/agent/alignment-followup'
+import { ALIGNMENT_FIX_MAX_TOKENS, alignmentFixPrompt, issuesToFix, parseAlignmentFix, type FollowUpInput, type FollowUpResult } from '../lib/agent/alignment-followup'
 import { convertToModelMessages, streamText, generateText, stepCountIs } from 'ai'
 import { createWorkersAI } from 'workers-ai-provider'
 import { callable } from 'agents'
@@ -57,7 +57,7 @@ import {
 } from '../lib/agent/proactivity'
 
 /**
- * Model that drives the agent's chat, branches and alignment follow-ups (function-calling on Workers AI). Not yet
+ * Model that drives the agent's chat and branches (function-calling on Workers AI). Not yet
  * benchmarked for those: on the proactive eval it often writes tool calls as text instead of calling them.
  */
 const AGENT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
@@ -68,6 +68,9 @@ const AGENT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
  * user about invented terms.
  */
 const PROACTIVE_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1214'
+
+/** Model that fixes the errors the alignment judge confirmed (eval/alignment-gate). */
+const ALIGNMENT_FIX_MODEL = PROACTIVE_MODEL
 
 const SYSTEM_PROMPT = `You are a collaborative translation assistant for a single user reading Chinese (Mandarin) documents in a web app.
 
@@ -405,36 +408,40 @@ export class TranslationAgent extends AIChatAgent<Env, TranslationAgentState> {
   // ── Context tree + durable-fiber branches (investigative non-linearity) ──────
 
   /**
+   * Server-side entry point (Worker -> DO RPC, not exposed to the client): the judge confirmed issues in a chunk's draft.
+   * Has the model retranslate what is wrong and queues the corrected draft as a suggestion
+   * (server/lib/agent/alignment-followup.ts). `failed` means no usable answer: the caller tries again.
+   */
+  async followUpAlignmentIssues(input: FollowUpInput): Promise<FollowUpResult> {
+    const pending = this.state.suggestions.some((s) => s.status === 'pending' && s.payload.kind === 'translation' && s.payload.chunkId === input.chunkId)
+    const { system, prompt } = alignmentFixPrompt({ ...input, issues: issuesToFix(input, pending) })
+    const workersai = createWorkersAI({ binding: this.env.AI })
+    const { text, finishReason } = await generateText({
+      model: workersai(ALIGNMENT_FIX_MODEL), system, prompt, maxOutputTokens: ALIGNMENT_FIX_MAX_TOKENS,
+    })
+    const fix = parseAlignmentFix(text, input.draft)
+    if (!fix) return { outcome: 'failed', reason: `unparseable reply (${finishReason}, ${text.length} characters)` }
+    const problem = fix.translation && translationSuggestionProblem(fix.translation, { source: input.sourceText, draft: input.draft })
+    if (problem) return { outcome: 'failed', reason: 'the corrected draft is far shorter than the passage' }
+    // logged once there is an answer: a retried call must not log the same issues again
+    this.appendActions([{
+      type: 'alignment_issues_found', documentId: input.documentId, chunkId: input.chunkId,
+      issues: input.issues.map((i) => i.message), source: 'judge', at: new Date().toISOString(),
+    }])
+    if (!fix.translation) return { outcome: 'declined', reason: fix.rationale }
+    const suggestionId = this.queueSuggestion({
+      kind: 'translation', documentId: input.documentId, chunkId: input.chunkId, translation: fix.translation,
+      rationale: `Alignment judge: ${fix.rationale}`.trim(),
+    })
+    return { outcome: 'suggested', suggestionId }
+  }
+
+  /**
    * Launch an investigation branch toward `goal`, as a child of `parentId`
    * (root by default). The branch runs as a durable fiber: it assembles a view
    * of shared + ancestor findings, investigates with the branch tools, and
    * records findings. On completion, shared candidate suggestions are promoted.
    */
-  /**
-   * Server-side entry point (Worker -> DO RPC, not exposed to the client): alignment checks or the clef judge flagged
-   * issues in a chunk's draft. Logs them, has the agent model judge each flag, and queues a corrected translation as a
-   * suggestion when at least one is a real error (server/lib/agent/alignment-followup.ts).
-   */
-  async followUpAlignmentIssues(input: FollowUpInput): Promise<{ suggestionId: string | null }> {
-    this.appendActions([{
-      type: 'alignment_issues_found', documentId: input.documentId, chunkId: input.chunkId,
-      issues: input.issues.map((i) => i.message), source: input.source, at: new Date().toISOString(),
-    }])
-    const { system, prompt } = alignmentFixPrompt(input)
-    const workersai = createWorkersAI({ binding: this.env.AI })
-    const { text } = await generateText({ model: workersai(AGENT_MODEL), system, prompt })
-    const fix = parseAlignmentFix(text, input.draft)
-    if (!fix?.translation) {
-      console.log(`[agent] alignment follow-up chunk ${input.chunkId}: no fix (${fix ? `false alarms ${fix.falseAlarms.join(',')}` : 'unparseable reply'})`)
-      return { suggestionId: null }
-    }
-    const suggestionId = this.queueSuggestion({
-      kind: 'translation', documentId: input.documentId, chunkId: input.chunkId, translation: fix.translation,
-      rationale: `Alignment ${input.source === 'clef' ? 'judge' : 'check'}: ${fix.rationale}`.trim(),
-    })
-    return { suggestionId }
-  }
-
   @callable()
   async investigate(goal: string, parentId: string = ROOT_NODE_ID): Promise<{ branchId: string }> {
     this.ensureTreeSchema()

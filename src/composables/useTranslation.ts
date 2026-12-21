@@ -74,7 +74,7 @@ export function useTranslation(
 
   const { recordAction, onDraftApplied } = useTranslationAgent()
 
-  /** Listeners for a chunk's draft changed by the user (saved) or the agent (suggestion accepted): not MT drafts. */
+  /** Listeners for a chunk's new draft, whoever wrote it: saved by the user, accepted from the agent, retranslated. */
   const draftChangeListeners = new Set<(chunkId: number, content: string) => void>()
   function onDraftChanged(fn: (chunkId: number, content: string) => void) {
     draftChangeListeners.add(fn)
@@ -364,6 +364,7 @@ export function useTranslation(
           if (previous > 0) retranslated.value[id] = previous
         }
         awaitingDraft.delete(id)
+        for (const fn of draftChangeListeners) fn(id, latest.content)
       } catch { /* offline: try again next time */ }
     }
     polling = false
@@ -380,7 +381,11 @@ export function useTranslation(
     addDraft(chunk, e)
     currentDraftIndices.value[e.chunkId] = chunk.availableTranslationDrafts.length
     computeOverview()
-    if (e.source !== 'checkpoint') return
+    if (e.source !== 'checkpoint') {
+      // written outside the room: an accepted suggestion, a retranslation
+      for (const fn of draftChangeListeners) fn(e.chunkId, e.content)
+      return
+    }
     if (saveTimers.value[e.chunkId]) clearTimeout(saveTimers.value[e.chunkId])
     delete saveTimers.value[e.chunkId]
     saveStatus.value[e.chunkId] = 'saved'

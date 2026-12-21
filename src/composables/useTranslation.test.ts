@@ -249,3 +249,25 @@ describe('draft history', () => {
   })
 })
 
+describe('drafts written in the background are reported too, so they get aligned and checked', () => {
+  it('a retranslation, once it lands', async () => {
+    const { t, changes } = open()
+    await nextTick()
+    vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({
+      latest: { draftNumber: 2, content: 'retranslated', translator: 'ai:gemma4', dateLastModified: 'x' },
+    })))
+    t.watchRetranslation([7])
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(changes).toEqual([[7, 'retranslated']])
+  })
+
+  it('a draft the live room brought in, as well as one it saved', async () => {
+    const { t, changes } = open()
+    await nextTick()
+    const draft = { chunkId: 7, draftNumber: 2, translator: 'ai:agent', dateLastModified: 'x', created: true }
+    t.applyRoomDraft({ ...draft, content: 'accepted from the agent', source: 'd1' })
+    t.applyRoomDraft({ ...draft, translator: 'user:tester', content: 'typed', source: 'checkpoint' })
+    expect(changes).toEqual([[7, 'accepted from the agent'], [7, 'typed']])
+    expect(t.saveStatus.value).toEqual({ 7: 'saved' }) // only the room's own save is news to the user
+  })
+})

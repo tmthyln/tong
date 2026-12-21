@@ -69,3 +69,5 @@ eval/reader/data/
 eval/reader/results/
 eval/agent-proactive/data/
 eval/agent-proactive/results/
+eval/alignment-gate/data/
+eval/alignment-gate/results/

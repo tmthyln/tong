@@ -59,7 +59,7 @@ export const CLEF_MODEL = JUDGES.clef.model
  * A judged `shifted` group becomes an issue (shown as one, followed up by the agent) only at this calibrated
  * p(mistranslation). Clef, benchmark held-out half: argmax alone P .72 / R .78; p >= 0.6 P .95 / R .78 (true positives
  * all >= 0.68, false positives mostly 0.38-0.56). Grouped CV over all pairs: 0.6 is on the plateau for both judges
- * (0.5-0.6 give the same flags; 0.7+ loses recall). Below it the group is shown as a low-confidence "possible" mark.
+ * (0.5-0.6 give the same flags; 0.7+ loses recall). Below it nothing is shown.
  */
 export const MISTRANSLATION_MIN_P = 0.6
 
@@ -91,6 +91,48 @@ export function clefQuestions(srcLang: string): Record<string, ClefQuestion> {
     },
   }
 }
+
+/**
+ * Tong's own questions, for claims the research prompt above does not cover (production only: the research prompt, its
+ * calibrators and the parity tests are untouched). Raw probabilities, thresholds from eval/alignment-gate.
+ */
+
+/** Is an unlinked span really missing from the other side, or did the aligner miss its counterpart? */
+export const GAP_QUESTION: Record<string, ClefQuestion> = {
+  info: { type: 'noul', instructions: 'Do the marked words carry information that is expressed nowhere in the other text?' },
+}
+
+/** Asked of pairs judged a mistranslation: is it the translator's error, or the aligner's? */
+export const PAIR_QUESTION: Record<string, ClefQuestion> = {
+  pair: {
+    type: 'choice',
+    instructions: 'The marked words were paired automatically. Which describes the pair?',
+    criteria: {
+      error: 'the translator put the marked translation words in the place of the marked source words, but they mean something else (a translation error)',
+      mispaired: 'the pairing is wrong: the marked translation words translate other source words, or the marked source words are translated elsewhere in the translation',
+      fine: 'the pair is a correct or acceptable translation',
+    },
+  },
+}
+
+/** Chinese in the draft: left behind, or quoted on purpose? (The research prompt calls 西湖 -> 西湖 "equivalent".) */
+export const UNTRANSLATED_QUESTION: Record<string, ClefQuestion> = {
+  left: {
+    type: 'choice',
+    instructions: 'The marked words are Chinese text inside the English translation. Why are they there?',
+    criteria: {
+      untranslated: 'they were left untranslated: the English around them does not give their meaning',
+      gloss: 'the original term is quoted beside its English translation or romanisation, or is discussed as a word',
+    },
+  },
+}
+
+/** An unlinked span is an omission / addition from this p(expressed nowhere). */
+export const GAP_MIN_P = 0.6
+/** A pair judged a mistranslation is kicked back as an alignment error from this p(mispaired). */
+export const MISPAIRED_MIN_P = 0.6
+/** Chinese in the draft is an issue from this p(left untranslated). */
+export const UNTRANSLATED_MIN_P = 0.8
 
 /** Contiguous runs of ascending word indices. */
 function runs(idx: readonly number[]): number[][] {
@@ -139,6 +181,24 @@ export function clefState(
   const tgt = marked(tgtText, tgtWords, g.tgt, t0, t1).trim()
   return `Source (${LANG_NAME[srcLang]}): ${src}\nTranslation (${LANG_NAME[tgtLang]}): ${tgt}` +
     `\nMarked source words: "${phrase(srcText, srcWords, g.src)}"\nMarked translation words: "${phrase(tgtText, tgtWords, g.tgt)}"`
+}
+
+/**
+ * State for a span on one side only (the other side's list is empty): the sentence holding it, marked, against the whole
+ * other text — "expressed nowhere" can only be answered from all of it.
+ */
+export function oneSidedState(
+  srcText: string, tgtText: string, srcWords: readonly Span[], tgtWords: readonly Span[],
+  g: { src: readonly number[]; tgt: readonly number[] }, srcLang: string, tgtLang: string,
+): string {
+  const onSrc = g.src.length > 0
+  const [text, words, idx] = onSrc ? [srcText, srcWords, g.src] as const : [tgtText, tgtWords, g.tgt] as const
+  const [a, b] = sentenceRange(text, words, idx)
+  const own = marked(text, words, idx, a, b).trim()
+  const src = `Source (${LANG_NAME[srcLang]}): ${onSrc ? own : srcText.trim()}`
+  const tgt = `Translation (${LANG_NAME[tgtLang]}): ${onSrc ? tgtText.trim() : own}`
+  const side = onSrc ? ['source', 'translation'] : ['translation', 'source']
+  return `${src}\n${tgt}\nMarked ${side[0]} words: "${phrase(text, words, idx)}"\nMarked ${side[1]} words: (none)`
 }
 
 /** clef answers as numbers: choice -> probability per option, noul -> probability of yes. */

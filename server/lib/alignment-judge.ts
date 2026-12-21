@@ -1,23 +1,16 @@
 /**
- * The mistranslation judge (shared/alignment/clef.ts) over a stored chunk alignment: which groups to judge, the calls
- * (GLiDE over Fastino's API when FASTINO_API_KEY is set, else clef on Workers AI) with a spend budget, and merging the
- * verdicts into the classification (judged groups override the structural rule's type; judged `shifted` groups become
- * `mistranslation` issues, which the agent then follows up).
+ * The decision model (GLiDE over Fastino's API when FASTINO_API_KEY is set, else clef on Workers AI) over a stored chunk
+ * alignment: asks it about every claim the alignment makes that has no verdict yet, within a spend budget. Which claims,
+ * the exact requests and what the answers mean are shared/alignment/judgement.ts.
  */
+import { JUDGES, MISTRANSLATION_MIN_P, readout, simplifyAnswers, type ClefAnswers, type JudgeName } from '../../shared/alignment/clef'
 import {
-  JUDGES, MISTRANSLATION_MIN_P, clefQuestions, clefState, readout, simplifyAnswers, type JudgeName,
-} from '../../shared/alignment/clef'
-import { groupText } from '../../shared/alignment/checks'
-import { isContentGroup, isJudged } from '../../shared/alignment/structural'
-import type { AlignmentClassification, AlignmentGroup, AlignmentIssue, Span } from '../../shared/alignment/types'
-import { SRC_LANG, TGT_LANG } from './alignment-store'
+  askQuestions, checkVerdict, claimState, isCheck, isMispaired, issueAsk, pendingJudgements, withRaisedIssues, type Ask, type Claim,
+} from '../../shared/alignment/judgement'
+import { isJudged } from '../../shared/alignment/structural'
+import type { AlignmentClassification, AlignmentGroup, ClassifyInput } from '../../shared/alignment/types'
 
-/** Indices (into classification.groups) of aligned content groups not yet judged. */
-export function judgeTargets(c: AlignmentClassification): number[] {
-  return c.groups.flatMap((g, k) => (g.by === 'rule' && isContentGroup(g, g.type) ? [k] : []))
-}
-
-/** Spend cap per document judgement run (USD). */
+/** Spend cap per document and day (USD): judging starts by itself, so repeated edits must not add up unnoticed. */
 export const JUDGE_CAP_USD = 1
 
 /**
@@ -36,36 +29,6 @@ export function judgeFor(env: JudgeEnv): JudgeName {
 
 export const estimateUsd = (groups: number, judge: JudgeName) => (groups * JUDGES[judge].tokensPerGroup * JUDGES[judge].pricePerM) / 1e6
 
-export interface Verdict {
-  k: number // group index
-  type: AlignmentGroup['type']
-  p: number
-  pShift: number
-}
-
-/** Merge verdicts into a classification: judged types, mistranslation issues, `judged` stamp. */
-export function applyVerdicts(
-  c: AlignmentClassification, verdicts: readonly Verdict[],
-  srcText: string, tgtText: string, srcWords: readonly Span[], tgtWords: readonly Span[], at: string, judge: JudgeName,
-): AlignmentClassification {
-  const groups = c.groups.map((g) => ({ ...g }))
-  const issues: AlignmentIssue[] = c.issues.filter((i) => i.kind !== 'mistranslation' || !verdicts.some((v) => sameGroup(groups[v.k]!, i)))
-  for (const v of verdicts) {
-    const g = groups[v.k]!
-    Object.assign(g, { type: v.type, by: judge, p: round(v.p), pShift: round(v.pShift) })
-    // a deterministic issue (number / entity / untranslated) on the same words already says it, more precisely
-    const covered = c.issues.some((i) => i.kind !== 'mistranslation' && overlaps(i.src, g.src) && overlaps(i.tgt, g.tgt))
-    if (v.type === 'shifted' && v.pShift >= MISTRANSLATION_MIN_P && !covered) {
-      issues.push({ kind: 'mistranslation', src: g.src, tgt: g.tgt,
-        message: `“${groupText(srcText, srcWords, g.src)}” may be mistranslated as “${groupText(tgtText, tgtWords, g.tgt)}” (judge ${Math.round(v.pShift * 100)}%)` })
-    }
-  }
-  const judgedCount = groups.filter(isJudged).length
-  return { ...c, groups, issues, judged: { model: JUDGES[judge].model, at, groups: judgedCount } }
-}
-
-const overlaps = (a: readonly number[], b: readonly number[]) => a.some((x) => b.includes(x))
-const sameGroup = (g: AlignmentGroup, i: AlignmentIssue) => g.src.join(',') === i.src.join(',') && g.tgt.join(',') === i.tgt.join(',')
 const round = (x: number) => Math.round(x * 1000) / 1000
 
 type AiRun = { run(model: string, input: unknown): Promise<unknown> }
@@ -100,26 +63,122 @@ export async function askFastino(
   throw new Error(`fastino ${last}`)
 }
 
-/** One judge request for one aligned group; returns the calibrated verdict and the input tokens billed. */
-export async function judgeGroup(
-  env: JudgeEnv, judge: JudgeName,
-  srcText: string, tgtText: string, srcWords: readonly Span[], tgtWords: readonly Span[], g: AlignmentGroup,
-): Promise<{ type: AlignmentGroup['type']; p: number; pShift: number; tokens: number }> {
-  const state = clefState(srcText, tgtText, srcWords, tgtWords, g, SRC_LANG, TGT_LANG)
-  const questions = clefQuestions(SRC_LANG)
+/** One request to the judge; answers as numbers and the input tokens billed. */
+export async function askJudge(env: JudgeEnv, judge: JudgeName, state: string, questions: Record<string, unknown>): Promise<{ answers: ClefAnswers; tokens: number }> {
   let res: DecisionResponse
   if (judge === 'glide') {
     if (!env.FASTINO_API_KEY) throw new Error('FASTINO_API_KEY is not set')
-    res = await askFastino(env.FASTINO_API_KEY, state, questions as unknown as Record<string, unknown>)
+    res = await askFastino(env.FASTINO_API_KEY, state, questions)
   } else {
     // clef is not in the generated AiModels map yet; it follows the System One decision API (state + typed questions).
     res = (await (env.AI as unknown as AiRun).run(JUDGES.clef.model, { model: 'clef', state, questions })) as DecisionResponse
   }
   if (!res?.answers) throw new Error(`${judge} returned no answers`)
-  const r = readout(simplifyAnswers(res.answers), judge)
-  const tokens = res.usage?.input_tokens ?? res.usage?.prompt_tokens ?? Math.ceil(state.length / 2) + 400
-  return { type: r.type, p: r.p, pShift: r.pShift, tokens }
+  return { answers: simplifyAnswers(res.answers), tokens: res.usage?.input_tokens ?? res.usage?.prompt_tokens ?? Math.ceil(state.length / 2) + 400 }
 }
+
+/** Asks the judge about one claim (injected in tests). */
+export type AskFn = (state: string, questions: Record<string, unknown>) => Promise<{ answers: ClefAnswers; tokens: number }>
+
+export interface JudgeOutcome {
+  classification: AlignmentClassification
+  /** Claims judged now, and those left (over budget, or their request failed). */
+  judged: number
+  remaining: number
+  /** Links called a mistranslation whose pair was wrong. */
+  kickedBack: number
+  usd: number
+  truncated: boolean
+  /** The first failed request, if any: what succeeded is in `classification`, so a retry asks only for the rest. */
+  error?: string
+}
+
+/** Judge every claim of a classification that has no verdict yet (shared/alignment/judgement.ts), within a budget. */
+export async function judgeClassification(
+  ask: AskFn, judge: JudgeName, inp: ClassifyInput, c: AlignmentClassification, budgetUsd: number, at = new Date(),
+): Promise<JudgeOutcome> {
+  const { pricePerM, tokensPerGroup } = JUDGES[judge]
+  let tokens = 0
+  let error: string | undefined
+  const usd = () => (tokens * pricePerM) / 1e6
+  // stop before a request could take the run over the cap (each claim ~tokensPerGroup tokens, CONCURRENCY in flight)
+  const margin = (CONCURRENCY * tokensPerGroup * pricePerM) / 1e6
+  const overBudget = () => usd() + margin > budgetUsd
+
+  /** One request per distinct question about the same words (a number check and its word group share theirs). */
+  const asked = new Map<string, Promise<ClefAnswers>>()
+  const answer = (claim: Claim, q: Ask): Promise<ClefAnswers> => {
+    const state = claimState(inp, claim, q)
+    const key = `${q}\n${state}`
+    let p = asked.get(key)
+    if (!p) {
+      p = ask(state, askQuestions(q, inp.srcLang)).then((r) => { tokens += r.tokens; return r.answers })
+      asked.set(key, p)
+    }
+    return p
+  }
+  const noul = (a: ClefAnswers, q: string) => {
+    if (typeof a[q] !== 'number') throw new Error(`${judge} did not answer "${q}"`)
+    return a[q] as number
+  }
+  const option = (a: ClefAnswers, q: string, o: string) => {
+    const x = a[q]
+    if (!x || typeof x === 'number' || typeof x[o] !== 'number') throw new Error(`${judge} did not answer "${q}"`)
+    return x[o]!
+  }
+  const gap = async (claim: Claim) => round(noul(await answer(claim, 'gap'), 'info'))
+  const link = async (claim: Claim) => {
+    const r = readout(await answer(claim, 'link'), judge)
+    const v: Pick<AlignmentGroup, 'type' | 'pMispaired' | 'gapSrc' | 'gapTgt'> & { p: number; pShift: number } =
+      { type: r.type, p: round(r.p), pShift: round(r.pShift) }
+    if (r.type !== 'shifted' || v.pShift < MISTRANSLATION_MIN_P) return v
+    v.pMispaired = round(option(await answer(claim, 'pair'), 'pair', 'mispaired'))
+    // Kicked back: the words are unlinked after all, so ask whether either side's meaning is missing from the other.
+    if (isMispaired(v)) [v.gapSrc, v.gapTgt] = await Promise.all([gap({ src: claim.src, tgt: [] }), gap({ src: [], tgt: claim.tgt })])
+    return v
+  }
+
+  const groups = c.groups.map((g) => ({ ...g }))
+  const checks = c.issues.filter(isCheck)
+  const pending = pendingJudgements({ ...c, issues: checks })
+  let judged = 0, kickedBack = 0
+  const work = [
+    ...pending.issues.map((k) => async () => {
+      const i = checks[k]!
+      const q = issueAsk(i)
+      checks[k] = checkVerdict(i, judge, q === 'link' ? { link: await link(i) }
+        : q === 'gap' ? { gap: await gap(i) } : { untranslated: round(option(await answer(i, q), 'left', 'untranslated')) })
+    }),
+    ...pending.groups.map((k) => async () => {
+      const g = groups[k]!
+      if (g.src.length && g.tgt.length) {
+        const v = await link(g)
+        groups[k] = { src: g.src, tgt: g.tgt, by: judge, ...v }
+        if (isMispaired(v)) kickedBack++
+      } else groups[k] = { ...g, by: judge, p: await gap(g) }
+    }),
+  ]
+  await mapLimitUntil(work, CONCURRENCY, overBudget, async (run) => {
+    try {
+      await run()
+      judged++
+    } catch (e) {
+      error ??= e instanceof Error ? e.message : String(e)
+    }
+  })
+  const remaining = work.length - judged
+  const day = at.toISOString().slice(0, 10)
+  const before = c.judged?.spent?.day === day ? c.judged.spent.usd : 0
+  return {
+    judged, remaining, kickedBack, usd: usd(), truncated: remaining > 0 && !error, ...(error ? { error } : {}),
+    classification: judged || c.judged ? {
+      ...c, groups, issues: withRaisedIssues(inp, groups, checks),
+      judged: { model: JUDGES[judge].model, at: at.toISOString(), groups: groups.filter(isJudged).length, spent: { day, usd: before + usd() } },
+    } : c,
+  }
+}
+
+const CONCURRENCY = 8
 
 /** Run `fn` over items with at most `n` in flight, stopping new work once `stop()` is true. */
 export async function mapLimitUntil<T, R>(items: readonly T[], n: number, stop: () => boolean, fn: (x: T) => Promise<R>): Promise<R[]> {

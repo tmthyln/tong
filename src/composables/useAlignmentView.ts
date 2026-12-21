@@ -6,6 +6,9 @@
  * the background when a document opens, every chunk's current draft without an up-to-date stored alignment is aligned
  * and stored (`alignDocument`), and drafts the user saves or accepts from the agent are aligned as they change
  * (`alignInBackground`), view on or off.
+ *
+ * Storing an alignment starts the decision model on it (server). Until it has answered, and unless it confirms them, the
+ * alignment's issues are not shown: `waitForVerdicts` brings the verdicts in.
  */
 import { computed, nextTick, onUnmounted, ref, shallowRef, triggerRef, watch, type Ref } from 'vue'
 import type { Document } from '../types/document'
@@ -16,26 +19,28 @@ import { counterpartRuns, wordsInRange } from '../aligner/selection'
 import { wordAtOffset } from '../aligner/words'
 import { useAligner } from './useAligner'
 import { MODEL_ID } from '../aligner/config'
-import { classifyAlignment, confidentIssues, reclassify } from '../../shared/alignment/classify'
-import { isContentGroup, isJudged } from '../../shared/alignment/structural'
-import { DEFAULT_JUDGE, JUDGES, MISTRANSLATION_MIN_P, type JudgeName } from '../../shared/alignment/clef'
+import { reclassify } from '../../shared/alignment/classify'
+import { pendingCount, trustedLinks, validatedIssues } from '../../shared/alignment/judgement'
+import { isJudged } from '../../shared/alignment/structural'
+import type { JudgeName } from '../../shared/alignment/clef'
 import { useUser } from './useUser'
-import type { AlignmentClassification, AlignmentIssue, GroupType } from '../../shared/alignment/types'
+import type { AlignmentClassification, AlignmentIssue, GroupType, Link } from '../../shared/alignment/types'
 
 const STORAGE_KEY = 'tong.alignmentView'
 const MARKS_KEY = 'tong.alignmentMarks'
-/** How long Check meaning is waited for before the page stops polling (the run itself continues on the server). */
-const JUDGE_WAIT_MS = 10 * 60_000
+/** Verdicts on a stored alignment are asked for this often, and for this long (the run itself continues on the server). */
+const VERDICT_POLL_MS = 3000
+const VERDICT_WAIT_MS = 10 * 60_000
 /** A passage being typed in is aligned again once the typing pauses this long. */
 const ENSURE_AFTER_TYPING_MS = 1200
 
 /** Which kinds of alignment mark are painted (the view's legend toggles them). */
 export interface AlignmentMarks {
-  /** Issues (number/entity checks, untranslated text) and confident possible mistranslations: red wavy. */
+  /** Confirmed mistranslations, wrong numbers or names, untranslated text: red wavy. */
   issues: boolean
-  /** Words with no counterpart on the other side (possible omissions / additions): orange dotted. */
+  /** Confirmed omissions / additions: orange dotted. */
   gaps: boolean
-  /** Partial equivalents and low-confidence mistranslation verdicts from the judge: blue dashed. */
+  /** Partial equivalents, as judged: blue dashed. */
   partial: boolean
 }
 const DEFAULT_MARKS: AlignmentMarks = { issues: true, gaps: true, partial: false }
@@ -48,26 +53,23 @@ interface ChunkAlignment {
   tgt: string
   alignment: TextAlignment
   classification: AlignmentClassification
+  /** The alignment's links without the ones the judge kicked back: what counts as a counterpart on screen. */
+  links: Link[]
 }
 
+/** Notes on the judge's finer distinctions (issues have their own message). */
 const TYPE_NOTE: Partial<Record<GroupType, string>> = {
-  omission: 'No counterpart in the translation (possible omission)',
-  addition: 'No counterpart in the source (possible addition)',
   partial: 'Partial equivalent: more general, more specific, or a nuance lost or added',
   paraphrase: 'Paraphrase: same meaning in different wording',
-  shifted: 'Possible mistranslation',
 }
 
 export interface JudgeInfo {
-  /** The judge the server will run (absent from older servers: clef). */
-  judge?: { name: JudgeName; label: string }
-  estimate: { chunks: number; groups: number; usd: number }
+  judge: { name: JudgeName; label: string }
+  /** Stored alignments, and what of them is not judged yet. */
+  estimate: { chunks: number; pendingChunks: number; claims: number; usd: number }
+  spentTodayUsd: number
   capUsd: number
-  run: {
-    id: number; status: string; startedAt: string; completedAt: string | null; error: string | null
-    summary: { groupsJudged?: number; mistranslations?: number; usd?: number; truncated?: boolean } | null
-  } | null
-  error?: string
+  run: { id: number; status: string; startedAt: string; completedAt: string | null; error: string | null } | null
 }
 
 interface StoredRow {
@@ -81,14 +83,14 @@ interface StoredRow {
 
 /**
  * `isLatestDraft(chunkId)`: whether the text on screen may be stored as the chunk's alignment (the stored alignment, one
- * per chunk, is what Check meaning judges). The translation side's marks are drawn by the editor (`setDraftSurface`).
+ * per chunk, is what the judge sees). The translation side's marks are drawn by the editor (`setDraftSurface`).
  */
 export function useAlignmentView(document: Ref<Document | null>, translations: Ref<Record<number, string>>, active: Ref<boolean>,
   isLatestDraft: (chunkId: number) => boolean = () => true) {
   const aligner = useAligner()
   const enabled = ref(readStored())
   const { userType } = useUser()
-  /** Storing alignments and running the (paid) judge need a signed-in user; the public user is read-only. */
+  /** Storing alignments, which starts the (paid) judge, needs a signed-in user; the public user is read-only. */
   const signedIn = computed(() => userType.value !== 'public')
   const byChunk = shallowRef(new Map<number, ChunkAlignment>())
   const computing = ref(new Set<number>())
@@ -97,12 +99,11 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   const visible = new Set<number>()
   /** Per chunk, the newest draft handed to `alignAndStore` (saved, accepted from the agent, or current on open). */
   const latestDraft = new Map<number, string>()
-  /** Pending PUTs of freshly computed alignments (the judge must wait for them to be stored). */
-  const pendingPuts = new Set<Promise<unknown>>()
-  /** Latest judge estimate / run for the document, and the in-browser part of starting one. */
+  /** What the server has left to judge, and the last failure to start it. */
   const judge = ref<JudgeInfo | null>(null)
-  const judgeBusy = ref<'aligning' | 'judging' | null>(null)
-  const alignAllProgress = ref<{ done: number; total: number } | null>(null)
+  const judgeError = ref<string | null>(null)
+  /** Chunks whose alignment is being judged. */
+  const judging = ref(new Set<number>())
   /** Note for the word under the pointer (issue message or group type), positioned in viewport coordinates. */
   const hoverNote = ref<{ text: string; x: number; y: number; issue: boolean } | null>(null)
 
@@ -110,9 +111,6 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   const marks = ref<AlignmentMarks>(readMarks())
   /** Issues of chunks not aligned in this browser yet, from their stored (server) classification when the draft matches. */
   const storedIssues = shallowRef(new Map<number, AlignmentIssue[]>())
-  /** The last Check meaning outcome or failure, for a message outside the menu. */
-  const judgeOutcome = ref<{ text: string; error: boolean } | null>(null)
-
   function readMarks(): AlignmentMarks {
     try {
       return { ...DEFAULT_MARKS, ...(JSON.parse(localStorage.getItem(MARKS_KEY) ?? '{}') as Partial<AlignmentMarks>) }
@@ -164,7 +162,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   const tgtText = (id: number) => surface?.text(id) ?? translations.value[id] ?? ''
 
   /**
-   * Whether an alignment of `tgt` may be stored as the chunk's (one per chunk, what Check meaning judges): only the saved
+   * Whether an alignment of `tgt` may be stored as the chunk's (one per chunk, what the judge sees): only the saved
    * draft's — text typed but not saved is aligned for the view, never stored (storing it would drop judge verdicts).
    */
   const mayStore = (id: number, tgt: string) =>
@@ -212,12 +210,16 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       srcWords: a.srcWords, tgtWords: a.tgtWords, links: a.links, entities: chunkEntities(chunkId) }
   }
 
+  /** Classification in the browser, keeping the verdicts on what is shown now for the sentences that did not change. */
   function classifyLocally(chunkId: number, src: string, tgt: string, a: TextAlignment): AlignmentClassification {
-    return classifyAlignment(classifyInput(chunkId, src, tgt, a))
+    const inp = classifyInput(chunkId, src, tgt, a)
+    const shown = byChunk.value.get(chunkId)
+    return shown ? reclassify(inp, shown.classification, classifyInput(chunkId, shown.src, shown.tgt, shown.alignment)) : reclassify(inp, null)
   }
 
   /** Install (or replace) a chunk's classification if its texts are still the ones on screen. */
-  async function setEntry(id: number, entry: ChunkAlignment) {
+  async function setEntry(id: number, e: Omit<ChunkAlignment, 'links'>) {
+    const entry: ChunkAlignment = { ...e, links: trustedLinks(e.classification, e.alignment.links) }
     if ((sourceEl(id)?.textContent ?? '') !== entry.src || (translations.value[id] ?? '') !== entry.tgt) return
     byChunk.value.set(id, entry)
     triggerRef(byChunk)
@@ -243,7 +245,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       const tgt = translations.value[c.id] ?? c.translation ?? ''
       if (!row?.classification || row.model !== MODEL_ID || !tgt.trim()) continue
       if (row.targetHash !== (await sha256Hex(tgt))) continue
-      next.set(c.id, confidentIssues(row.classification))
+      next.set(c.id, validatedIssues(row.classification))
     }
     if (gen === indexGen) storedIssues.value = next
   }
@@ -253,20 +255,76 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     indexTimer = setTimeout(() => { indexTimer = null; void refreshIssueIndex() }, 600)
   }
 
-  /** Re-read stored alignments (after the judge ran) and apply their classifications to the chunks shown. */
-  async function refreshStored() {
+  /** Chunks whose verdicts the page waits for: the draft they are about, and when to give up. */
+  const awaited = new Map<number, { targetHash: string; until: number }>()
+  let verdictTimer: ReturnType<typeof setTimeout> | null = null
+  let disposed = false
+
+  function waitForVerdicts(id: number, targetHash: string) {
+    if (disposed) return
+    awaited.set(id, { targetHash, until: Date.now() + VERDICT_WAIT_MS })
+    judging.value = new Set(awaited.keys())
+    verdictTimer ??= setTimeout(pollVerdicts, VERDICT_POLL_MS)
+  }
+
+  /** Read the awaited chunks' stored classifications; those fully judged are applied to what is shown. */
+  async function pollVerdicts() {
     const doc = document.value
-    if (!doc) return
-    storedLoad = null
-    await loadStored(doc.id)
-    for (const [id, e] of byChunk.value) {
-      const row = stored.get(id)
-      if (row?.classification && row.model === e.alignment.model) {
-        const [sh, th] = await Promise.all([sha256Hex(e.src), sha256Hex(e.tgt)])
-        if (row.sourceHash === sh && row.targetHash === th) await setEntry(id, { ...e, classification: row.classification })
-      }
+    if (doc && awaited.size) {
+      try {
+        const res = await fetch(`/api/aligner/document/${doc.id}?chunks=${[...awaited.keys()].join(',')}`)
+        const rows = res.ok ? (await res.json()) as StoredRow[] : []
+        for (const row of rows) {
+          const want = awaited.get(row.chunkId)
+          if (document.value?.id !== doc.id || !want || row.targetHash !== want.targetHash) continue
+          if (!row.classification || pendingCount(row.classification) > 0) continue
+          awaited.delete(row.chunkId)
+          stored.set(row.chunkId, row)
+          const e = byChunk.value.get(row.chunkId)
+          if (e && row.model === e.alignment.model && (await sha256Hex(e.src)) === row.sourceHash && (await sha256Hex(e.tgt)) === row.targetHash) {
+            await setEntry(row.chunkId, { ...e, classification: row.classification })
+          }
+        }
+      } catch { /* offline: ask again */ }
     }
-    await refreshIssueIndex()
+    for (const [id, { until }] of awaited) if (Date.now() > until) awaited.delete(id)
+    judging.value = new Set(awaited.keys())
+    scheduleIssueIndex()
+    verdictTimer = awaited.size && !disposed ? setTimeout(pollVerdicts, VERDICT_POLL_MS) : null
+    if (!awaited.size && on.value) void loadJudge()
+  }
+
+  function forgetVerdicts() {
+    awaited.clear()
+    judging.value = new Set()
+    if (verdictTimer) clearTimeout(verdictTimer)
+    verdictTimer = null
+  }
+
+  /**
+   * Alignments are judged as they are stored; those of the document's current drafts that are not (stored before that was
+   * automatic, a failed run, the daily limit) are judged now.
+   */
+  async function judgeStored() {
+    const doc = document.value
+    if (!doc || !signedIn.value) return
+    await loadStored(doc.id)
+    const waiting: Array<[number, string]> = []
+    for (const c of doc.chunks) {
+      const row = stored.get(c.id)
+      if (!row?.classification || row.model !== MODEL_ID || awaited.has(c.id) || !pendingCount(row.classification)) continue
+      if (row.targetHash === (await sha256Hex(c.translation ?? ''))) waiting.push([c.id, row.targetHash])
+    }
+    if (!waiting.length || document.value?.id !== doc.id) return
+    judgeError.value = null
+    try {
+      const res = await fetch(`/api/aligner/document/${doc.id}/judge`, { method: 'POST' })
+      // 409: a run over the document is under way; its verdicts are these chunks' too
+      if (res.ok || res.status === 409) for (const [id, th] of waiting) waitForVerdicts(id, th)
+      else judgeError.value = ((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`
+    } catch (e) {
+      judgeError.value = e instanceof Error ? e.message : String(e)
+    }
   }
 
   /** Make sure chunk `id` has an alignment for its current source text and draft. */
@@ -291,12 +349,12 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         const fresh = reclassify(classifyInput(id, src, tgt, alignment), row.classification ?? null)
         await setEntry(id, { src, tgt, alignment, classification: fresh })
         // Re-send when the stored copy is missing (stored before migration 0023 added texts) or out of date, so the
-        // server's classification, the meaning check and agent follow-up see the same. No re-alignment needed.
+        // server's classification, the judge and the agent see the same. No re-alignment needed.
         const stale = !row.classification || JSON.stringify(row.classification.issues) !== JSON.stringify(fresh.issues)
         if (stale && signedIn.value && mayStore(id, tgt)) save(id, src, tgt, sh, th, alignment)
       } else {
         const alignment = await aligner.align(src, tgt)
-        // deterministic classification right away; the server's (authoritative, same library) replaces it once stored
+        // classified here right away; the server's classification (same library) and then its verdicts replace it
         await setEntry(id, { src, tgt, alignment, classification: classifyLocally(id, src, tgt, alignment) })
         if (mayStore(id, tgt)) {
           stored.set(id, { chunkId: id, model: alignment.model, sourceHash: sh, targetHash: th,
@@ -342,7 +400,11 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       await loadStored(doc.id)
       const [sh, th] = await Promise.all([sha256Hex(src), sha256Hex(tgt)])
       const row = stored.get(id)
-      if (row && row.model === MODEL_ID && row.sourceHash === sh && row.targetHash === th) return
+      if (row && row.model === MODEL_ID && row.sourceHash === sh && row.targetHash === th) {
+        // stored without its texts (before migration 0023), so never classified or judged: send them
+        if (!row.classification) save(id, src, tgt, sh, th, { model: row.model, ...row.alignment })
+        return
+      }
       const alignment = await aligner.align(src, tgt)
       if (latestDraft.get(id) !== tgt) return // superseded while aligning: don't store over the newer draft
       stored.set(id, { chunkId: id, model: alignment.model, sourceHash: sh, targetHash: th,
@@ -354,7 +416,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     }
   }
 
-  /** A draft changed by the user or the agent: align and store it now, so stored alignments keep up with edits. */
+  /** A draft landed (the user's, the agent's, a retranslation): align and store it now, so stored alignments keep up with edits. */
   async function alignInBackground(id: number, tgt: string) {
     try {
       await alignAndStore(id, tgt)
@@ -374,6 +436,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     const doc = document.value
     if (!doc || !signedIn.value) return
     await loadStored(doc.id)
+    void judgeStored()
     for (const c of doc.chunks) {
       for (;;) {
         if (gen !== passGen || document.value?.id !== doc.id || aligner.status.value === 'error') return
@@ -410,28 +473,27 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     })
   }, { immediate: true })
 
-  /** Store an alignment with its texts; the server classifies it, and its classification replaces the local one. */
+  /** Store an alignment with its texts; the server classifies it, starts judging it, and its verdicts are waited for. */
   function save(id: number, src: string, tgt: string, sh: string, th: string, alignment: TextAlignment) {
     const body = { model: alignment.model, sourceHash: sh, targetHash: th, sourceText: src, targetText: tgt,
       alignment: { srcWords: alignment.srcWords, tgtWords: alignment.tgtWords, links: alignment.links } }
-    const put = fetch(`/api/aligner/chunk/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    void fetch(`/api/aligner/chunk/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
           .then(async (res) => {
             if (!res.ok) return
-            const { classification } = (await res.json()) as { classification: AlignmentClassification | null }
+            const { classification, judging: started } = (await res.json()) as { classification: AlignmentClassification | null; judging?: boolean }
             if (!classification) return
             const row = stored.get(id)
             if (row) row.classification = classification
+            if (started) waitForVerdicts(id, th)
             await setEntry(id, { src, tgt, alignment, classification })
             scheduleIssueIndex()
           })
           .catch(() => {})
-          .finally(() => pendingPuts.delete(put))
-    pendingPuts.add(put)
   }
 
   /**
-   * Typed highlights from each shown chunk's classification: omissions (source) and additions (translation) underlined,
-   * issues and judged mistranslations marked on both sides, partial / paraphrase (judge) marked lightly.
+   * Typed highlights of each shown chunk's confirmed issues: omissions (source) and additions (translation) underlined,
+   * the others marked on both sides; partial equivalents marked lightly when asked for.
    */
   function paintClassification() {
     const names = ['align-omission', 'align-addition', 'align-issue', 'align-partial']
@@ -460,15 +522,14 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
             if (r) src[name]!.push(r)
           }
         }
-        // Confident mistranslations are issues too (confidentIssues), so they are painted once, below.
-        for (const g of e.classification.groups) {
-          if (g.type === 'omission' && show.gaps) add('align-omission', g.src, 'src')
-          else if (g.type === 'addition' && show.gaps) add('align-addition', g.tgt, 'tgt')
-          else if (show.partial && (g.type === 'partial' || (g.type === 'shifted' && (g.pShift ?? 1) < MISTRANSLATION_MIN_P))) {
-            add('align-partial', g.src, 'src'); add('align-partial', g.tgt, 'tgt')
-          } // paraphrase: the sense is kept, nothing to mark
+        for (const i of validatedIssues(e.classification)) {
+          if (i.kind === 'omission') { if (show.gaps) add('align-omission', i.src, 'src') }
+          else if (i.kind === 'addition') { if (show.gaps) add('align-addition', i.tgt, 'tgt') }
+          else if (show.issues) { add('align-issue', i.src, 'src'); add('align-issue', i.tgt, 'tgt') }
         }
-        if (show.issues) for (const i of confidentIssues(e.classification)) { add('align-issue', i.src, 'src'); add('align-issue', i.tgt, 'tgt') }
+        if (show.partial) {
+          for (const g of e.classification.groups) if (g.type === 'partial') { add('align-partial', g.src, 'src'); add('align-partial', g.tgt, 'tgt') }
+        }
       }
     }
     for (const name of names) paint(name, src[name]!, tgt[name]!, stale)
@@ -481,16 +542,13 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     hoverNote.value = null
   }
 
-  /** The issue or notable group type covering word `k` on one side of a chunk, as a short note. */
+  /** The confirmed issue or notable group type covering word `k` on one side of a chunk, as a short note. */
   function noteFor(e: ChunkAlignment, side: 'src' | 'tgt', k: number): { text: string; issue: boolean } | null {
-    const issue = confidentIssues(e.classification).find((i) => (side === 'src' ? i.src : i.tgt).includes(k))
+    const issue = validatedIssues(e.classification).find((i) => (side === 'src' ? i.src : i.tgt).includes(k))
     if (issue) return { text: issue.message, issue: true }
     const g = e.classification.groups.find((x) => (side === 'src' ? x.src : x.tgt).includes(k))
-    const base = g && TYPE_NOTE[g.type]
-    if (!g || !base) return null
-    const confident = g.type !== 'shifted' || (g.pShift ?? 1) >= MISTRANSLATION_MIN_P
-    const label = confident ? base : 'Possibly mistranslated (low confidence)'
-    return { text: isJudged(g) && g.p != null ? `${label} (${Math.round((g.type === 'shifted' ? g.pShift ?? g.p : g.p) * 100)}%)` : label, issue: g.type === 'shifted' && confident }
+    const note = g && isJudged(g) && TYPE_NOTE[g.type]
+    return note ? { text: g.p != null ? `${note} (${Math.round(g.p * 100)}%)` : note, issue: false } : null
   }
 
   /** Pointer over a source chunk or an aligned draft: highlight the word under it and its counterparts. */
@@ -509,9 +567,9 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     const sEl = sourceEl(id)
     const side = (l: readonly number[]) => (srcBox ? l[0]! : l[1]!)
     const across = (l: readonly number[]) => (srcBox ? l[1]! : l[0]!)
-    const hits = new Set(a.links.filter((l) => side(l) === word).map(across))
+    const hits = new Set(entry.links.filter((l) => side(l) === word).map(across))
     // The hovered word plus every word on its side that shares a counterpart (美国 宇航 局 ↔ NASA): the unit being matched.
-    const group = hits.size ? new Set(a.links.filter((l) => hits.has(across(l))).map(side)) : new Set<number>()
+    const group = hits.size ? new Set(entry.links.filter((l) => hits.has(across(l))).map(side)) : new Set<number>()
     const srcRanges = (idx: Iterable<number>) =>
       sEl ? [...idx].flatMap((k) => rangeFor(sEl, ...a.srcWords[k]!) ?? []) : []
     if (srcBox) {
@@ -539,7 +597,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
       const sEl = sourceEl(inEditor.chunkId)
       if (!entry || !sEl || tgtText(inEditor.chunkId) !== entry.tgt) return clear()
       const a = entry.alignment
-      const runs = counterpartRuns(a.links, 'tgt', wordsInRange(a.tgtWords, inEditor.from, inEditor.to))
+      const runs = counterpartRuns(entry.links, 'tgt', wordsInRange(a.tgtWords, inEditor.from, inEditor.to))
       return paint('align-selection', runs.flatMap(([f, l]) => rangeFor(sEl, a.srcWords[f]![0], a.srcWords[l]![1]) ?? []), [])
     }
     const sel = window.getSelection()
@@ -554,7 +612,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     const a = entry.alignment
     const start = textOffset(box, r.startContainer, r.startOffset)
     const end = textOffset(box, r.endContainer, r.endOffset)
-    const runs = counterpartRuns(a.links, 'src', wordsInRange(a.srcWords, start, end))
+    const runs = counterpartRuns(entry.links, 'src', wordsInRange(a.srcWords, start, end))
     paint('align-selection', [], runs.map(([f, l]) => ({ chunkId: id, from: a.tgtWords[f]![0], to: a.tgtWords[l]![1] })))
   }
   window.document.addEventListener('selectionchange', paintSelection)
@@ -608,7 +666,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
         r.selectNodeContents(span)
         const a = entry.alignment
         const words = wordsInRange(a.srcWords, textOffset(box, r.startContainer, r.startOffset), textOffset(box, r.endContainer, r.endOffset))
-        for (const [f, l] of counterpartRuns(a.links, 'src', words)) spans.push({ chunkId: id, from: a.tgtWords[f]![0], to: a.tgtWords[l]![1] })
+        for (const [f, l] of counterpartRuns(entry.links, 'src', words)) spans.push({ chunkId: id, from: a.tgtWords[f]![0], to: a.tgtWords[l]![1] })
       }
     }
     paint('align-entity', [], spans)
@@ -648,6 +706,7 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
   watch(() => document.value?.chunks.map((c) => c.id).join(','), async () => {
     byChunk.value = new Map()
     storedIssues.value = new Map()
+    forgetVerdicts()
     scheduleIssueIndex()
     await nextTick()
     paintClassification()
@@ -655,7 +714,8 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
 
   onUnmounted(() => {
     passGen++
-    judgeWaitGen++
+    disposed = true
+    forgetVerdicts()
     if (indexTimer) clearTimeout(indexTimer)
     if (flashTimer) clearTimeout(flashTimer)
     for (const t of ensureTimers.values()) clearTimeout(t)
@@ -684,108 +744,17 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     } catch { /* offline */ }
   }
 
-  /** Align every chunk that has a draft (not only those on screen) and wait until all are stored. */
-  async function alignAll() {
-    const doc = document.value
-    if (!doc) return
-    const ids = doc.chunks.filter((c) => (translations.value[c.id] ?? '').trim()).map((c) => c.id)
-    alignAllProgress.value = { done: 0, total: ids.length }
-    for (const id of ids) {
-      await ensure(id)
-      while (computing.value.has(id)) await new Promise((r) => setTimeout(r, 250)) // started by the observer
-      alignAllProgress.value = { done: alignAllProgress.value.done + 1, total: ids.length }
-    }
-    await Promise.all([...pendingPuts])
-    alignAllProgress.value = null
-  }
-
-  /**
-   * What a judgement would cover, from this browser's alignments: groups not yet judged in the chunks aligned here, and
-   * chunks with a draft still to align (the server's estimate only sees stored alignments, i.e. none when signed out).
-   */
-  const localEstimate = computed(() => {
-    const doc = document.value
-    let groups = 0, aligned = 0, pending = 0
-    for (const c of doc?.chunks ?? []) {
-      if (!(translations.value[c.id] ?? '').trim()) continue
-      const e = byChunk.value.get(c.id)
-      if (!e || e.tgt !== translations.value[c.id]) { pending++; continue }
-      aligned++
-      groups += e.classification.groups.filter((g) => g.by === 'rule' && isContentGroup(g, g.type)).length
-    }
-    const spec = JUDGES[judge.value?.judge?.name ?? DEFAULT_JUDGE]
-    return { groups, chunks: aligned, pendingChunks: pending, usd: (groups * spec.tokensPerGroup * spec.pricePerM) / 1e6 }
-  })
-
-  /** Judgement of the whole document: align what is missing, start the run, wait for it, show the verdicts. */
-  let judgeWaitGen = 0
-  async function startJudge() {
-    const doc = document.value
-    if (!doc || judgeBusy.value) return
-    judgeOutcome.value = null
-    if (!signedIn.value) {
-      judge.value = { ...(judge.value ?? { estimate: { chunks: 0, groups: 0, usd: 0 }, capUsd: 1, run: null }), error: 'Sign in to run the meaning check.' }
-      judgeOutcome.value = { text: 'Sign in to run the meaning check.', error: true }
-      return
-    }
-    const gen = ++judgeWaitGen
-    try {
-      judgeBusy.value = 'aligning'
-      await alignAll()
-      judgeBusy.value = 'judging'
-      const res = await fetch(`/api/aligner/document/${doc.id}/judge`, { method: 'POST' })
-      if (res.status === 401) throw new Error('Sign in to run the meaning check.')
-      if (!res.ok && res.status !== 409) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string }
-        if (res.status === 400 && body.error?.startsWith('Nothing to judge')) {
-          // not a failure: every aligned word group already has a verdict
-          judgeOutcome.value = { text: 'Check meaning: nothing new to judge — every aligned passage already has its verdicts.', error: false }
-          return
-        }
-        throw new Error(body.error ?? `HTTP ${res.status}`)
-      }
-      const deadline = Date.now() + JUDGE_WAIT_MS
-      for (;;) {
-        await new Promise((r) => setTimeout(r, 4000))
-        if (gen !== judgeWaitGen) return // the view went away
-        await loadJudge()
-        if (judge.value?.run && judge.value.run.status !== 'in_progress') break
-        if (Date.now() > deadline) throw new Error('Check meaning is still running on the server; reopen the document later to see its results.')
-      }
-      await refreshStored()
-      const run = judge.value?.run
-      const sum = run?.summary
-      if (run?.status === 'completed' && sum) {
-        const n = sum.mistranslations ?? 0
-        judgeOutcome.value = {
-          text: `Check meaning: ${sum.groupsJudged ?? 0} word groups judged, ${n === 0 ? 'no possible mistranslations' : `${n} possible mistranslation${n === 1 ? '' : 's'} (marked in red; sent to the translation agent)`}`
-            + `${sum.truncated ? ', stopped at the cost cap' : ''} · $${(sum.usd ?? 0).toFixed(3)}`,
-          error: false,
-        }
-      } else if (run) {
-        judgeOutcome.value = { text: `Check meaning ${run.status}${run.error ? `: ${run.error}` : ''}`, error: true }
-      }
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e)
-      judge.value = { ...(judge.value ?? { estimate: { chunks: 0, groups: 0, usd: 0 }, capUsd: 1, run: null }), error: message }
-      judgeOutcome.value = { text: `Check meaning failed: ${message}`, error: true }
-    } finally {
-      judgeBusy.value = null
-      alignAllProgress.value = null
-    }
-  }
-
   watch([on, () => document.value?.id], ([v]) => {
     if (v) void loadJudge()
   }, { immediate: true })
 
-  /** Issues of a chunk's current alignment (for the chunk's issue chip). */
+  /** Confirmed issues of a chunk's current alignment (for the chunk's issue chip). */
   const chunkIssues = (chunkId: number): AlignmentIssue[] => {
     const e = byChunk.value.get(chunkId)
-    return e && e.tgt === (translations.value[chunkId] ?? '') ? confidentIssues(e.classification) : []
+    return e && e.tgt === (translations.value[chunkId] ?? '') ? validatedIssues(e.classification) : []
   }
 
-  /** Every known issue of the document in reading order: aligned here, else from the stored classification. */
+  /** Every confirmed issue of the document in reading order: aligned here, else from the stored classification. */
   const documentIssues = computed<DocumentIssue[]>(() => {
     if (!on.value) return []
     const out: DocumentIssue[] = []
@@ -837,17 +806,15 @@ export function useAlignmentView(document: Ref<Document | null>, translations: R
     documentIssues,
     goToIssue,
     flashIssue,
-    judgeOutcome,
     alignmentEnabled: enabled,
     alignmentHoverNote: hoverNote,
     chunkAlignmentIssues: chunkIssues,
-    refreshStoredAlignments: refreshStored,
     judgeInfo: judge,
     judgeSignedIn: signedIn,
-    judgeLocalEstimate: localEstimate,
-    judgeBusy,
-    alignAllProgress,
-    startJudge,
+    /** Chunks being judged. */
+    judgingChunks: judging,
+    judgeError,
+    judgeStored,
     loadJudge,
     alignmentOn: on,
     toggleAlignment: toggle,

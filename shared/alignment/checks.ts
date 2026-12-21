@@ -1,5 +1,6 @@
 /**
- * Deterministic, high-precision checks on an alignment (no model):
+ * Deterministic checks on an alignment (no model). Each issue is a claim for the judge to confirm (judgement.ts), not yet
+ * something to show:
  *   number        an aligned group whose numbers / months / weekdays differ between the sides (1989 -> 1998, 周三 -> Tuesday)
  *   entity        a known entity (with a preferred translation) rendered otherwise, or missing from the draft
  *   untranslated  Chinese characters left in the translation
@@ -97,9 +98,11 @@ export function entityIssues(inp: ClassifyInput): AlignmentIssue[] {
 export function untranslatedIssues(inp: ClassifyInput): AlignmentIssue[] {
   if (inp.tgtLang === 'zh') return []
   const idx = inp.tgtWords.flatMap(([s, e], j) => (hasCjk(inp.tgtText.slice(s, e)) ? [j] : []))
-  if (!idx.length) return []
-  return [{ kind: 'untranslated', src: [], tgt: idx,
-    message: `Chinese left untranslated in the translation: “${text(inp.tgtText, inp.tgtWords, idx)}”` }]
+  // one claim per run of words: each is judged on its own (a quoted term may be deliberate, a stray one is not)
+  const runs: number[][] = []
+  idx.forEach((k, n) => (n && k === idx[n - 1]! + 1 ? runs.at(-1)!.push(k) : runs.push([k])))
+  return runs.map((tgt) => ({ kind: 'untranslated' as const, src: [], tgt,
+    message: `Chinese left untranslated in the translation: “${text(inp.tgtText, inp.tgtWords, tgt)}”` }))
 }
 
 export { text as groupText }

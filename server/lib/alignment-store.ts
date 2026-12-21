@@ -4,7 +4,10 @@
  */
 import type { TranslationAgent } from '../agent/translation-agent'
 import { newIssues } from './agent/alignment-followup'
+import { headDraft } from './drafts'
+import { JUDGE_CAP_USD, judgeFor, type JudgeEnv } from './alignment-judge'
 import { reclassify } from '../../shared/alignment/classify'
+import { pendingJudgements, validatedIssues } from '../../shared/alignment/judgement'
 import { issueKey, type AlignmentClassification, type ClassifyInput, type Link, type Span } from '../../shared/alignment/types'
 
 export async function sha256Hex(text: string): Promise<string> {
@@ -49,38 +52,114 @@ export function classifyInput(
 export const parseClassification = (s: string | null): AlignmentClassification | null =>
   s ? (JSON.parse(s) as AlignmentClassification) : null
 
-/** Deterministic classification of a stored alignment, keeping an earlier clef judgement of the same alignment. */
-export async function classifyRow(db: D1Database, row: AlignmentRow): Promise<AlignmentClassification | null> {
+/** The row's alignment as classification input, or null when its texts were not stored (before migration 0023). */
+export async function rowInput(db: D1Database, row: AlignmentRow, entities?: ClassifyInput['entities']): Promise<ClassifyInput | null> {
   if (row.source_text == null || row.target_text == null) return null
   const a = JSON.parse(row.alignment) as { srcWords: Span[]; tgtWords: Span[]; links: Link[] }
-  const entities = await chunkEntities(db, row.text_chunk_id)
-  return reclassify(classifyInput(row.source_text, row.target_text, a, entities), parseClassification(row.classification))
-}
-
-export async function saveClassification(db: D1Database, chunkId: number, model: string, c: AlignmentClassification, followedUp?: string[]) {
-  await db.prepare(
-    `UPDATE chunk_alignment SET classification = ?${followedUp ? ', followed_up = ?' : ''} WHERE text_chunk_id = ? AND model = ?`,
-  ).bind(...[JSON.stringify(c), ...(followedUp ? [JSON.stringify(followedUp)] : []), chunkId, model]).run()
+  return classifyInput(row.source_text, row.target_text, a, entities ?? await chunkEntities(db, row.text_chunk_id))
 }
 
 /**
- * Hand a chunk's new actionable issues to the user's translation agent (once per issue: keys kept in
- * chunk_alignment.followed_up). Returns the updated key list, or null when there was nothing new.
+ * Deterministic classification of an alignment, keeping the verdicts of `prev` (the chunk's stored row: the same
+ * alignment, or an earlier draft's) that still apply.
  */
-export async function followUpIssues(
-  env: Env, userId: string, chunkId: number, model: string,
-  sourceText: string, draft: string, c: AlignmentClassification | null, followedUp: string[], source: 'checks' | 'clef',
-): Promise<string[] | null> {
-  const fresh = newIssues(c, followedUp)
-  if (!fresh.length) return null
-  const doc = await env.DB.prepare('SELECT source_document_id AS id FROM text_chunk WHERE id = ?').bind(chunkId).first<{ id: number }>()
-  if (!doc) return null
-  // lazy: `agents` pulls in cloudflare:* modules, which would stop this module (and its routes) loading in Node tests
-  const { getAgentByName } = await import('agents')
-  const agent = await getAgentByName<Env, TranslationAgent>(env.TRANSLATION_AGENT, userId)
-  await agent.followUpAlignmentIssues({ documentId: doc.id, chunkId, sourceText, draft, issues: fresh, source })
-  const keys = [...followedUp, ...fresh.map(issueKey)]
-  await env.DB.prepare('UPDATE chunk_alignment SET followed_up = ? WHERE text_chunk_id = ? AND model = ?')
-    .bind(JSON.stringify(keys), chunkId, model).run()
-  return keys
+export async function classifyRow(db: D1Database, row: AlignmentRow, prev: AlignmentRow | null): Promise<AlignmentClassification | null> {
+  const inp = await rowInput(db, row)
+  if (!inp) return null
+  const old = parseClassification(prev?.classification ?? null)
+  const oldInp = prev && old ? await rowInput(db, prev, inp.entities) : null
+  return oldInp ? reclassify(inp, old, oldInp) : reclassify(inp, null)
+}
+
+/** Whether the alignment is of the chunk's current shared translation: the only one worth judging. */
+export async function isCurrentDraft(db: D1Database, row: AlignmentRow): Promise<boolean> {
+  return (await headDraft(db, row.text_chunk_id, [null]))?.content === row.target_text
+}
+
+/** What judging the document's chunks has cost today (UTC). */
+export async function spentToday(db: D1Database, documentId: number, at = new Date()): Promise<number> {
+  const r = await db.prepare(
+    `SELECT SUM(json_extract(a.classification, '$.judged.spent.usd')) AS usd
+     FROM chunk_alignment a JOIN text_chunk t ON t.id = a.text_chunk_id
+     WHERE t.source_document_id = ? AND json_extract(a.classification, '$.judged.spent.day') = ?`,
+  ).bind(documentId, at.toISOString().slice(0, 10)).first<{ usd: number | null }>()
+  return r?.usd ?? 0
+}
+
+/** Work left for a judge run on this row: claims without a verdict, or confirmed issues the agent has not been given. */
+export function needsJudging(c: AlignmentClassification | null, followedUp: readonly string[]): boolean {
+  if (!c) return false
+  const p = pendingJudgements(c)
+  return p.groups.length > 0 || p.issues.length > 0 || newIssues(c, followedUp).length > 0
+}
+
+export const parseKeys = (s: string | null | undefined) => JSON.parse(s ?? '[]') as string[]
+
+/**
+ * An alignment was just stored: start judging it (JudgeAlignmentWorkflow), unless nothing is pending or the document's
+ * daily cap is reached. The instance id is derived from what is pending, so two open tabs storing the same alignment
+ * start one run; the hour lets a failed run be tried again later.
+ */
+export async function startChunkJudgement(env: Env, row: AlignmentRow, c: AlignmentClassification | null, userId: string, at = new Date()): Promise<boolean> {
+  const followed = parseKeys(row.followed_up)
+  if (!needsJudging(c, followed)) return false
+  const doc = await env.DB.prepare('SELECT source_document_id AS id FROM text_chunk WHERE id = ?').bind(row.text_chunk_id).first<{ id: number }>()
+  if (!doc || (await spentToday(env.DB, doc.id, at)) >= JUDGE_CAP_USD) return false
+  const work = JSON.stringify([row.source_hash, row.target_hash, pendingJudgements(c!), newIssues(c, followed).map(issueKey)])
+  const id = `chunk-${row.text_chunk_id}-${at.toISOString().slice(0, 13)}-${(await sha256Hex(work)).slice(0, 24)}`
+  try {
+    await env.JUDGE_ALIGNMENT_WORKFLOW.create({
+      id, params: { documentId: doc.id, userId, chunkIds: [row.text_chunk_id], runId: null, capUsd: JUDGE_CAP_USD, judge: judgeFor(env as JudgeEnv) },
+    })
+    return true
+  } catch (e) {
+    if (/already exists/i.test(String(e))) return true // another tab's request started it
+    console.error('[judge] could not start', row.text_chunk_id, e)
+    return false
+  }
+}
+
+/**
+ * Store a judgement, only over the alignment it was made of: a newer draft may have been aligned meanwhile, and its
+ * words have other indices. Returns false when superseded.
+ */
+export async function saveJudgement(db: D1Database, row: AlignmentRow, c: AlignmentClassification): Promise<boolean> {
+  const { meta } = await db.prepare(
+    `UPDATE chunk_alignment SET classification = ? WHERE text_chunk_id = ? AND model = ? AND source_hash = ? AND target_hash = ?`,
+  ).bind(JSON.stringify(c), row.text_chunk_id, row.model, row.source_hash, row.target_hash).run()
+  return meta.changes > 0
+}
+
+/**
+ * Hand a chunk's confirmed issues to the user's translation agent, each once (keys in chunk_alignment.followed_up; an
+ * issue that went away is forgotten, so it counts as new if it comes back). The keys are written first, over the ones
+ * read: of two runs that overlap (the document opened while a passage is stored) only one hands the issues over. Throws
+ * when the agent could not produce an answer, giving the claim back. Returns how many were handed over.
+ */
+export async function followUpIssues(env: Env, userId: string, documentId: number, row: AlignmentRow, c: AlignmentClassification): Promise<number> {
+  const followed = parseKeys(row.followed_up)
+  const confirmed = validatedIssues(c)
+  const current = new Set(confirmed.map(issueKey))
+  const kept = followed.filter((k) => current.has(k))
+  const fresh = newIssues(c, followed)
+  if (!fresh.length && kept.length === followed.length) return 0
+  const setKeys = async (to: string | null, from: string | null) => (await env.DB.prepare(
+    'UPDATE chunk_alignment SET followed_up = ? WHERE text_chunk_id = ? AND model = ? AND target_hash = ? AND followed_up IS ?',
+  ).bind(to, row.text_chunk_id, row.model, row.target_hash, from).run()).meta.changes > 0
+  const claim = JSON.stringify([...kept, ...fresh.map(issueKey)])
+  if (!(await setKeys(claim, row.followed_up)) || !fresh.length) return 0
+  try {
+    // lazy: `agents` pulls in cloudflare:* modules, which would stop this module (and its routes) loading in Node tests
+    const { getAgentByName } = await import('agents')
+    const agent = await getAgentByName<Env, TranslationAgent>(env.TRANSLATION_AGENT, userId)
+    const r = await agent.followUpAlignmentIssues({
+      documentId, chunkId: row.text_chunk_id, sourceText: row.source_text!, draft: row.target_text!, issues: fresh,
+      earlier: confirmed.filter((i) => kept.includes(issueKey(i))),
+    })
+    if (r.outcome === 'failed') throw new Error(`agent follow-up failed: ${r.reason ?? 'no usable reply'}`)
+  } catch (e) {
+    await setKeys(row.followed_up, claim)
+    throw e
+  }
+  return fresh.length
 }

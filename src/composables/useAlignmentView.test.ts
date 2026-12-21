@@ -11,6 +11,7 @@ import { MODEL_ID } from '../aligner/config'
 import { sha256Hex } from '../aligner/dom'
 import { mountComposable } from '../test/mountComposable'
 import { useUser } from './useUser'
+import type { AlignmentClassification, AlignmentIssue } from '../../shared/alignment/types'
 
 interface AlignCall { src: string; tgt: string; resolve: (a: TextAlignment) => void; reject: (e: Error) => void; settled: boolean }
 
@@ -51,12 +52,20 @@ vi.mock('../aligner/dom', async (orig) => ({ ...(await orig<object>()), setHighl
 const { useAlignmentView } = await import('./useAlignmentView')
 
 interface ChunkSpec { id: number; src: string; translation: string | null }
-interface StoredRow { chunkId: number; model: string; sourceHash: string; targetHash: string; alignment: Omit<TextAlignment, 'model'> }
+interface StoredRow {
+  chunkId: number; model: string; sourceHash: string; targetHash: string; alignment: Omit<TextAlignment, 'model'>
+  classification: AlignmentClassification | null
+}
+/** Classified, with nothing left to judge. */
+const SETTLED: AlignmentClassification = { version: 1, groups: [], issues: [] }
 
 let sources: Map<number, string>
 let storedRows: StoredRow[]
 let puts: Array<{ chunkId: number; sourceText: string; targetText: string }>
 let idle: Array<() => void>
+/** The server's reply to a stored alignment, and the documents it was asked to judge. */
+let putReply: { classification: AlignmentClassification | null; judging: boolean }
+let judgeRequests: string[]
 let storage: Map<string, string>
 const mounted: Array<() => void> = []
 
@@ -72,7 +81,7 @@ function makeDoc(chunks: ChunkSpec[]): Document {
 
 async function storedRow(chunkId: number, src: string, tgt: string, model = MODEL_ID): Promise<StoredRow> {
   const { srcWords, tgtWords, links } = fakeAlignment(src, tgt)
-  return { chunkId, model, sourceHash: await sha256Hex(src), targetHash: await sha256Hex(tgt), alignment: { srcWords, tgtWords, links } }
+  return { chunkId, model, sourceHash: await sha256Hex(src), targetHash: await sha256Hex(tgt), alignment: { srcWords, tgtWords, links }, classification: SETTLED }
 }
 
 function open(doc: Document, opts: { translations?: Record<number, string>; active?: boolean; isLatestDraft?: (id: number) => boolean } = {}) {
@@ -92,6 +101,8 @@ beforeEach(() => {
   sources = new Map()
   storedRows = []
   puts = []
+  putReply = { classification: null, judging: false }
+  judgeRequests = []
   idle = []
   storage = new Map()
   fake.calls = []
@@ -119,10 +130,14 @@ beforeEach(() => {
     if (init?.method === 'PUT') {
       const b = JSON.parse(init.body as string) as { sourceText: string; targetText: string }
       puts.push({ chunkId: Number(url.split('/').pop()), sourceText: b.sourceText, targetText: b.targetText })
-      return json({ ok: true, classification: null })
+      return json({ ok: true, ...putReply })
     }
-    if (/\/api\/aligner\/document\/\d+$/.test(url)) return json(storedRows)
-    if (url.endsWith('/judge')) return json({ estimate: { chunks: 0, groups: 0, usd: 0 }, capUsd: 1, run: null })
+    if (init?.method === 'POST' && url.endsWith('/judge')) {
+      judgeRequests.push(url)
+      return json({ runId: 1 })
+    }
+    if (/\/api\/aligner\/document\/\d+(\?chunks=[\d,]+)?$/.test(url)) return json(storedRows)
+    if (url.endsWith('/judge')) return json({ judge: { name: 'glide', label: 'GLiDE' }, estimate: { chunks: 0, pendingChunks: 0, claims: 0, usd: 0 }, spentTodayUsd: 0, capUsd: 1, run: null })
     return new Response('', { status: 404 })
   }))
   vi.spyOn(console, 'warn').mockImplementation(() => {})
@@ -304,20 +319,79 @@ describe('unsaved edits on screen', () => {
 })
 
 describe("the document's issue list", () => {
-  it('includes stored issues of chunks not aligned here, when their draft is unchanged', async () => {
+  it('includes confirmed stored issues of chunks not aligned here, when their draft is unchanged', async () => {
     storage.set('tong.alignmentView', '1')
-    const issue = { kind: 'number', src: [0], tgt: [0], message: '“三” rendered as “two”' }
-    const classification = { version: 1, groups: [], issues: [issue] }
+    const issue: AlignmentIssue = { kind: 'number', src: [0], tgt: [0], message: '“三” rendered as “two”', verdict: { real: true, p: 0.98, by: 'glide' } }
+    const rejected: AlignmentIssue = { ...issue, message: 'not an error', verdict: { real: false, p: 0.02, by: 'glide' } }
+    const unjudged: AlignmentIssue = { kind: 'number', src: [1], tgt: [1], message: 'not judged yet' }
+    const classification: AlignmentClassification = { version: 1, groups: [], issues: [issue, rejected, unjudged] }
     storedRows = [
       { ...(await storedRow(1, '三本书', 'two books')), classification },
       { ...(await storedRow(2, '三本书', 'two books')), classification }, // stored for an older draft
-    ] as unknown as StoredRow[]
+    ]
     const { view } = open(makeDoc([
       { id: 1, src: '三本书', translation: 'two books' },
       { id: 2, src: '三本书', translation: 'three books' },
     ]), { translations: { 1: 'two books', 2: 'three books' }, active: true })
     await vi.waitFor(() => expect(view.documentIssues.value).toHaveLength(1), { timeout: 3000 })
     expect(view.documentIssues.value[0]).toEqual({ chunkId: 1, issue })
+  })
+})
+
+describe('verdicts', () => {
+  const claim: AlignmentIssue = { kind: 'number', src: [0], tgt: [0], message: '“三” rendered as “two”' }
+  const withClaim = (verdict?: AlignmentIssue['verdict']): AlignmentClassification => ({ version: 1, groups: [], issues: [{ ...claim, ...(verdict ? { verdict } : {}) }] })
+
+  it('are waited for after an alignment is stored; the issue shows only once confirmed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      storage.set('tong.alignmentView', '1')
+      putReply = { classification: withClaim(), judging: true }
+      const { view } = open(makeDoc([{ id: 1, src: '三本书', translation: 'two books' }]), { translations: { 1: 'two books' }, active: true })
+      runIdle()
+      await vi.waitFor(() => expect([...view.judgingChunks.value]).toEqual([1]))
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(view.documentIssues.value).toEqual([])
+
+      storedRows = [{ ...(await storedRow(1, '三本书', 'two books')), classification: withClaim() }] // still being judged
+      await vi.advanceTimersByTimeAsync(3000)
+      expect([...view.judgingChunks.value]).toEqual([1])
+
+      storedRows = [{ ...storedRows[0]!, classification: withClaim({ real: true, p: 0.98, by: 'glide' }) }]
+      await vi.advanceTimersByTimeAsync(4000)
+      await vi.waitFor(() => expect(view.documentIssues.value.map((d) => d.issue.message)).toEqual([claim.message]))
+      expect(view.judgingChunks.value.size).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('of stored alignments not judged yet are asked for when the document opens', async () => {
+    storedRows = [
+      { ...(await storedRow(1, '三本书', 'two books')), classification: withClaim() },
+      { ...(await storedRow(2, '你好', 'hello')) },
+    ]
+    const { view } = open(makeDoc([{ id: 1, src: '三本书', translation: 'two books' }, { id: 2, src: '你好', translation: 'hello' }]))
+    runIdle()
+    await vi.waitFor(() => expect([...view.judgingChunks.value]).toEqual([1]))
+    expect(judgeRequests).toEqual(['/api/aligner/document/1/judge'])
+    expect(fake.calls).toHaveLength(0) // nothing to align again
+  })
+
+  it('are not asked for when all is judged, or by the public user', async () => {
+    storedRows = [await storedRow(1, '你好', 'hello')]
+    open(makeDoc([{ id: 1, src: '你好', translation: 'hello' }]))
+    runIdle()
+    await settle()
+    expect(judgeRequests).toEqual([])
+
+    useUser().userId.value = 'public'
+    storedRows = [{ ...(await storedRow(1, '三本书', 'two books')), classification: withClaim() }]
+    storage.set('tong.alignmentView', '1')
+    open(makeDoc([{ id: 1, src: '三本书', translation: 'two books' }]), { active: true })
+    runIdle()
+    await settle()
+    expect(judgeRequests).toEqual([])
   })
 })
 

@@ -21,16 +21,35 @@ export interface AlignmentGroup {
   /** Judged only: calibrated probability of the chosen type, and of `shifted` (mistranslation). */
   p?: number
   pShift?: number
+  /** Asked only when the judge called the pair a mistranslation: probability that the aligner paired the wrong words. At
+   * MISPAIRED_MIN_P the link is kicked back (`isMispaired`): not a translation error, and not shown as a counterpart. */
+  pMispaired?: number
+  /** Of a kicked-back pair, whose words are then unlinked: probability that each side's meaning is missing from the other. */
+  gapSrc?: number
+  gapTgt?: number
 }
 
-export type IssueKind = 'number' | 'entity' | 'untranslated' | 'mistranslation'
+/** `number`, `entity`, `untranslated` are claims of the deterministic checks; the rest are raised by the judge. */
+export type IssueKind = 'number' | 'entity' | 'untranslated' | 'mistranslation' | 'omission' | 'addition'
+
+/** The judge's answer to one claim. */
+export interface IssueVerdict {
+  real: boolean
+  /** Probability that the claim is a real error. */
+  p: number
+  by: 'clef' | 'glide'
+  /** Not an error because the aligner paired the wrong words. */
+  mispaired?: boolean
+}
 
 export interface AlignmentIssue {
   kind: IssueKind
   src: number[]
   tgt: number[]
-  /** Short human-readable description, also used in the agent's follow-up goal. */
+  /** Short human-readable description, also given to the agent. */
   message: string
+  /** Absent until judged. Only issues with a `real` verdict are shown or acted on (`validatedIssues`). */
+  verdict?: IssueVerdict
 }
 
 export interface AlignmentClassification {
@@ -38,7 +57,11 @@ export interface AlignmentClassification {
   groups: AlignmentGroup[]
   issues: AlignmentIssue[]
   /** Set once a judge has run on this alignment (`model` = the latest run's). */
-  judged?: { model: string; at: string; groups: number }
+  judged?: {
+    model: string; at: string; groups: number
+    /** What judging this chunk has cost on `day` (UTC date), for the per-document daily cap. */
+    spent?: { day: string; usd: number }
+  }
 }
 
 /** What classification needs: both texts and the aligner output (`src/aligner/protocol.ts` TextAlignment). */

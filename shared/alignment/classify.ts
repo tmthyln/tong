@@ -1,14 +1,15 @@
 /** Deterministic classification of one alignment: groups + structural types + checks. Runs in the browser and the Worker. */
 import { entityIssues, numberIssues, untranslatedIssues } from './checks'
 import { buildGroups } from './groups'
-import { isJudged, structuralType } from './structural'
-import { MISTRANSLATION_MIN_P } from './clef'
+import { carryVerdicts } from './judgement'
+import { structuralType } from './structural'
 import type { AlignmentClassification, AlignmentGroup, AlignmentIssue, ClassifyInput } from './types'
 
 export function words(text: string, spans: ClassifyInput['srcWords']): string[] {
   return spans.map(([s, e]) => text.slice(s, e))
 }
 
+/** Its issues are claims without a verdict: nothing to show until the judge confirms them (judgement.ts). */
 export function classifyAlignment(inp: ClassifyInput): AlignmentClassification {
   const src = words(inp.srcText, inp.srcWords), tgt = words(inp.tgtText, inp.tgtWords)
   const raw = buildGroups(src.length, tgt.length, inp.links, src, tgt)
@@ -17,30 +18,10 @@ export function classifyAlignment(inp: ClassifyInput): AlignmentClassification {
   return { version: 1, groups, issues }
 }
 
-/** Issues to show and act on: judged mistranslations below MISTRANSLATION_MIN_P are dropped (also in classifications
- * stored before the threshold existed). */
-export function confidentIssues(c: AlignmentClassification): AlignmentIssue[] {
-  return c.issues.filter((i) => i.kind !== 'mistranslation' || confident(c, i))
-}
-
-function confident(c: AlignmentClassification, i: AlignmentIssue): boolean {
-  const g = c.groups.find((x) => x.src.join(',') === i.src.join(',') && x.tgt.join(',') === i.tgt.join(','))
-  return (g?.pShift ?? 1) >= MISTRANSLATION_MIN_P
-}
-
 /**
- * Re-run the deterministic part on top of an earlier classification of the same alignment, keeping the judge's
- * types and mistranslation issues (they only change when the judge runs again).
+ * Re-run the deterministic part, keeping the judge's verdicts from an earlier classification — of the same alignment, or
+ * of an earlier draft (`prevInp`), where they still apply to the sentences that did not change.
  */
-export function reclassify(inp: ClassifyInput, prev: AlignmentClassification | null): AlignmentClassification {
-  const next = classifyAlignment(inp)
-  if (!prev?.judged) return next
-  const judged = new Map(prev.groups.filter(isJudged).map((g) => [`${g.src.join(',')}>${g.tgt.join(',')}`, g]))
-  return {
-    ...next,
-    groups: next.groups.map((g) => judged.get(`${g.src.join(',')}>${g.tgt.join(',')}`) ?? g),
-    // judged mistranslations, re-filtered by the current confidence threshold (older runs raised them at any p)
-    issues: [...next.issues, ...prev.issues.filter((i) => i.kind === 'mistranslation' && confident(prev, i))],
-    judged: prev.judged,
-  }
+export function reclassify(inp: ClassifyInput, prev: AlignmentClassification | null, prevInp: ClassifyInput = inp): AlignmentClassification {
+  return carryVerdicts(classifyAlignment(inp), inp, prev, prevInp)
 }

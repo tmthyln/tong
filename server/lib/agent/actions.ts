@@ -12,8 +12,8 @@ export type ActionEvent =
   | { type: 'term_failed'; term: string; at: string }
   | { type: 'explain_requested'; term: string; documentId: number; chunkId: number; at: string }
   | { type: 'disambiguate_requested'; term: string; documentId: number; chunkId: number; at: string }
-  /** Logged by the server when alignment checks / the clef judge flag issues that the agent then investigates. */
-  | { type: 'alignment_issues_found'; documentId: number; chunkId: number; issues: string[]; source: 'checks' | 'clef'; at: string }
+  /** Logged by the server when the judge confirmed alignment issues, which the agent then fixes ('checks' / 'clef': older logs). */
+  | { type: 'alignment_issues_found'; documentId: number; chunkId: number; issues: string[]; source: 'judge' | 'checks' | 'clef'; at: string }
   /** Logged by the agent when the user answers (or dismisses) one of its questions. */
   | { type: 'question_answered'; question: string; answer: string | null; at: string }
   /** Logged by the agent when the user reviews its proposed revision in the editor (hunk by hunk). */
@@ -83,7 +83,7 @@ export function describeAction(event: ActionEvent): string {
     case 'disambiguate_requested':
       return `asked to disambiguate "${event.term}"`
     case 'alignment_issues_found':
-      return `alignment ${event.source === 'clef' ? 'judge' : 'checks'} flagged ${event.issues.length} issue(s) in chunk ${event.chunkId}: ${event.issues.join('; ')}`
+      return `alignment ${event.source === 'checks' ? 'checks' : 'judge'} flagged ${event.issues.length} issue(s) in chunk ${event.chunkId}: ${event.issues.join('; ')}`
     case 'suggestion_reviewed':
       return event.accepted === 0
         ? `rejected your proposed revision of chunk ${event.chunkId}`

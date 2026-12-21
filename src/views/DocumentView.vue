@@ -656,13 +656,11 @@ const {
   registerAlignmentSource,
   alignmentHoverNote,
   chunkAlignmentIssues,
-  refreshStoredAlignments,
   judgeInfo,
   judgeSignedIn,
-  judgeLocalEstimate,
-  judgeBusy,
-  alignAllProgress,
-  startJudge,
+  judgingChunks,
+  judgeError,
+  judgeStored,
   loadJudge,
   alignInBackground,
   alignmentMarks,
@@ -670,7 +668,6 @@ const {
   documentIssues,
   goToIssue,
   flashIssue,
-  judgeOutcome,
   highlightSourceCounterparts,
 } = useAlignmentView(document, translations, translationMode, () => currentStream.value == null)
 watch(editorRef, (ed) => setDraftSurface(ed?.surface ?? null))
@@ -681,23 +678,9 @@ watch([activeEntityId, activeParentId], async () => {
     : () => [...window.document.querySelectorAll('.entity-underline--highlighted, .entity-underline--highlighted-solo')])
 })
 
-// Opening the Check meaning menu refreshes the server's estimate (the background pass may have aligned more since).
+// Opening the check's menu refreshes what is left to judge.
 watch(judgeMenuOpen, (open) => { if (open) void loadJudge() })
-const judgeSnackbar = computed({
-  get: () => judgeOutcome.value != null,
-  set: (v: boolean) => { if (!v) judgeOutcome.value = null },
-})
-/** Chunks with a draft (the meaning check covers these). */
-const draftedChunks = computed(() => document.value?.chunks.filter((c) => (translations.value[c.id] ?? c.translation ?? '').trim()).length ?? 0)
-
-/**
- * Probably nothing new to judge (the server's estimate counts stored alignments, which may predate an edit not yet
- * re-aligned): said in the menu, but Run stays available — the server answers "nothing to judge" if so.
- */
-const nothingToJudge = computed(() => {
-  const info = judgeInfo.value
-  return !!info && judgeSignedIn.value && info.estimate.groups === 0 && info.estimate.chunks >= draftedChunks.value
-})
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
 /**
  * The issue last navigated to, by identity: the list changes as chunks align on screen (stored issues are replaced by
@@ -724,7 +707,7 @@ function stepIssue(delta: number) {
   void goToIssue(target)
 }
 
-// Human and agent edits are aligned (and stored) automatically; MT drafts only when shown in the alignment view.
+// Every draft that lands (saved, accepted from the agent, retranslated) is aligned and stored, which has it judged.
 onDraftChanged((chunkId, content) => void alignInBackground(chunkId, content))
 
 const similarDocs = ref<SimilarDoc[] | null>(null)
@@ -959,14 +942,11 @@ onUnmounted(() => {
           <span v-else-if="alignmentOn && alignerStatus === 'error'" class="aligner-status text-error mr-2" :title="alignerError ?? ''">
             Aligner unavailable
           </span>
-          <span v-else-if="alignmentOn && judgeBusy === 'aligning' && alignAllProgress" class="aligner-status mr-2">
-            Aligning chunks {{ alignAllProgress.done }}/{{ alignAllProgress.total }}…
-          </span>
-          <span v-else-if="alignmentOn && judgeBusy === 'judging'" class="aligner-status mr-2">
-            Checking meaning…
-          </span>
           <span v-else-if="alignmentOn && alignmentComputing.size > 0" class="aligner-status mr-2">
             Aligning {{ alignmentComputing.size }} chunk{{ alignmentComputing.size === 1 ? '' : 's' }}…
+          </span>
+          <span v-else-if="alignmentOn && judgingChunks.size > 0" class="aligner-status mr-2">
+            Checking {{ plural(judgingChunks.size, 'passage') }}…
           </span>
           <div v-if="alignmentOn && documentIssues.length" class="issue-nav mr-1" role="group" aria-label="Translation issues">
             <v-btn icon="mdi-chevron-up" size="x-small" variant="text" title="Previous issue" @click="stepIssue(-1)" />
@@ -988,17 +968,17 @@ onUnmounted(() => {
               <label class="marks-row">
                 <input type="checkbox" aria-label="Show issues" :checked="alignmentMarks.issues" @change="setAlignmentMark('issues', ($event.target as HTMLInputElement).checked)">
                 <span class="mark-sample mark-sample--issue">word</span>
-                <span>Issues: possible mistranslations (Check meaning), numbers or names rendered differently, untranslated text</span>
+                <span>Confirmed errors: mistranslations, wrong numbers or names, untranslated text</span>
               </label>
               <label class="marks-row">
-                <input type="checkbox" aria-label="Show words with no counterpart" :checked="alignmentMarks.gaps" @change="setAlignmentMark('gaps', ($event.target as HTMLInputElement).checked)">
+                <input type="checkbox" aria-label="Show omissions and additions" :checked="alignmentMarks.gaps" @change="setAlignmentMark('gaps', ($event.target as HTMLInputElement).checked)">
                 <span class="mark-sample mark-sample--gap">word</span>
-                <span>No counterpart on the other side: possible omission (source) or addition (translation). Often fine.</span>
+                <span>Confirmed omissions (in the source) and additions (in the translation)</span>
               </label>
               <label class="marks-row">
                 <input type="checkbox" aria-label="Show partial equivalents" :checked="alignmentMarks.partial" @change="setAlignmentMark('partial', ($event.target as HTMLInputElement).checked)">
                 <span class="mark-sample mark-sample--partial">word</span>
-                <span>Partial equivalent: more general or specific, or a nuance lost (after Check meaning)</span>
+                <span>Partial equivalent: more general or specific, or a nuance lost</span>
               </label>
               <div class="marks-row marks-row--static">
                 <span class="mark-sample mark-sample--entity">名字</span>
@@ -1008,44 +988,33 @@ onUnmounted(() => {
           </v-menu>
           <v-menu v-if="alignmentOn && !currentStream" v-model="judgeMenuOpen" :close-on-content-click="false" location="bottom end">
             <template #activator="{ props }">
-              <v-btn v-bind="props" icon="mdi-scale-balance" variant="text" class="mr-1" :loading="!!judgeBusy" title="Check meaning: mistranslation judge" />
+              <v-btn v-bind="props" icon="mdi-scale-balance" variant="text" class="mr-1" :loading="judgingChunks.size > 0" title="Translation check: how issues are confirmed, and its progress" />
             </template>
             <v-card max-width="380" class="pa-3 judge-card">
-              <div class="text-subtitle-2 mb-1">Check meaning</div>
+              <div class="text-subtitle-2 mb-1">Translation check</div>
               <div class="text-body-2 mb-2">
-                A decision model ({{ judgeInfo?.judge?.label ?? 'GLiDE 27B' }}) judges every aligned word group of this document for mistranslations; flagged ones,
-                and the alignment checks' issues, go to the translation agent. Chunks not yet aligned are aligned first.
+                Every new draft is aligned to its source, and a decision model ({{ judgeInfo?.judge.label ?? 'GLiDE 27B' }}) checks each possible
+                error. Only the ones it confirms are marked, and the translation agent proposes a fix for them.
               </div>
-              <v-alert v-if="!judgeSignedIn" type="info" variant="tonal" density="compact" class="text-body-2 mb-2">
-                Sign in (account menu, top right) to run the check: it stores its results and spends on your account.
-                While signed out, alignments are shown but not saved.
+              <v-alert v-if="!judgeSignedIn" type="info" variant="tonal" density="compact" class="text-body-2">
+                Sign in (account menu, top right) to have your drafts checked. While signed out you see the issues already confirmed.
               </v-alert>
-              <div class="text-body-2 mb-2">
-                <template v-if="judgeSignedIn && judgeInfo && nothingToJudge">
-                  All {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? ' has' : 's have' }} been judged; drafts edited since are aligned and judged when you run it again.
-                </template>
-                <template v-else-if="judgeSignedIn && judgeInfo">
-                  {{ judgeInfo.estimate.groups }} groups to judge in {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? '' : 's' }}
-                  ≈ ${{ judgeInfo.estimate.usd.toFixed(3) }}<template v-if="draftedChunks > judgeInfo.estimate.chunks">, plus {{ draftedChunks - judgeInfo.estimate.chunks }} chunk{{ draftedChunks - judgeInfo.estimate.chunks === 1 ? '' : 's' }} still to align</template>
-                </template>
-                <template v-else-if="judgeLocalEstimate.chunks || !judgeInfo">
-                  {{ judgeLocalEstimate.groups }} groups to judge in {{ judgeLocalEstimate.chunks }} chunk{{ judgeLocalEstimate.chunks === 1 ? '' : 's' }} aligned so far
-                  ≈ ${{ judgeLocalEstimate.usd.toFixed(3) }}<template v-if="judgeLocalEstimate.pendingChunks">, plus {{ judgeLocalEstimate.pendingChunks }} chunk{{ judgeLocalEstimate.pendingChunks === 1 ? '' : 's' }} still to align</template>
-                </template>
-                <template v-else>
-                  {{ judgeInfo.estimate.groups }} groups to judge in {{ judgeInfo.estimate.chunks }} aligned chunk{{ judgeInfo.estimate.chunks === 1 ? '' : 's' }}
-                  ≈ ${{ judgeInfo.estimate.usd.toFixed(3) }}
-                </template>
-                <template v-if="!nothingToJudge">(cap ${{ judgeInfo?.capUsd ?? 1 }} per run)</template>
-              </div>
-              <div v-if="judgeInfo?.run" class="text-caption mb-2">
-                Last run {{ new Date(judgeInfo.run.startedAt).toLocaleString() }}: {{ judgeInfo.run.status }}<template v-if="judgeInfo.run.summary">
-                  · {{ judgeInfo.run.summary.groupsJudged }} groups · {{ judgeInfo.run.summary.mistranslations }} possible mistranslation{{ judgeInfo.run.summary.mistranslations === 1 ? '' : 's' }}
-                  · ${{ (judgeInfo.run.summary.usd ?? 0).toFixed(3) }}<template v-if="judgeInfo.run.summary.truncated"> · stopped at the cap</template></template>
-                <template v-if="judgeInfo.run.error"> · {{ judgeInfo.run.error }}</template>
-              </div>
-              <div v-if="judgeInfo?.error" class="text-caption text-error mb-2">{{ judgeInfo.error }}</div>
-              <v-btn color="primary" size="small" :variant="nothingToJudge ? 'tonal' : 'flat'" :disabled="!!judgeBusy || !judgeSignedIn" @click="judgeMenuOpen = false; startJudge()">Run</v-btn>
+              <template v-else-if="judgeInfo">
+                <div class="text-body-2" role="status">
+                  <template v-if="judgingChunks.size">Checking {{ plural(judgingChunks.size, 'passage') }}…</template>
+                  <template v-else-if="judgeInfo.estimate.pendingChunks">{{ plural(judgeInfo.estimate.pendingChunks, 'passage') }} not checked yet.</template>
+                  <template v-else>{{ plural(judgeInfo.estimate.chunks, 'aligned passage') }} checked: {{ documentIssues.length ? plural(documentIssues.length, 'issue') : 'no issues' }}.</template>
+                </div>
+                <div class="text-caption text-medium-emphasis">
+                  ${{ judgeInfo.spentTodayUsd.toFixed(3) }} spent on this document today (limit ${{ judgeInfo.capUsd }})
+                </div>
+                <div v-if="judgeError ?? judgeInfo.run?.error" class="text-caption text-error mt-1">Last check failed: {{ judgeError ?? judgeInfo.run?.error }}</div>
+                <v-btn
+                  v-if="judgeInfo.estimate.pendingChunks && !judgingChunks.size"
+                  color="primary" size="small" variant="tonal" class="mt-2"
+                  @click="judgeStored()"
+                >Check now</v-btn>
+              </template>
             </v-card>
           </v-menu>
           <v-btn
@@ -1450,14 +1419,6 @@ onUnmounted(() => {
       </v-card-actions>
     </v-card>
   </v-dialog>
-
-  <v-snackbar v-model="judgeSnackbar" :color="judgeOutcome?.error ? 'error' : undefined" :timeout="judgeOutcome?.error ? -1 : 8000" location="bottom">
-    {{ judgeOutcome?.text }}
-    <template #actions>
-      <v-btn v-if="!judgeOutcome?.error && documentIssues.length" variant="text" @click="judgeSnackbar = false; stepIssue(1)">Show first</v-btn>
-      <v-btn variant="text" @click="judgeSnackbar = false">Close</v-btn>
-    </template>
-  </v-snackbar>
 
   <!-- ── Selection toolbar (teleported to body) ───────────────────────────── -->
   <Teleport to="body">
